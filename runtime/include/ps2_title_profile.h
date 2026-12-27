@@ -60,6 +60,7 @@ typedef struct ps2_title_profile {
 const ps2_title_profile_t *ps2_title_get_active(void);
 void                       ps2_title_set_active(const ps2_title_profile_t *profile);
 const ps2_title_profile_t *ps2_title_find_by_serial(const char *serial);
+const ps2_title_profile_t *ps2_title_find_by_id(ps2_title_id_t id);
 const ps2_title_profile_t *ps2_title_detect_from_vfs(char *err_buf, size_t err_cap);
 int                        ps2_title_validate_profile(const ps2_title_profile_t *profile);
 int                        ps2_title_validate_all_profiles(void);

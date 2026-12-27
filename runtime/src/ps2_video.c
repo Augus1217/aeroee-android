@@ -50,8 +50,8 @@ void ps2_pad_publish(int port, const ps2_pad_state *st);
 #ifdef __ANDROID__
 #define VK_MAX_VERTS     (1u << 18)
 #define VK_MAX_DRAWS     (1u << 14)
-#define VK_MAX_TEXTURES  8192
-#define VK_TEX_BYTES     (192u << 20)
+#define VK_MAX_TEXTURES  4096
+#define VK_TEX_BYTES     (160u << 20)
 #define VK_STAGING_BYTES (12u << 20)
 #define VK_COLCLIP_FMT   VK_FORMAT_R16G16B16A16_SFLOAT
 #else
@@ -310,7 +310,9 @@ typedef struct {
     u16 span_idx, topo, native, mcull, tex, tex_rt;
     u32 count, frag_flags, blend, depth, wrap;
     u16 tex_w, tex_h, img_w, img_h;
+    u8 fast_flag;
     float px_area;
+    float u_min, u_max, v_min, v_max;
 } prof_draw_rec_t;
 static prof_draw_rec_t prof_drec[PROF_MAX_DRECS];
 static u32 prof_ndrec;
@@ -600,6 +602,7 @@ typedef struct {
     VkImageLayout flayout;
     VkImageLayout layout;
     VkImageLayout dlayout;
+    u64 last_used_frame;
 } vk_target;
 static vk_target rts[RT_SLOTS];
 static u32 rt_w = 640, rt_h = 448;
@@ -616,13 +619,13 @@ static VkDescriptorPool despool;
 static VkDescriptorSetLayout deslayout;
 static VkDescriptorSetLayout input_deslayout;
 static VkPipelineLayout gs_layout, present_layout;
-static VkShaderModule gs_vs, gs_fs, gs_fs_opaque, gs_fs_date, present_vs, present_fs;
+static VkShaderModule gs_vs, gs_fs, gs_fs_opaque, gs_fs_date, present_vs, present_fs, present_fast_fs;
 static VkShaderModule gs_fs_nd, gs_fs_opaque_nd, gs_fs_date_nd;
 static VkShaderModule gs_fs_fast, gs_fs_fast_nd, gs_fs_af3_roaa, gs_fs_af3_roaa_fast, gs_fs_roaa_disc;
 static VkShaderModule mesh_vs, mesh_fs, mesh_fs_opaque, mesh_fs_date;
 static VkShaderModule mesh_fs_nd, mesh_fs_opaque_nd, mesh_fs_date_nd;
 static VkDescriptorSetLayout mesh_slayout;
-static VkPipeline present_pipe;
+static VkPipeline present_pipe, present_fast_pipe;
 static VkShaderModule gs_zfs, colclip_fs;
 static VkPipeline colclip_pipe;
 static int zcopy_ok, colclip_ok, dual_src_blend_ok, clip_distance_ok;
@@ -656,6 +659,7 @@ int ps2_vk_native_sun_available(void) { return rn_native_ok ? 1 : 0; }
 static u64 stat_native_draws, stat_native_vis, stat_native_vis_kept, stat_native_vis_none;
 static vk_target *cur_zt;
 static VkSampler sampler;
+static VkSampler sampler_rt;
 static VkSampler sampler_point;
 static VkSampler sampler_mip;
 static int sampler_aniso;
@@ -2209,11 +2213,6 @@ static void apply_sampler_settings(void) {
         rebind_set_s(textures[i].set, textures[i].view,
                      textures[i].levels > 1u ? sampler_mip : sampler);
     }
-    for (u32 k = 0; k < RT_SLOTS; k++) {
-        if (!rts[k].created) continue;
-        rebind_set(rts[k].set, rts[k].cview);
-        rebind_set(rts[k].sset, rts[k].sview);
-    }
     vkDestroySampler(dev, old, NULL);
     vkDestroySampler(dev, old_mip, NULL);
     ps2_log("vk: anisotropic filtering %dx", sampler_aniso >= 2 ? sampler_aniso : 0);
@@ -2245,6 +2244,29 @@ static void destroy_target_images(vk_target *t) {
     t->created = 0;
 }
 
+static int ensure_target_depth(vk_target *t) {
+    u32 iw = rt_w * rt_scale, ih = rt_h * rt_scale;
+    if (!t || !t->created) return -1;
+    if (t->depth) return 0;
+    if (make_image(iw, ih, VK_FORMAT_D32_SFLOAT,
+                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                   | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                   | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                   | VK_IMAGE_USAGE_SAMPLED_BIT,
+                   VK_IMAGE_ASPECT_DEPTH_BIT,
+                   &t->depth, &t->dmem, &t->dview) != 0) {
+        t->depth = VK_NULL_HANDLE;
+        t->dmem = VK_NULL_HANDLE;
+        t->dview = VK_NULL_HANDLE;
+        return -1;
+    }
+    if (t->dset) rebind_set_s(t->dset, t->dview, sampler_point);
+    else t->dset = alloc_set_s(t->dview, sampler_point);
+    t->dlayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    t->dclear = 1;
+    return 0;
+}
+
 static int create_target(vk_target *t) {
     u32 iw = rt_w * rt_scale, ih = rt_h * rt_scale;
     if (t->created) return 0;
@@ -2260,20 +2282,11 @@ static int create_target(vk_target *t) {
         destroy_target_images(t);
         return -1;
     }
-    if (make_image(iw, ih, VK_FORMAT_D32_SFLOAT,
-                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
-                   | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
-                   | VK_IMAGE_USAGE_TRANSFER_DST_BIT
-                   | VK_IMAGE_USAGE_SAMPLED_BIT,
-                   VK_IMAGE_ASPECT_DEPTH_BIT,
-                   &t->depth, &t->dmem, &t->dview) != 0) {
-        destroy_target_images(t);
-        return -1;
-    }
-    if (t->set) rebind_set(t->set, t->cview);
-    else t->set = alloc_set(t->cview);
-    if (t->dset) rebind_set_s(t->dset, t->dview, sampler_point);
-    else t->dset = alloc_set_s(t->dview, sampler_point);
+    t->depth = VK_NULL_HANDLE;
+    t->dmem = VK_NULL_HANDLE;
+    t->dview = VK_NULL_HANDLE;
+    if (t->set) rebind_set_s(t->set, t->cview, sampler_rt);
+    else t->set = alloc_set_s(t->cview, sampler_rt);
     if (t->iset) rebind_input_set(t->iset, t->cview);
     else t->iset = alloc_input_set(t->cview);
     t->fb = VK_NULL_HANDLE;
@@ -2290,6 +2303,7 @@ static int create_target(vk_target *t) {
     t->dclear = 0;
     t->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     t->dlayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    t->last_used_frame = stat_frames;
     return 0;
 }
 
@@ -2355,7 +2369,8 @@ static void copy_target_pictures(const vk_target *old, u32 ow, u32 oh, u32 os) {
             t->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             t->drawn = 1;
         }
-        if (depth_blit_ok && o->dlayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+        if (depth_blit_ok && o->depth && o->dlayout != VK_IMAGE_LAYOUT_UNDEFINED
+            && ensure_target_depth(t) == 0) {
             VkClearDepthStencilValue far_plane;
             memset(&far_plane, 0, sizeof far_plane);
             b.srcSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -2441,10 +2456,10 @@ static int create_targets(u32 w, u32 h, u32 scale) {
         rt_scale = os;
         for (k = 0; k < RT_SLOTS; k++) {
             if (!rts[k].created) continue;
-            rebind_set(rts[k].set, rts[k].cview);
+            rebind_set_s(rts[k].set, rts[k].cview, sampler_rt);
             rebind_set_s(rts[k].dset, rts[k].dview, sampler_point);
             rebind_input_set(rts[k].iset, rts[k].cview);
-            if (rts[k].snap) rebind_set(rts[k].sset, rts[k].sview);
+            if (rts[k].snap) rebind_set_s(rts[k].sset, rts[k].sview, sampler_rt);
             if (rts[k].fimg) rebind_set_s(rts[k].fset, rts[k].fview, sampler_point);
         }
         scale_failed = scale;
@@ -2833,6 +2848,7 @@ static int vk_init(void) {
     sci.magFilter = VK_FILTER_NEAREST;
     sci.minFilter = VK_FILTER_NEAREST;
     VKCHK(vkCreateSampler(dev, &sci, NULL, &sampler_point));
+    VKCHK(make_linear_sampler(&sampler_rt, 0));
     VKCHK(make_linear_sampler(&sampler, ps2_cfg.anisotropy));
     VKCHK(make_mip_sampler(&sampler_mip, ps2_cfg.anisotropy));
 
@@ -2880,6 +2896,8 @@ static int vk_init(void) {
     present_vs = load_spv(spv);
     snprintf(spv, sizeof(spv), "%s/present.frag.spv", base);
     present_fs = load_spv(spv);
+    snprintf(spv, sizeof(spv), "%s/present_fast.frag.spv", base);
+    present_fast_fs = load_spv(spv);
     if (!gs_vs || !gs_fs || !gs_fs_date || !gs_fs_nd || !gs_fs_date_nd
         || !present_vs || !present_fs) {
         ps2_log("vk: shader modules missing (looked in '%s')", base);
@@ -3133,6 +3151,15 @@ static int vk_init(void) {
         gp.layout = present_layout;
         VKCHK(vkCreateGraphicsPipelines(dev, pipe_cache, 1, &gp, NULL,
                                         &present_pipe));
+        if (present_fast_fs) {
+            st[1].module = present_fast_fs;
+            if (vkCreateGraphicsPipelines(dev, pipe_cache, 1, &gp, NULL,
+                                          &present_fast_pipe) != VK_SUCCESS) {
+                present_fast_pipe = VK_NULL_HANDLE;
+                ps2_log("vk: present_fast_pipe creation failed; using present.frag");
+            }
+            st[1].module = present_fs;
+        }
         gp.pNext = &rci;
         gp.renderPass = VK_NULL_HANDLE;
         gp.subpass = 0;
@@ -3279,13 +3306,34 @@ static int vk_init(void) {
 
 #ifdef __ANDROID__
 #define TEXMEM_BLOCK      (16ull << 20)
+#define TEXMEM_MAX_BLOCKS 16u
 #else
 #define TEXMEM_BLOCK      (64ull << 20)
-#endif
 #define TEXMEM_MAX_BLOCKS 64u
+#endif
 static struct { VkDeviceMemory mem; VkDeviceSize used; u32 type; } texmem[TEXMEM_MAX_BLOCKS];
 static u32 ntexmem;
 static u64 stat_texmem_own;
+
+void ps2_vk_get_mem_stats(u32 *rt_created, u32 *rt_depth_created,
+                          u32 *rt_snap_created, u32 *texmem_blocks,
+                          u64 *texmem_bytes, u64 *own_mem_allocs) {
+    u32 rc = 0, rd = 0, rs = 0;
+    u64 tb = 0;
+    for (u32 i = 0; i < RT_SLOTS; i++) {
+        if (rts[i].created) rc++;
+        if (rts[i].depth) rd++;
+        if (rts[i].snap) rs++;
+    }
+    for (u32 i = 0; i < ntexmem; i++)
+        tb += (u64)texmem[i].used;
+    if (rt_created) *rt_created = rc;
+    if (rt_depth_created) *rt_depth_created = rd;
+    if (rt_snap_created) *rt_snap_created = rs;
+    if (texmem_blocks) *texmem_blocks = ntexmem;
+    if (texmem_bytes) *texmem_bytes = tb;
+    if (own_mem_allocs) *own_mem_allocs = stat_texmem_own;
+}
 
 static int texmem_bind(VkImage img, VkDeviceMemory *mem, u8 *own_mem, int dedicated) {
     VkMemoryRequirements req;
@@ -3643,6 +3691,7 @@ static void begin_rendering_ex(VkCommandBuffer cmd, vk_target *t, vk_target *zt,
     int col_load_idx, dep_load_idx, dep_store_idx;
     int dep_load;
     VkRect2D render_area;
+    if (!zt->depth && ensure_target_depth(zt) != 0) return;
     if (clear == 2) col_load_idx = 2;
     else if (clear && !float_color) col_load_idx = 1;
     else if (clear == 0 && !float_color && hint && hint->color_dont_care) col_load_idx = 2;
@@ -3744,8 +3793,8 @@ static VkDescriptorSet target_snapshot_ex(VkCommandBuffer cmd, vk_target *t,
             t->snap = VK_NULL_HANDLE;
             return 0;
         }
-        if (t->sset) rebind_set(t->sset, t->sview);
-        else t->sset = alloc_set(t->sview);
+        if (t->sset) rebind_set_s(t->sset, t->sview, sampler_rt);
+        else t->sset = alloc_set_s(t->sview, sampler_rt);
         t->slayout = VK_IMAGE_LAYOUT_UNDEFINED;
         t->snap_valid = 0;
         t->snap_alpha_valid = 0;
@@ -3848,6 +3897,9 @@ static void select_target(VkCommandBuffer cmd, vk_target *t, vk_target *zt,
     u32 nb = 0;
     int zundef;
     end_active_rendering(cmd);
+    if (!zt->depth && ensure_target_depth(zt) != 0) return;
+    t->last_used_frame = stat_frames;
+    zt->last_used_frame = stat_frames;
     for (i = 0; i < RT_SLOTS; i++) {
         vk_target *o = &rts[i];
         if (!o->created) continue;
@@ -3861,7 +3913,7 @@ static void select_target(VkCommandBuffer cmd, vk_target *t, vk_target *zt,
                     VK_ACCESS_2_SHADER_READ_BIT);
             o->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         }
-        if (o != zt && (depth_sampled_mask & (1u << i))
+        if (o != zt && o->depth && (depth_sampled_mask & (1u << i))
             && o->dlayout == rt_depth_write_layout()) {
             barrier_fill(&batch[nb++], o->depth, VK_IMAGE_ASPECT_DEPTH_BIT,
                     o->dlayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -4068,6 +4120,9 @@ static void native_pass(VkCommandBuffer cmd, vk_frame *fr, const vk_draw *d) {
         stat_native_vis_none++;
         return;
     }
+
+    if (!zs->depth && ensure_target_depth(zs) != 0) return;
+    zs->last_used_frame = stat_frames;
 
     need_vis = !(rn_vis_cache_gen == rn_vis_gen
                  && rn_vis_cache_zrt == (u32)(zs - rts)
@@ -4921,9 +4976,16 @@ static void ov_compose(VkCommandBuffer cmd, vk_frame *fr) {
                 ? textures[d->tex].set : white_set;
         if (d->tex_rt && d->tex_rt <= RT_SLOTS) {
             vk_target *t = &rts[d->tex_rt - 1];
-            VkImageLayout l = d->tex_depth ? t->dlayout : t->layout;
-            if (t->created && l == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-                sets[0] = d->tex_depth ? t->dset : t->set;
+            if (t->created) {
+                t->last_used_frame = stat_frames;
+                if (d->tex_depth && !t->depth)
+                    ensure_target_depth(t);
+                VkImageLayout l = d->tex_depth ? t->dlayout : t->layout;
+                if (l == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                    VkDescriptorSet s = d->tex_depth ? t->dset : t->set;
+                    if (s) sets[0] = s;
+                }
+            }
         }
         if (bound_sets[0] != sets[0]) {
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gs_layout,
@@ -5618,14 +5680,17 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
                 if (ok_u && ok_v) {
                     const ps2_vk_vertex *vv = &rep_verts[d->first];
                     float half = ((d->frag_flags >> 25) & 1u) ? 0.5f : 0.0f;
+                    float lo_lim = d->tex_rt ? -0.5f : 0.0f;
+                    float hi_u   = d->tex_rt ? (pc.img_size[0] - 0.5f) : (pc.img_size[0] - 1.0f);
+                    float hi_v   = d->tex_rt ? (pc.img_size[1] - 0.5f) : (pc.img_size[1] - 1.0f);
                     for (u32 k = 0; k < d->count; k++) {
                         float u = vv[k].s - half;
                         float v = vv[k].t - half;
-                        if (wms == 0u && (u < 0.0f || u > pc.img_size[0] - 1.0f)) {
+                        if (wms == 0u && (u < lo_lim || u > hi_u)) {
                             ok_u = 0;
                             break;
                         }
-                        if (wmt == 0u && (v < 0.0f || v > pc.img_size[1] - 1.0f)) {
+                        if (wmt == 0u && (v < lo_lim || v > hi_v)) {
                             ok_v = 0;
                             break;
                         }
@@ -5637,6 +5702,7 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
                 }
             }
         }
+        u32 cur_fast_flag = 0u;
         {
             u32 nd_flag = draw_no_discard(d, dkey);
             u32 date_flag = d->date ? 1u : 0u;
@@ -5657,6 +5723,7 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
                     fast_flag = 1u;
                 }
             }
+            cur_fast_flag = fast_flag;
             u64 pkey = ((u64)d->topology << 40) | ((u64)d->blend << 16) | dkey
                      | ((u64)(mesh_flag & 3u) << 48) | ((u64)(cull_flag & 1u) << 50)
                      | ((u64)(nd_flag & 1u) << 51)
@@ -5687,9 +5754,14 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
                 if (rset) stat_selfreads++;
             } else if (d->tex_rt && d->tex_rt <= RT_SLOTS) {
                 vk_target *src = &rts[d->tex_rt - 1];
-                VkImageLayout rl = d->tex_depth ? src->dlayout : src->layout;
-                if (rl == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-                    rset = d->tex_depth ? src->dset : src->set;
+                if (src->created) {
+                    src->last_used_frame = stat_frames;
+                    if (d->tex_depth && !src->depth)
+                        ensure_target_depth(src);
+                    VkImageLayout rl = d->tex_depth ? src->dlayout : src->layout;
+                    if (rl == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                        rset = d->tex_depth ? src->dset : src->set;
+                }
             }
             if (rset) set = rset;
             else if (d->tex != 0xFFFF && tex_valid(d->tex)
@@ -5990,7 +6062,27 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
                         dr->img_w = 0;
                         dr->img_h = 0;
                     }
+                    dr->fast_flag = (u8)cur_fast_flag;
                     dr->px_area = 0.0f;
+                    dr->u_min = dr->u_max = dr->v_min = dr->v_max = 0.0f;
+                    if (!is_mesh && rep_verts && d->count > 0u
+                        && d->first <= rep_nverts && d->count <= rep_nverts - d->first) {
+                        float half = ((d->frag_flags >> 25) & 1u) ? 0.5f : 0.0f;
+                        int fst = (d->frag_flags >> 2) & 1;
+                        float u0 = rep_verts[d->first].s - (fst ? half : 0.0f);
+                        float v0 = rep_verts[d->first].t - (fst ? half : 0.0f);
+                        float umin = u0, umax = u0, vmin = v0, vmax = v0;
+                        for (u32 k = 1u; k < d->count; k++) {
+                            float u = rep_verts[d->first + k].s - (fst ? half : 0.0f);
+                            float v = rep_verts[d->first + k].t - (fst ? half : 0.0f);
+                            if (u < umin) umin = u;
+                            if (u > umax) umax = u;
+                            if (v < vmin) vmin = v;
+                            if (v > vmax) vmax = v;
+                        }
+                        dr->u_min = umin; dr->u_max = umax;
+                        dr->v_min = vmin; dr->v_max = vmax;
+                    }
                     if (!is_mesh && d->topology == PS2_VK_TRIANGLES && rep_verts
                         && d->first + d->count <= rep_nverts) {
                         double area = 0.0;
@@ -6068,6 +6160,8 @@ static void present_frame(VkCommandBuffer cmd, u32 image_index) {
     vk_target *shown = ov_show ? &ov_comp
                      : &rts[present_rt < RT_SLOTS && rts[present_rt].created
                             ? present_rt : 0];
+    if (shown != &ov_comp && shown->created)
+        shown->last_used_frame = stat_frames;
     {
         if (shown->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
             VkImageMemoryBarrier2 p_bar;
@@ -6146,18 +6240,21 @@ static void present_frame(VkCommandBuffer cmd, u32 image_index) {
 
     {
         static u64 last_key;
+        static int logged_n;
         u64 key = ((u64)present_w << 40) | ((u64)present_h << 24)
                 | ((u64)(rep_aspect.mode & 3u) << 18)
-                | ((u64)(shown == &ov_comp ? 1u : 0u) << 16) | swap_extent.width
+                | swap_extent.width
                 | ((u64)rt_scale << 56);
-        if (key != last_key) {
+        if (key != last_key && logged_n < 16) {
             last_key = key;
+            logged_n++;
             ps2_log("present: pipe=%p set=%p slot=%u created=%d layout=%d | "
                     "rt %ux%u x%u  disp %u,%u %ux%u  swap %ux%u | "
                     "scale %.3f,%.3f letterboxed=%d shaded %d,%d %ux%u | "
                     "map %.4f,%.4f,%.4f,%.4f  bound %.3f,%.3f,%.3f,%.3f",
                     (void *)present_pipe, (void *)shown->set,
-                    (u32)(shown - rts), shown->created, (int)shown->layout,
+                    shown == &ov_comp ? 99u : (u32)(shown - rts),
+                    shown->created, (int)shown->layout,
                     rt_w, rt_h, rt_scale, present_x, present_y, present_w, present_h,
                     swap_extent.width, swap_extent.height,
                     scale_x, scale_y, letterboxed,
@@ -6167,7 +6264,13 @@ static void present_frame(VkCommandBuffer cmd, u32 image_index) {
         }
     }
     if (!present_blank) {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, present_pipe);
+        int use_fast = (present_fast_pipe != VK_NULL_HANDLE
+                        && pp.grade[3] < 0.5f
+                        && ps2_cfg.scale_filter == PS2_SCALE_BILINEAR
+                        && sc.extent.width >= present_w * rt_scale
+                        && sc.extent.height >= present_h * rt_scale);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          use_fast ? present_fast_pipe : present_pipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 present_layout, 0, 1, &shown->set, 0, NULL);
         vkCmdPushConstants(cmd, present_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -6208,7 +6311,7 @@ static void present_frame(VkCommandBuffer cmd, u32 image_index) {
     read_slot = shown == &ov_comp ? (present_rt < RT_SLOTS ? present_rt : 0u)
                                   : (u32)(shown - rts);
     ov_presented = shown == &ov_comp;
-    if (depth_buf && rts[0].created
+    if (depth_buf && rts[0].created && rts[0].depth
         && rts[0].dlayout != VK_IMAGE_LAYOUT_UNDEFINED
         && (VkDeviceSize)read_w * read_h * 4u <= depth_capacity) {
         VkImageLayout dl = rts[0].dlayout;
@@ -6235,6 +6338,8 @@ static void present_frame(VkCommandBuffer cmd, u32 image_index) {
     }
 }
 
+static int64_t g_adpf_last_gpu_ns = 0;
+
 static void gpu_speed_collect(vk_frame *fr) {
     static u64 start, n;
     static double total, peak, scene, present;
@@ -6248,9 +6353,12 @@ static void gpu_speed_collect(vk_frame *fr) {
         return;
     }
     u64 mask = gpu_timestamp_bits >= 64 ? ~(u64)0 : ((u64)1 << gpu_timestamp_bits) - 1;
-    double ms = ((stamps[2] - stamps[0]) & mask) * gpu_timestamp_period / 1e6;
+    double gpu_ns_f = ((stamps[2] - stamps[0]) & mask) * gpu_timestamp_period;
+    double ms = gpu_ns_f / 1e6;
     double sc = ((stamps[1] - stamps[0]) & mask) * gpu_timestamp_period / 1e6;
     double up = ((stamps[2] - stamps[1]) & mask) * gpu_timestamp_period / 1e6;
+    if (gpu_ns_f > 0.0)
+        __atomic_store_n(&g_adpf_last_gpu_ns, (int64_t)gpu_ns_f, __ATOMIC_RELAXED);
     if (__atomic_load_n(&g_vk_perf_active, __ATOMIC_RELAXED)) {
         vk_perf_sess.gpu_total_ms += ms;
         if (ms > vk_perf_sess.gpu_peak_ms) vk_perf_sess.gpu_peak_ms = ms;
@@ -6460,10 +6568,12 @@ static void prof_dump_report(void) {
             for (u32 d = 0; d < prof_ndrec && shown < 24u; d++) {
                 const prof_draw_rec_t *dr = &prof_drec[d];
                 if (dr->span_idx != sidx) continue;
-                fprintf(f, "  d%02u tex=%4u cnt=%5u px=%8.1f ff=%08X bl=%03X z=%03X wrap=%X tex=%ux%u img=%ux%u\n",
+                fprintf(f, "  d%02u tex=%4u cnt=%5u px=%8.1f ff=%08X bl=%03X z=%03X wrap=%X tex=%ux%u img=%ux%u fast=%u uv=[%.1f..%.1f,%.1f..%.1f]\n",
                         shown++, dr->tex, dr->count, dr->px_area,
                         dr->frag_flags, dr->blend, dr->depth, dr->wrap,
-                        dr->tex_w, dr->tex_h, dr->img_w, dr->img_h);
+                        dr->tex_w, dr->tex_h, dr->img_w, dr->img_h,
+                        (unsigned)dr->fast_flag,
+                        dr->u_min, dr->u_max, dr->v_min, dr->v_max);
             }
         }
     }
@@ -6624,6 +6734,34 @@ static void log_device_fault_once(const char *where, VkResult err) {
 #endif
 }
 
+#ifdef __ANDROID__
+static void reclaim_idle_targets(void) {
+    static u64 last_check;
+    u32 idle_n = 0, active_n = 0;
+    if (vk_bench_mode || stat_frames <= 1800u || stat_frames < last_check + 600u)
+        return;
+    last_check = stat_frames;
+    for (u32 i = 1; i < RT_SLOTS; i++) {
+        if (!rts[i].created) continue;
+        if (i != present_rt && stat_frames > rts[i].last_used_frame + 1800u)
+            idle_n++;
+        else
+            active_n++;
+    }
+    if (!idle_n) return;
+    vkDeviceWaitIdle(dev);
+    clear_rt_framebuffers();
+    cur_zt = NULL;
+    for (u32 i = 1; i < RT_SLOTS; i++) {
+        if (!rts[i].created || i == present_rt) continue;
+        if (stat_frames > rts[i].last_used_frame + 1800u)
+            destroy_target_images(&rts[i]);
+    }
+    ps2_log("vk: reclaimed %u idle render targets (%u active)",
+            idle_n, active_n + (rts[0].created ? 1u : 0u));
+}
+#endif
+
 static void draw_and_present(void) {
     vk_frame *fr = &frames[frame_index];
     u32 image_index = 0;
@@ -6705,11 +6843,17 @@ static void draw_and_present(void) {
         acquire_timeout_streak = 0;
     }
     vkResetFences(dev, 1, &fr->fence);
+#ifdef __ANDROID__
+    reclaim_idle_targets();
+#endif
 
     memset(&bi, 0, sizeof(bi));
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkResetCommandBuffer(fr->cmd, 0);
+#ifdef __ANDROID__
+    u64 adpf_work_t0 = (show && vk_bench_mode != 2) ? vk_mono_ns() : 0ull;
+#endif
     if (do_ov) ov_prepare(); else ov_show = 0;
     vkBeginCommandBuffer(fr->cmd, &bi);
     if (timing_gpu) {
@@ -6746,6 +6890,14 @@ static void draw_and_present(void) {
     fr->submitted_tex_seq = frame_tex_seq;
     fr->timing_pending = timing_gpu;
     if (timing) { u64 now=vk_mono_ns(); times[VS_SUBMIT]=now-mark; mark=now; }
+#ifdef __ANDROID__
+    if (adpf_work_t0) {
+        int64_t cpu_ns = (int64_t)(vk_mono_ns() - adpf_work_t0);
+        int64_t gpu_ns = __atomic_load_n(&g_adpf_last_gpu_ns, __ATOMIC_RELAXED);
+        int64_t work_ns = gpu_ns > cpu_ns ? gpu_ns : cpu_ns;
+        ps2_android_adpf_report_frame_ns(work_ns, 13333333LL);
+    }
+#endif
 
     frame_index = (frame_index + 1) % FRAMES_IN_FLIGHT;
     submitted = 1;
@@ -7108,6 +7260,7 @@ static bool SDLCALL modal_redraw_watch(void *ud, SDL_Event *e) {
     if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
         window_minimised = 1;
         ps2_gyro_set_paused(1);
+        ps2_android_adpf_set_paused(1);
         if (vk_ready && !in_modal_redraw && SDL_GetCurrentThreadID() == render_tid) {
             pthread_mutex_lock(&gpu_lock);
             destroy_swapchain_and_surface();
@@ -7119,6 +7272,7 @@ static bool SDLCALL modal_redraw_watch(void *ud, SDL_Event *e) {
     if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
         window_minimised = 0;
         ps2_gyro_set_paused(0);
+        ps2_android_adpf_set_paused(0);
         surface_recreate = 1;
         swap_dirty = 1;
         return true;
@@ -7225,6 +7379,7 @@ static void pump_events(void) {
             window_minimised = 1;
 #ifdef __ANDROID__
             ps2_gyro_set_paused(1);
+            ps2_android_adpf_set_paused(1);
             if (vk_ready) {
                 pthread_mutex_lock(&gpu_lock);
                 destroy_swapchain_and_surface();
@@ -7237,6 +7392,7 @@ static void pump_events(void) {
             window_minimised = 0;
 #ifdef __ANDROID__
             ps2_gyro_set_paused(0);
+            ps2_android_adpf_set_paused(0);
             surface_recreate = 1;
 #endif
             swap_dirty = 1;
@@ -7340,6 +7496,9 @@ static int renderer_threaded;
 static int renderer_start_on_current_thread(const char *title) {
     Uint32 win_flags;
     render_tid = SDL_GetCurrentThreadID();
+#ifdef __ANDROID__
+    ps2_android_adpf_register_tid(PS2_ADPF_THREAD_RENDER);
+#endif
 #ifdef __ANDROID__
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_SENSOR)) {
 #else
@@ -8277,7 +8436,7 @@ static u32 ps2_vk_texture_ex(u64 key, u32 hash, const u8 *rgba, u32 w, u32 h,
     cur_bytes = __atomic_load_n(&tex_bytes, __ATOMIC_RELAXED);
     hard_cap = (ntextures >= VK_MAX_TEXTURES || cur_bytes + bytes > VK_TEX_BYTES);
 #ifdef __ANDROID__
-    soft_cap = (!hard_cap && (ntextures >= 1536u || cur_bytes + bytes > (64ull << 20)));
+    soft_cap = (!hard_cap && (ntextures >= 3072u || cur_bytes + bytes > (128ull << 20)));
 #endif
     if (soft_cap || hard_cap) {
         u32 victim_a = 0xFFFFFFFFu, best_seq_a = ~0u;

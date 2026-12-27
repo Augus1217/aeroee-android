@@ -538,6 +538,24 @@ static int model_run(vpx *x, u32 pc, u32 *kick_at) {
                             mode == MODE_ENV ? 2u : 1u);
     if (s.flags & 0x20u) {
         if (has_room) {
+#if defined(__aarch64__)
+            float32x4_t c0 = vld1q_f32(s.C[0]);
+            float32x4_t c1 = vld1q_f32(s.C[1]);
+            float32x4_t c2 = vld1q_f32(s.C[2]);
+            float32x4_t c3 = vld1q_f32(s.C[3]);
+            for (u32 k = 0; k < s.count; k++) {
+                float32x4_t pv = vld1q_f32((const float *)(x->mem + (((rec0 + 5u * k) & VP_QW_MASK) * 16u)));
+                float32x4_t cv = vfmaq_laneq_f32(
+                    vfmaq_laneq_f32(
+                        vfmaq_laneq_f32(c3, c0, pv, 0),
+                        c1, pv, 1),
+                    c2, pv, 2);
+                float c[4];
+                vst1q_f32(c, cv);
+                all &= vp_clip_code(c);
+                if (!all) break;
+            }
+#else
             for (u32 k = 0; k < s.count; k++) {
                 float p[4], c[4];
                 vp_rd(x, rec0 + 5u * k, p);
@@ -545,6 +563,7 @@ static int model_run(vpx *x, u32 pc, u32 *kick_at) {
                 all &= vp_clip_code(c);
                 if (!all) break;
             }
+#endif
         } else {
             for (u32 k = 0; k < s.count; k++) {
                 float p[4], c[4];
@@ -580,6 +599,23 @@ static int model_run(vpx *x, u32 pc, u32 *kick_at) {
             return 0;
         }
         st_mesh_room++;
+    }
+    if (all && x->native) {
+        vi7 = rec0 + 5u * s.count;
+        if (s.changed) {
+            vi8 = setup_commit(x, &s, vi7);
+            if (vi8 > vi7) {
+                vp_lq(x, 1, 0x06u, VP_MALL);
+                pkt_putf(vi8 - vi7, vp_F(x, 1));
+                pkt_flush();
+            }
+        }
+        x->vi[6] = s.count;
+        x->vi[7] = (u16)vi7;
+        st_outside++;
+        x->tpc = 0x0010u;
+        (void)kick_at;
+        return 0;
     }
     if (!all && any) {
         if (!x->native || s.count > VMAX || !vp_tag_prim(x, hdr, &prim)

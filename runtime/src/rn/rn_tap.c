@@ -11,6 +11,9 @@
 #include "rn_int.h"
 #include "ps2_perf.h"
 #include "ps2_aspect.h"
+#ifdef PS2_CLEANROOM
+#include "ps2_title_profile.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -216,7 +219,15 @@ static int tap_db_open(ps2_ctx *ctx, void *u) {
     u32 site = ra, via = RN_VIA_DIRECT, emitter;
     u32 slot = OPEN_MAX;
     (void)u;
-    if (in_fn(&fn_ot_open, ra)) {
+    int from_ot_open = in_fn(&fn_ot_open, ra);
+#ifdef PS2_CLEANROOM
+    if (!from_ot_open) {
+        const ps2_title_profile_t *tp = ps2_title_get_active();
+        if (tp && tp->id == PS2_TITLE_SLUS_21346 && (ra - 0x00102B08u) < 0x80u)
+            from_ot_open = 1;
+    }
+#endif
+    if (from_ot_open) {
         site = ot_caller;
         via = RN_VIA_OT;
     } else if (in_fn(&fn_ot_init, ra) || in_fn(&fn_ot_link, ra)) {
@@ -332,6 +343,10 @@ static int tap_flush(ps2_ctx *ctx, void *u) {
     }
     in_flush = 1;
     if (dc) {
+#ifdef PS2_CLEANROOM
+        const ps2_title_profile_t *tp = ps2_title_get_active();
+        if (tp && tp->id != PS2_TITLE_SLUS_20851) return 0;
+#endif
         u32 idx = ps2_r8(dc + 363u) & 1u;
         u32 vif = ps2_r32(dc + 340u), gif = ps2_r32(dc + 344u);
         dc_ranges[0].lo = ps2_r32(dc + 324u + 4u * idx);
@@ -519,6 +534,28 @@ void rn_tap_cr_flush(ps2_ctx *ctx) {
     tap_flush(ctx, NULL);
 }
 
+void rn_tap_on_field_end(void) {
+#ifdef PS2_CLEANROOM
+    if (!rn_taps_on) return;
+    const ps2_title_profile_t *tp = ps2_title_get_active();
+    if (!tp || tp->id == PS2_TITLE_SLUS_20851) return;
+    if (!cr_flush_seen) {
+        cr_flush_seen = 1;
+        note_capture();
+        send_tag(RN_TAG_SCENE, screen_key, 0u);
+        {
+            ps2_aspect_state ast;
+            if (ps2_aspect_ee_frame_seq() > 0u)
+                ps2_aspect_ee_current(&ast);
+            else
+                ps2_aspect_ee_update(&ast);
+            send_tag(RN_TAG_ASPECT, (u32)ast.mode, ps2_aspect_f2u(ast.k_horiz));
+        }
+        in_flush = 1;
+    }
+#endif
+}
+
 static void tap_cr_group_common(ps2_ctx *ctx, u32 group_addr) {
     u32 pkt = ps2_arg(ctx, 1);
     u32 best_slot = OPEN_MAX, best_cur = 0;
@@ -621,11 +658,23 @@ void rn_tap_cr_sun_zsample_after(ps2_ctx *ctx) { tap_cr_writer_after(ctx, 0x0011
 void rn_tap_cr_sun_chain_enter(ps2_ctx *ctx)   { tap_cr_writer_enter(ctx, 0x0011AAF0u); }
 void rn_tap_cr_sun_chain_after(ps2_ctx *ctx)   { tap_cr_writer_after(ctx, 0x0011AAF0u); }
 void rn_tap_cr_sun_flare_enter(ps2_ctx *ctx) {
+#ifdef PS2_CLEANROOM
+    const ps2_title_profile_t *tp = ps2_title_get_active();
+    if (!tp || (tp->caps & PS2_TITLE_CAP_RN_FIXES))
+        rn_fixes_cr_flare_enter(ctx);
+#else
     rn_fixes_cr_flare_enter(ctx);
+#endif
     tap_cr_writer_enter(ctx, 0x00118BC8u);
 }
 void rn_tap_cr_sun_flare_after(ps2_ctx *ctx) {
+#ifdef PS2_CLEANROOM
+    const ps2_title_profile_t *tp = ps2_title_get_active();
+    if (!tp || (tp->caps & PS2_TITLE_CAP_RN_FIXES))
+        rn_fixes_cr_flare_after(ctx);
+#else
     rn_fixes_cr_flare_after(ctx);
+#endif
     tap_cr_writer_after(ctx, 0x00118BC8u);
 }
 void rn_tap_cr_sun_ghost_enter(ps2_ctx *ctx)   { tap_cr_writer_enter(ctx, 0x001B0680u); }

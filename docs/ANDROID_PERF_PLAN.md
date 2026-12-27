@@ -293,11 +293,73 @@ During initial **Xiaomi 14T (Mali-G615 MC6, `dualSrcBlend=0`, `roaa=1`, `feedbac
 
 ---
 
-## 11. Next-Session Optimization Roadmap (Prioritized)
+## 11. `SLUS-21346` Performance Optimization Phase (Waves 1–3.6)
 
-1. **P0 — `SLUS-21346` 3D Stage Benchmarking (`GSCAP2` + `-ProfilePasses`):** Capture reference `.gscap` scenes for `SLUS-21346` Stage 1 / heavy combat on both **Xiaomi 14T (Mali-G615 MC6)** and **Xiaomi Pad 7 (Adreno 732)** to measure `rn_vp` native vs fallback ratios and GPU bottlenecks alongside `SLUS-20851`.
-2. **P0 — Texture Upload Churn & `ac5_gfxq` Reduction (`72.35%` busy, `37,725` uploads / 10.17s):** Investigate why live Mission Stage 5 (`SLUS-20851`) triggers ~3,700 uploads/s (`tex 3.423 ms/f` / `20.52%`, `vu 3.059 ms/f` / `18.35%`, `trx 2.125 ms/f` / `12.74%`). Audit CLUT/cache-key misses, partial updates, and soft-cap eviction thrashing in `ps2_gs.c` and `ps2_video.c`.
-3. **P0 — Closing the Remaining ~3.5 ms Mali-G615 GPU Gap at `2x` (`20.161 ms` avg, `p95 34.434 ms` → locked 60 FPS):** Profile and optimize `SNAP_SELF` / `selfreads` (`5,628` live = `~12/f`, `17` spans in Stage 1 replay), remaining `Span #048` (`2.817 ms`, `26.8%` of Stage 1), `rt9` (`0.743 ms`), and `Span #008` (`0.684 ms`).
-4. **P1 — Pass 6G: Android ADPF (`APerformanceHintManager`, API 33+ via `dlsym`):** Wire `[ee_th, q_thread, render_thread]` to an ADPF hint session to stabilize big-core scheduling and curb `p95` frame-time spikes (`34.434 ms`) under sustained thermal load.
-5. **P1 — Xiaomi Pad 7 (Adreno 732) Cross-Device A/B Verification:** Run `replay-bench -ProfilePasses`, pixel-diff, and live Mission Stage 5 telemetry on Pad 7 to verify Pass 6F.1, Pass 6D, Pass 5E (`gs_fast.frag.spv`), and `AC5PIPE4`, plus evaluate Adreno `gpu_upscale_ms` (`1.8–3.0 ms` at `3200x2136`).
-6. **P2 — Optional EE JIT Power/Thermal Polish, Multi-Mission QA & Release:** Lower integer `DIV`/`DIVU` (`div_calls: 408k–537k`, #1 remaining EE JIT helper) and `CTC2`/`VOPMULA`/`VOPMSUB` (`cop2_calls: 616k`); run Mission 2+ playthrough QA for unimplemented VU1 microprograms (`3AA410`, `3ACFE0`, `3AE110`, `3BC600`) & minor FMV subtitle font glitch; port `ps2_ipu.c` to fast integer/NEON IDCT; complete Phase 5 mid-range preset calibration, sustained thermal/LMK soak tests, and cut the next GitHub prerelease APK.
+Completed multi-wave optimization of **`SLUS-21346`** on both **Xiaomi Pad 7 (`8e30cfb7`, Snapdragon 7+ Gen 3 / Adreno 732, `3200×2136`)** and **Xiaomi 14T (`6PC6VS59ZLLVWCLB`, Dimensity 8300-Ultra / ARM Mali-G615 MC6, `2712×1220`)**, achieving **locked 60 FPS** in Hangar and Stage 1 on both devices with native sun occlusion/lens ghosts enabled and zero `SLUS-20851` regression.
+
+### Summary of Completed Waves
+
+- **Wave 1 (Multi-Title `GSCAP2` + Pass 6G ADPF + Dual-GPU Baselines):**
+  - Added `ps2_title_find_by_id()` (`ps2_title_profile.h`, `title_registry.c`), stamped `g_hdr.reserved[0] = (u32)tp->id` in `ps2_capture.c`, exposed `rn_vp_slot_stat_t` / `rn_vp_get_slot_stats()` / `rn_vp_reset_stats()` (`rn.h`, `rn_vp.c`), and added `PS2_REPLAY_TITLE`/`PS2_RN_VP` replay resolution across `ps2_android_replay.c`, `AeroActivity.java`, `ac5_adb.ps1`, and `ps2_android_agent.cpp`.
+  - Added 3-thread Android ADPF (`APerformanceHintManager`, API 33+ via `dlsym`) binding `RENDER`, `GFXQ`, and `EE` (`ps2_android.h`, `ps2_android.c`, `ps2_video.c`, `ps2_gfxq.c`, `ps2_main.c`).
+- **Wave 2A & 2B (P0 CPU/GPU Optimizations):**
+  - `ps2_gs.c`: identical-TRX verify-skip (`uprec_invalidate_all()`, `uprec_find_exact()`, `trx_skip_abort_to_write()` — skipped `164,076` transfers / `470.3 MB` in Hangar replay, cutting `tex_misses` `-73.7%` Hangar and `-69.0%` Menu) plus exact `texcache[slot].clo`/`chi` bounds (`0..0` non-indexed, `cbp..cbp+(256|2048)` indexed).
+  - `rn_vp_model.c`: ARM64 NEON frustum clip-test (`vfmaq_laneq_f32`) + fast-exit skipping `convert_records()` for wholly culled batches (`54.8%` of Hangar's `3,376` batches/f).
+  - `ps2_video.c`: relaxed Pass 5B-1 UV check for `tex_rt != 0` to `[-0.5, img_size - 0.5]` (routing all 21 `Span #046` cloud draws to `GS_FAST_LINEAR`) and split out dedicated non-AF linear `sampler_rt` for `rts[k].set`/`sset` (`Span #046` `-19.2%` Adreno / `-22.8%` Mali; pixel-diff `max=0..2`, `>5=0.000%`).
+  - `ps2_gfxq.c` / `ps2_capture.c`: freed `q_buf` in `ps2_gfxq_shutdown()` and auto-restored async `gfxq` via `ps2_gfxq_notify_capture_done()`.
+- **Wave 2C (Critical MediaTek ADPF `uclamp.max` Starvation Fix):**
+  - **Root Cause:** On MediaTek Dimensity PowerHAL, `APerformanceHint_reportActualWorkDuration()` sets a tight `[uclamp.min, uclamp.max]` band (`uclamp.max ≈ uclamp.min + 8`) on every TID in the session. Reporting only `max(SDLThread, gpu_ns)` (~3–6 ms in Hangar on Mali-G615) omitted `ac5_gfxq`, clamping it to `uclamp.max = 286–327` (28–32% CPU) and slowing CPU phases by 3.0–3.75×.
+  - **Fix:** Measured real per-field active `ac5_gfxq` CPU work (`ps2_android_adpf_note_gfxq_ns()` with `>= 20 ms` backlog overload signal and render-stall fallback `>= 18 ms`), merged `max(frame_ns, gfxq_ns)` against a `13.33 ms` headroom target, added `AGENT_CMD adpf on|off|status`, and disabled ADPF during uncapped `replay-bench`.
+  - **Result (Xiaomi 14T Live Hangar, `2x`):** jumped from **`29.85 FPS` (baseline) / `34.30 FPS` (W2B)** to **locked `60.11 FPS`** (`over_16ms: 0`, `dropped: 0`, `ac5_gfxq 9.79 ms/f`, `uclamp=605`, `cpu7` boosted `400 MHz -> 2.0 GHz`).
+- **Wave 3 / 3.5 / 3.6 (`SLUS-21346` `rn-sun`, `present_fast.frag` & RT/Texture Memory Tuning):**
+  - Enabled **`SLUS-21346` `rn-sun`** (`hooks_21346.c` `15` hooks, `profile_21346.c` `caps = PS2_TITLE_CAP_RN_SUN`, `jit_version_salt = 4u`, `rn_tap.c` guarding `rn_fixes_cr_flare_*` on `PS2_TITLE_CAP_RN_FIXES` and recognizing `ot_open` `0x00102B08u` size `0x80u`). Added `rn_tap_on_field_end()` called from `ps2_gfxq_field()` so `cr_flush_seen` resets `n_ranges` every frame (eliminating 32,768 range overflow), and added `SUN_CLUT_GHOST_21346 = 0x003FF000u` alongside `0x003F6000u` in `rn_sun.c`. Live-verified on both devices (`first flare cbp=3F4000`, `first ghost cbp=3FF000`; user confirmed sun no longer bleeds through aircraft and lens ghosts render cleanly).
+  - Added dedicated **`runtime/shaders/present_fast.frag`** (`900 B` SPV, **`28` SPIR-V shaders total**) for default Bilinear upscale with no postfx/shrink, eliminating Adreno 732 GPR pressure from the `present.frag` uber-shader at `3200×2136` (**`gpu_upscale_ms` `2.961 -> 0.633 ms`, `-78.6%`**), and fixed `ov_comp` `present:` log spam.
+  - Added lazy `D32_SFLOAT` depth allocation (`ensure_target_depth()`), Android idle RT reclamation (`reclaim_idle_targets()`, tuned in Wave 3.6 to `1,800` frames / 30 s idle checked every `600` frames / 10 s), Wave 3.6 Android texture caps (`VK_MAX_TEXTURES = 4096`, `VK_TEX_BYTES = 160 MB`, `soft_cap = 3072 / 128 MB`, `TEXMEM_MAX_BLOCKS = 16`), and `vk_mem` JSON telemetry (fixing Wave 3 `own_mem_allocs = 15,804` and Wave 3.5 `uploads = 12,634` / `over_16ms = 10` churn).
+  - Build verified: `app-benchmark.apk` (`5,982,863` B) deployed on both devices and `app-release.apk` (`5,982,819` B) built cleanly.
+
+### Table 11A — Deterministic `GSCAP2` Replay A/B (`2x`, `-NoPresent` unless noted, `exact_match=True`)
+
+| Scene (`out/scenes_21346/`) | Device / GPU | Baseline `gpu_scene` (ms) | W2B `gpu_scene` (ms) | W3.5 `gpu_scene` (ms) | `wall` (ms/f) (Base -> W2B) | `eff_fps` (Base -> W2B) | `gpu_fps` (Base -> W2B) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `SLUS-21346` Menu | Pad 7 (`Adreno 732`) | `4.559` | `5.136` | — | `8.496 -> 10.380` | `118.95 -> 97.91` | `219.32 -> 195.29` |
+| `SLUS-21346` Menu | 14T (`Mali-G615`) | `4.890` | `4.736` | — | `13.293 -> 11.375` (`-14.4%`) | `75.28 -> 88.04` | `203.31 -> 210.02` |
+| `SLUS-21346` Hangar | Pad 7 (`Adreno 732`) | `8.541` | `8.506` | — | `21.616 -> 16.021` (`-25.9%`) | `46.27 -> 63.00` (`+36.2%`) | `117.06 -> 117.54` |
+| `SLUS-21346` Hangar | 14T (`Mali-G615`) | `5.759` | `5.914` | — | `23.408 -> 21.392` | `42.73 -> 48.09` | `172.74 -> 168.55` |
+| `SLUS-21346` Stage 1 | Pad 7 (`Adreno 732`) | `9.760` | **`8.302`** (`-14.9%`) | `10.992` *(present)* | `12.772 -> 10.291` (`-19.4%`) | `78.61 -> 97.17` | `102.69 -> 120.45` |
+| `SLUS-21346` Stage 1 | 14T (`Mali-G615`) | `12.509` | **`10.745`** (`-14.1%`) | `11.245` | `16.579 -> 12.592` (`-24.0%`) | `60.74 -> 79.42` | `79.77 -> 92.75` |
+| `SLUS-20851` `bench_stage1.gscap` | Pad 7 (`Adreno 732`) | `9.649` | **`8.693`** | `9.598` | `26.772 -> 11.523` (`W3.5: 14.144`) | `37.35 -> 86.89` (`W3.5: 70.85`) | `103.63 -> 115.26` (`W3.5: 104.35`) |
+
+### Table 11B — Live `SLUS-21346` Hardware Verification (`2x`)
+
+| Scene | Device / Resolution | Wave / Config | `vk.fps` | `gpu_ms` avg (`scene` / `upscale`) | `over_16ms` | `rss_mb` | `tex` (`slots` / `MB`) |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| Hangar | 14T (`2712×1220`) | Baseline | `29.85` | `2.935` (`2.133` / `0.801`) | `5` | `509.00` | `600` / `23.70` |
+| Hangar | 14T (`2712×1220`) | W2B (pre-ADPF fix) | `34.30` | `2.947` (`2.141` / `0.806`) | `3` | `514.85` | `618` / `23.81` |
+| Hangar | 14T (`2712×1220`) | **W2C (ADPF fix)** | **`60.11`** | `4.434` (`3.832` / `0.601`) | **`0`** | `522.70` | `602` / `23.69` |
+| Hangar | Pad 7 (`3200×2136`) | Baseline | **`60.07`** | `11.559` (`8.716` / `2.844`) | **`0`** | `302.09` | `611` / `23.75` |
+| Stage 1 | 14T (`2712×1220`) | Baseline | `57.45` | `7.673` (`7.029` / `0.644`) | `51` | `1,233.61` | `4,556` / `157.43` |
+| Stage 1 | 14T (`2712×1220`) | **W2C (ADPF fix)** | **`60.05`** | `9.985` (`9.447` / `0.538`) | **`0`** | `1,298.57` | `5,441` / `151.00` |
+| Stage 1 | 14T (`2712×1220`) | W3.5 *(fixed by W3.6 caps)* | `60.20` | `10.912` (`10.492` / `0.420`) | `10` | `1,215.43` | `2,560` / `94.19` |
+| Stage 1 | Pad 7 (`3200×2136`) | W2C (pre-`present_fast`) | `60.07` | `13.504` (`10.544` / `2.961`) | `0` | `518.93` | `4,738` / `160.50` |
+| Stage 1 | Pad 7 (`3200×2136`) | **W3.5 (`present_fast.frag`)** | **`59.97`** | **`11.112`** (`10.480` / **`0.633`**, **`-78.6%`**) | **`0`** | **`451.61`** | `2,560` / `107.64` |
+
+---
+
+## 12. Next-Session Optimization & Bugfix Roadmap (Prioritized)
+
+### Completed (Moved Out of Backlog)
+- `SLUS-21346` 3D Stage `GSCAP2` benchmarking & `-ProfilePasses` across both Adreno 732 and Mali-G615 (Wave 1).
+- Pass 6G Android ADPF (`APerformanceHintManager`, API 33+ via `dlsym`) + MediaTek `uclamp.max` critical-path fix (Wave 1 / 2C).
+- Adreno 732 `gpu_upscale_ms` at `3200×2136` via `present_fast.frag` (`2.961 -> 0.633 ms`, `-78.6%`, Wave 3.5).
+- `SLUS-21346` native sun occlusion & lens ghosts (`rn-sun`, `15` hooks, `0x003FF000u` ghost CLUT, Wave 3).
+
+### User-Reported `SLUS-21346` Known Issues (Next-Session QA / Bugfix Targets)
+1. **P0 — `SLUS-21346` Post-Mission / Crash Replay Direction Snapping:** Aircraft snaps direction unexpectedly during post-mission/crash replays. Likely the same IEEE-754 RN quaternion SLERP `+1 ULP > 1.0f` / `acosf` domain overshoot already fixed for `SLUS-20851` (`0x00310450`, `0x0032A808`, `0x00372570`) — locate and port the equivalent hooks to `SLUS-21346`.
+2. **P0 — `SLUS-21346` Intermittent Aircraft Physics Glitches:** Aircraft occasionally shifts/teleports unexpectedly without corresponding player input. Audit EE JIT / COP1 / VU0 precision and math helpers in `SLUS-21346` flight physics.
+3. **P0 — `SLUS-21346` Close-Range Terrain Corruption on Adreno GPUs:** Terrain occasionally corrupts when approached closely on Adreno devices (not observed on Mali during testing). Investigate Adreno-specific `rn_vp_terrain.c` clipping, Vulkan DATE RP-split/barriers, or texture cache behavior.
+4. **P1 — `SLUS-21346` FMV Audio Desync & Video Slowdown:** Port `ps2_ipu.c` from scalar double IDCT to fast integer/NEON IDCT and audit IPU + `ps2_nustream.c` / CHD audio-video sync pacing.
+5. **P1 — `SLUS-21346` Intermittent Subtitle Corruption:** Occasional corrupted/glitched subtitle rendering. Audit `ps2_gs.c` TRX verify-skip and CLUT invalidation on dynamic font/subtitle pages.
+
+### Remaining Performance & Parity Targets
+6. **P1 — `SLUS-20851` Mali-G615 Mission Stage 5 Remaining ~3.5 ms GPU Gap & RSS:** Audit `SLUS-20851` `SNAP_SELF` / `selfreads` (`~12/f`), remaining `Span #048` (`2.817 ms`), `rt9` (`0.743 ms`), `Span #008` (`0.684 ms`), and Mali texture RSS (`~1.2 GB` in heavy scenes).
+7. **P2 — Optional EE JIT Power/Thermal Polish, Parity & Release:** Lower integer `DIV`/`DIVU` (`div_calls: 408k–537k`) and `CTC2`/`VOPMULA`/`VOPMSUB` (`cop2_calls: 616k`); run Mission 2+ QA for unimplemented VU1 microprograms (`3AA410`, `3ACFE0`, `3AE110`, `3BC600`); advance `SLUS-21346` Tier 2/3 feature parity; complete Phase 5 mid-range preset calibration and sustained thermal/LMK soak tests.

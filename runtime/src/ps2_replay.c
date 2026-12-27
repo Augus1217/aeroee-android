@@ -615,6 +615,7 @@ void ps2_modapi_input(ps2_pad_state *pads, int ports) { (void)pads; (void)ports;
 
 void ps2_capture_report(const char *why) { (void)why; }
 int rn_taps_on;
+void rn_tap_on_field_end(void) {}
 void rn_dma_attrib_slow(int ch, u32 tadr) { (void)ch; (void)tadr; }
 int rn_intents_pending;
 void rn_dma_transfer_slow(int ch, u32 madr, u32 qwc, int after) {

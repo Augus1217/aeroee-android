@@ -130,6 +130,22 @@ void ps2_android_dismiss_update_banner(void);
 void ps2_android_get_update_info(ps2_update_info *out);
 int  ps2_android_update_available(void);
 
+enum {
+    PS2_ADPF_THREAD_RENDER = 0,
+    PS2_ADPF_THREAD_GFXQ   = 1,
+    PS2_ADPF_THREAD_EE     = 2
+};
+
+void ps2_android_adpf_register_tid(int slot);
+void ps2_android_adpf_report_frame_ns(int64_t actual_ns, int64_t target_ns);
+void ps2_android_adpf_note_gfxq_ns(int64_t work_ns);
+void ps2_android_adpf_set_paused(int paused);
+void ps2_android_adpf_set_enabled(int enabled);
+int  ps2_android_adpf_is_enabled(void);
+int64_t ps2_android_adpf_get_last_gfxq_ns(void);
+void ps2_android_adpf_get_status(int *supported, int *active,
+                                 int *tid_count, int64_t *last_ns);
+
 #ifdef __cplusplus
 }
 #endif

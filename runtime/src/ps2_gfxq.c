@@ -29,6 +29,7 @@ void ps2_request_exit(void);
 
 int ps2_gfxq_on;
 static int g_gfxq_want_sync;
+static int g_gfxq_restore_async;
 
 enum {
     GQ_WRAP = 0,
@@ -291,16 +292,23 @@ static void *q_main(void *unused) {
     q_is_worker = 1;
 #ifdef __ANDROID__
     pthread_setname_np(pthread_self(), "ac5_gfxq");
+    ps2_android_adpf_register_tid(PS2_ADPF_THREAD_GFXQ);
 #endif
     ps2_host_prof_attach("gfx");
     u64 speed_burst=0;
     int speed_on=ps2_speed_enabled();
+#ifdef __ANDROID__
+    u64 adpf_burst_t0 = 0, adpf_field_ns = 0;
+#endif
     pthread_mutex_lock(&q_lock);
     for (;;) {
         speed_on = ps2_speed_enabled();
         if (!speed_on) speed_burst = 0;
         while (q_running && __atomic_load_n(&q_head, __ATOMIC_SEQ_CST) == q_tail) {
             if (speed_burst) { speed_work_ns += gq_now_ns()-speed_burst; speed_burst=0; }
+#ifdef __ANDROID__
+            if (adpf_burst_t0) { adpf_field_ns += gq_now_ns() - adpf_burst_t0; adpf_burst_t0 = 0; }
+#endif
             __atomic_store_n(&q_busy, 0, __ATOMIC_SEQ_CST);
             pthread_cond_broadcast(&q_idle);
             if (__atomic_load_n(&q_head, __ATOMIC_SEQ_CST) != q_tail) break;
@@ -310,6 +318,9 @@ static void *q_main(void *unused) {
         if (!q_running && __atomic_load_n(&q_head, __ATOMIC_SEQ_CST) == q_tail) break;
         __atomic_store_n(&q_busy, 1, __ATOMIC_SEQ_CST);
         if (!speed_burst && speed_on) speed_burst=gq_now_ns();
+#ifdef __ANDROID__
+        if (!adpf_burst_t0) adpf_burst_t0 = gq_now_ns();
+#endif
         size_t tail = q_tail, head = __atomic_load_n(&q_head, __ATOMIC_ACQUIRE);
         unsigned records = 0;
         int field = 0, corrupt = 0;
@@ -341,6 +352,17 @@ static void *q_main(void *unused) {
                 ps2_vu1_speed_counters(&speed_vu_runs,&speed_vu_insns,&speed_vu_guards);
             }
             if (speed_burst) { u64 now=gq_now_ns(); speed_work_ns+=now-speed_burst; speed_burst=now; }
+#ifdef __ANDROID__
+            {
+                u64 now = gq_now_ns();
+                if (adpf_burst_t0) { adpf_field_ns += now - adpf_burst_t0; adpf_burst_t0 = now; }
+                int backlog = (q_fields_pending >= q_field_depth);
+                int64_t rep_ns = (int64_t)adpf_field_ns;
+                if (backlog && rep_ns < 20000000LL) rep_ns = 20000000LL;
+                ps2_android_adpf_note_gfxq_ns(rep_ns);
+                adpf_field_ns = 0;
+            }
+#endif
             q_fields_pending--;
         }
         if (q_producer_waiting > 0)
@@ -426,6 +448,10 @@ void ps2_gfxq_shutdown(void) {
     pthread_cond_broadcast(&q_not_empty);
     pthread_mutex_unlock(&q_lock);
     pthread_join(q_thread, NULL);
+    free(q_buf);
+    q_buf = NULL;
+    q_cap = 0;
+    q_head = q_tail = q_producer_tail = q_reserved_end = 0;
     ps2_gfxq_on = 0;
 }
 
@@ -434,6 +460,11 @@ int ps2_gfxq_blocks_capture(void) { return ps2_gfxq_on; }
 void ps2_gfxq_request_sync_for_capture(void) {
     if (ps2_gfxq_on)
         __atomic_store_n(&g_gfxq_want_sync, 1, __ATOMIC_RELEASE);
+}
+
+void ps2_gfxq_notify_capture_done(void) {
+    if (__atomic_load_n(&g_gfxq_restore_async, __ATOMIC_ACQUIRE) == 1)
+        __atomic_store_n(&g_gfxq_restore_async, 2, __ATOMIC_RELEASE);
 }
 
 void ps2_gfxq_report(void) {
@@ -543,6 +574,10 @@ int ps2_gfxq_field(void) {
     if (ps2_gfxq_on && __atomic_load_n(&g_gfxq_want_sync, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&g_gfxq_want_sync, 0, __ATOMIC_RELAXED);
         ps2_gfxq_shutdown();
+        __atomic_store_n(&g_gfxq_restore_async, 1, __ATOMIC_RELEASE);
+    } else if (!ps2_gfxq_on && __atomic_load_n(&g_gfxq_restore_async, __ATOMIC_ACQUIRE) == 2) {
+        __atomic_store_n(&g_gfxq_restore_async, 0, __ATOMIC_RELEASE);
+        ps2_gfxq_init();
     }
     if (!ps2_gfxq_on) {
         u64 start = ps2_speed_enabled() ? gq_now_ns() : 0;
@@ -551,6 +586,7 @@ int ps2_gfxq_field(void) {
             speed_present_ns += gq_now_ns()-start; speed_present_n++;
             ps2_vu1_speed_counters(&speed_vu_runs,&speed_vu_insns,&speed_vu_guards);
         }
+        rn_tap_on_field_end();
         return result;
     }
     pthread_mutex_lock(&q_lock);
@@ -569,6 +605,7 @@ int ps2_gfxq_field(void) {
     { u8 *r = q_reserve(1);
       put8(r, 0, GQ_FIELD);
       q_commit(1); }
+    rn_tap_on_field_end();
     return 1;
 }
 

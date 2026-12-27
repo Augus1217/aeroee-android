@@ -18,6 +18,7 @@
 
 #define SUN_CLUT_FLARE 0x003F4000u
 #define SUN_CLUT_GHOST 0x003F6000u
+#define SUN_CLUT_GHOST_21346 0x003FF000u
 
 enum { ROLE_UNKNOWN = 0xFF, ROLE_NONE = 0, ROLE_ZSAMPLE, ROLE_CHAIN, ROLE_FLARE, ROLE_GHOST };
 
@@ -173,7 +174,8 @@ int rn_sun_claim_prim(const struct ps2_vk_state *st, int kind,
                     cbp, (u32)(t0 & 0x3FFFull) * 256u, chain.tmpl_tbp,
                     st->alpha_a, st->alpha_b, st->alpha_c, st->alpha_d);
         }
-        if (cbp != SUN_CLUT_GHOST && cbp != SUN_CLUT_FLARE) return 0;
+        int is_ghost_clut = (cbp == SUN_CLUT_GHOST || cbp == SUN_CLUT_GHOST_21346);
+        if (!is_ghost_clut && cbp != SUN_CLUT_FLARE) return 0;
         if (chain.tmpl_frame != now) return 0;
         if (st->alpha_a == 0u && st->alpha_b == 2u && st->alpha_d == 1u)
             nd.pass = PS2_VK_NATIVE_SUN_GHOST;
@@ -181,7 +183,7 @@ int rn_sun_claim_prim(const struct ps2_vk_state *st, int kind,
             nd.pass = PS2_VK_NATIVE_SUN_GHOST_SUB;
         else
             return 0;
-        nd.tex = decode(1, t0, cbp == SUN_CLUT_GHOST ? chain.tmpl_tbp : 0u);
+        nd.tex = decode(1, t0, is_ghost_clut ? chain.tmpl_tbp : 0u);
         if (last_ghost_frame != now) { last_ghost_frame = now; st_sun.frames_ghost++; }
     }
     if (nd.tex == ~0u) return 0;

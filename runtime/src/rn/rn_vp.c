@@ -493,6 +493,31 @@ void rn_vp_get_totals(u64 *native_runs, u64 *fallback_runs, u64 *unrec_runs) {
     if (unrec_runs)    *unrec_runs    = unrecognised_runs;
 }
 
+unsigned rn_vp_get_slot_stats(rn_vp_slot_stat_t *out, unsigned cap) {
+    unsigned n = N_PROGS;
+    if (!out || cap == 0u) return 0u;
+    if (n > cap) n = cap;
+    for (unsigned i = 0; i < n; i++) {
+        out[i].name = progs[i].name ? progs[i].name : "?";
+        out[i].start = progs[i].start;
+        out[i].end = progs[i].end;
+        out[i].has_fn = progs[i].fn != NULL;
+        out[i].runs = progs[i].runs;
+        out[i].declined = progs[i].declined;
+        out[i].declined_init = progs[i].declined_init;
+    }
+    return n;
+}
+
+void rn_vp_reset_stats(void) {
+    for (u32 i = 0; i < N_PROGS; i++) {
+        progs[i].runs = 0u;
+        progs[i].declined = 0u;
+        progs[i].declined_init = 0u;
+    }
+    unrecognised_runs = 0u;
+}
+
 void rn_vp_report(void) {
     if (!rn_vp_mode) return;
     for (u32 i = 0; i < N_PROGS; i++)

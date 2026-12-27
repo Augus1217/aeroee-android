@@ -55,6 +55,9 @@ uint64_t ps2_kernel_vblank_count(void);
 void ps2_kernel_report(void);
 void ps2_dump_trace(const char *why);
 extern uint8_t *ps2_ram;
+void ps2_vk_get_mem_stats(uint32_t *rt_created, uint32_t *rt_depth_created,
+                          uint32_t *rt_snap_created, uint32_t *texmem_blocks,
+                          uint64_t *texmem_bytes, uint64_t *own_mem_allocs);
 }
 
 namespace {
@@ -187,6 +190,11 @@ void write_status_json(char *out, int cap, bool include_dump) {
 #ifdef __ANDROID__
     ps2_gyro_state gst;
     ps2_gyro_get_state(&gst);
+    int adpf_sup = 0, adpf_act = 0, adpf_tids = 0;
+    int adpf_en = ps2_android_adpf_is_enabled();
+    int64_t adpf_last_ns = 0;
+    int64_t adpf_gfxq_ns = ps2_android_adpf_get_last_gfxq_ns();
+    ps2_android_adpf_get_status(&adpf_sup, &adpf_act, &adpf_tids, &adpf_last_ns);
 #endif
 
     float host_fps = 0.0f;
@@ -222,6 +230,7 @@ void write_status_json(char *out, int cap, bool include_dump) {
         "\"flight_fov\":{\"active\":%s,\"scale\":%.3f,\"base\":%.3f,\"dyn_offset\":%.4f,\"kick\":%.2f,\"cockpit\":%s,\"view_mode\":%d},"
 #ifdef __ANDROID__
         "\"gyro\":{\"mode\":%d,\"available\":%s,\"open\":%s,\"active\":%s,\"rot\":%d,\"sens\":%.2f,\"world_yaw\":%s,\"view_mask\":%d,\"samples\":%llu},"
+        "\"adpf\":{\"supported\":%s,\"enabled\":%s,\"active\":%s,\"tids\":%d,\"last_ms\":%.2f,\"gfxq_ms\":%.2f},"
 #endif
         "\"reloads\":{\"theme\":%d,\"touch\":%d},\"viewport\":{"
         "\"x\":%.1f,\"y\":%.1f,\"w\":%.1f,\"h\":%.1f,\"dpi\":%.2f,"
@@ -286,6 +295,12 @@ void write_status_json(char *out, int cap, bool include_dump) {
         gst.world_yaw ? "true" : "false",
         gst.view_mask,
         (unsigned long long)gst.sample_count,
+        adpf_sup ? "true" : "false",
+        adpf_en ? "true" : "false",
+        adpf_act ? "true" : "false",
+        adpf_tids,
+        (double)adpf_last_ns / 1e6,
+        (double)adpf_gfxq_ns / 1e6,
 #endif
         ps2_ui_mobile_theme_reload_count(),
         ps2_touch_reload_count(),
@@ -625,6 +640,15 @@ void write_perf_json(char *out, int cap, const char *state_label) {
         mem.rss_mb, mem.hwm_mb, mem.vm_size_mb, mem.vm_peak_mb,
         mem.threads, mem.cpu_user_s, mem.cpu_sys_s);
 
+    {
+        uint32_t vkm_rt = 0, vkm_depth = 0, vkm_snap = 0, vkm_blocks = 0;
+        uint64_t vkm_bytes = 0, vkm_own = 0;
+        ps2_vk_get_mem_stats(&vkm_rt, &vkm_depth, &vkm_snap, &vkm_blocks, &vkm_bytes, &vkm_own);
+        app("\"vk_mem\":{\"rt_created\":%u,\"rt_depth\":%u,\"rt_snap\":%u,\"texmem_blocks\":%u,\"texmem_used_mb\":%.2f,\"own_mem_allocs\":%llu},",
+            vkm_rt, vkm_depth, vkm_snap, vkm_blocks, (double)vkm_bytes / (1024.0 * 1024.0),
+            (unsigned long long)vkm_own);
+    }
+
     app("\"phases\":{\"active\":%s,\"wall_s\":%.3f,\"tsc_span\":%llu,\"items\":[",
         ph.active ? "true" : "false", ph.wall_s, (unsigned long long)ph.tsc_span);
     int first = 1;
@@ -696,6 +720,27 @@ void write_perf_json(char *out, int cap, const char *state_label) {
 #ifdef PS2_CLEANROOM
     {
         ps2_jit_prof_t jp;
+        const ps2_title_profile_t *tp = ps2_title_get_active();
+        rn_vp_slot_stat_t slots[32];
+        unsigned sn = rn_vp_get_slot_stats(slots, 32);
+        u64 vp_nat = 0, vp_fb = 0, vp_unrec = 0;
+        rn_vp_get_totals(&vp_nat, &vp_fb, &vp_unrec);
+        app(",\"title_serial\":\"%s\",\"rn_vp\":{\"native\":%llu,\"fallback\":%llu,\"unrec\":%llu,\"slots\":[",
+            (tp && tp->serial) ? tp->serial : "unknown",
+            (unsigned long long)vp_nat, (unsigned long long)vp_fb, (unsigned long long)vp_unrec);
+        unsigned emitted = 0;
+        for (unsigned si = 0; si < sn; si++) {
+            if (!slots[si].runs && !slots[si].declined) continue;
+            app("%s{\"name\":\"", emitted ? "," : "");
+            json_append_escaped(out, (size_t)cap, &pos, slots[si].name);
+            app("\",\"has_fn\":%s,\"runs\":%llu,\"declined\":%llu,\"declined_init\":%llu}",
+                slots[si].has_fn ? "true" : "false",
+                (unsigned long long)slots[si].runs,
+                (unsigned long long)slots[si].declined,
+                (unsigned long long)slots[si].declined_init);
+            emitted++;
+        }
+        app("]}");
         ps2_arm64_jit_prof_snapshot(&jp);
         app(",\"jit_prof\":{");
         write_jit_prof_fields(out, (size_t)cap, &pos, jp);
@@ -703,6 +748,22 @@ void write_perf_json(char *out, int cap, const char *state_label) {
     }
 #endif
 
+#ifdef __ANDROID__
+    {
+        int adpf_sup = 0, adpf_act = 0, adpf_tids = 0;
+        int adpf_en = ps2_android_adpf_is_enabled();
+        int64_t adpf_last_ns = 0;
+        int64_t adpf_gfxq_ns = ps2_android_adpf_get_last_gfxq_ns();
+        ps2_android_adpf_get_status(&adpf_sup, &adpf_act, &adpf_tids, &adpf_last_ns);
+        app(",\"adpf\":{\"supported\":%s,\"enabled\":%s,\"active\":%s,\"tids\":%d,\"last_ms\":%.2f,\"gfxq_ms\":%.2f}",
+            adpf_sup ? "true" : "false",
+            adpf_en ? "true" : "false",
+            adpf_act ? "true" : "false",
+            adpf_tids,
+            (double)adpf_last_ns / 1e6,
+            (double)adpf_gfxq_ns / 1e6);
+    }
+#endif
     app("}");
 
 #ifdef __ANDROID__
@@ -1530,6 +1591,7 @@ int ps2_agent_exec_command(const char *raw_cmd, char *out_json, int out_cap) {
         ps2_gfxq_perf_set(1, 1);
         ps2_vk_perf_set(1, 1);
 #ifdef PS2_CLEANROOM
+        rn_vp_reset_stats();
         ps2_arm64_jit_prof_set(1, 1);
 #endif
         std::snprintf(out_json, (size_t)out_cap, "{\"ok\":true,\"perf_active\":true,\"phases\":true}");
@@ -1544,6 +1606,7 @@ int ps2_agent_exec_command(const char *raw_cmd, char *out_json, int out_cap) {
         ps2_gfxq_perf_set(1, 1);
         ps2_vk_perf_set(1, 1);
 #ifdef PS2_CLEANROOM
+        rn_vp_reset_stats();
         ps2_arm64_jit_prof_set(1, 1);
 #endif
         std::snprintf(out_json, (size_t)out_cap, "{\"ok\":true,\"perf_active\":true,\"phases\":false}");
@@ -2175,6 +2238,32 @@ int ps2_agent_exec_command(const char *raw_cmd, char *out_json, int out_cap) {
         }
         write_error_json(out_json, out_cap, "update_bad_arg");
         return 0;
+    }
+
+    if (std::strncmp(cmd, "adpf ", 5) == 0) {
+        const char *arg = trim_inplace(cmd + 5);
+        if (SDL_strcasecmp(arg, "off") == 0) {
+            ps2_android_adpf_set_enabled(0);
+        } else if (SDL_strcasecmp(arg, "on") == 0) {
+            ps2_android_adpf_set_enabled(1);
+        } else if (SDL_strcasecmp(arg, "status") != 0) {
+            write_error_json(out_json, out_cap, "adpf_bad_arg");
+            return 0;
+        }
+        int adpf_sup = 0, adpf_act = 0, adpf_tids = 0;
+        int adpf_en = ps2_android_adpf_is_enabled();
+        int64_t adpf_last_ns = 0;
+        int64_t adpf_gfxq_ns = ps2_android_adpf_get_last_gfxq_ns();
+        ps2_android_adpf_get_status(&adpf_sup, &adpf_act, &adpf_tids, &adpf_last_ns);
+        std::snprintf(out_json, (size_t)out_cap,
+            "{\"ok\":true,\"supported\":%s,\"enabled\":%s,\"active\":%s,\"tids\":%d,\"last_ms\":%.2f,\"gfxq_ms\":%.2f}",
+            adpf_sup ? "true" : "false",
+            adpf_en ? "true" : "false",
+            adpf_act ? "true" : "false",
+            adpf_tids,
+            (double)adpf_last_ns / 1e6,
+            (double)adpf_gfxq_ns / 1e6);
+        return 1;
     }
 
     if (ps2_ui_mobile_exec_command(cmd)) {

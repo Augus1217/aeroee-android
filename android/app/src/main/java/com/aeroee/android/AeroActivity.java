@@ -219,6 +219,8 @@ public class AeroActivity extends SDLActivity {
         if (isAgentEnabled()) {
             String[] benchKeys = new String[] {
                 "PS2_REPLAY_BENCH",
+                "PS2_REPLAY_TITLE",
+                "PS2_RN_VP",
                 "PS2_REPLAY_WARMUP",
                 "PS2_REPLAY_LOOPS",
                 "PS2_REPLAY_FIELDS",

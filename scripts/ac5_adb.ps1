@@ -19,6 +19,8 @@ param(
     [int]$Warmup = 1,
     [int]$Scale = 2,
     [string]$CapFile = "",
+    [string]$Title = "",
+    [string]$RnVp = "",
     [string]$PresentMode = "immediate",
     [string]$OutFile = "",
     [switch]$NoPhases,
@@ -497,6 +499,12 @@ switch ($Action) {
             "--es", "PS2_PRESENT_MODE", $PresentMode,
             "--es", "PS2_REPLAY_OUT", $remoteRes
         )
+        if ($Title) {
+            $startArgs += @("--es", "PS2_REPLAY_TITLE", $Title)
+        }
+        if ($RnVp) {
+            $startArgs += @("--es", "PS2_RN_VP", $RnVp)
+        }
         if ($PSBoundParameters.ContainsKey("Frames")) {
             $startArgs += @("--es", "PS2_REPLAY_FIELDS", "$Frames")
         }
@@ -565,6 +573,14 @@ switch ($Action) {
         Write-Host ("  wall_ms_per_field : {0:N3} +- {1:N3} ms (CV {2:N2}%)" -f $s.wall_ms_per_field.mean, $s.wall_ms_per_field.stddev, $s.wall_ms_per_field.cv_pct)
         Write-Host ("  effective_fps     : {0:N2} | gpu_fps: {1:N2}" -f $s.effective_fps.mean, $s.gpu_fps.mean)
         Write-Host ("Counters: draws/f={0:N1} mesh={1} rp={2} snap={3} date_snaps={4} rt_sw={5} colclips={6} tex={7} ({8:N2}MB) rss={9:N1}MB" -f $s.draws_per_frame, $s.mesh_draws, $s.rp_begins, $s.snap_copies, $s.date_snaps, $s.rt_switches, $s.colclips, $s.tex_count, $s.tex_mb, $s.rss_mb)
+        if ($data.title_serial -or $s.rn_vp) {
+            $ts = if ($data.title_serial) { $data.title_serial } else { "unknown" }
+            if ($s.rn_vp) {
+                Write-Host ("Title/VU1: serial={0} vu_runs={1} rn_vp_native={2} fallback={3} unrec={4} tex_hits={5} tex_misses={6}" -f $ts, $s.vu_runs, $s.rn_vp.native, $s.rn_vp.fallback, $s.rn_vp.unrec, $s.tex_hits, $s.tex_misses)
+            } else {
+                Write-Host ("Title: serial={0}" -f $ts)
+            }
+        }
         Write-Host "Saved JSON: $localOut"
         if ($ProfilePasses) {
             $profPull = Invoke-AdbRaw @("-s", $dev, "pull", $remoteProf, $localProf)

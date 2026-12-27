@@ -4,6 +4,7 @@
  */
 
 #include "ps2_title_profile.h"
+#include "rn.h"
 
 /* Forward declarations for SLUS-21346 PS2 SDK HLE overrides (46 entries) */
 void hle_kputs(ps2_ctx *ctx);
@@ -105,9 +106,24 @@ const unsigned k_slus_21346_override_count =
     (unsigned)(sizeof(k_slus_21346_overrides) / sizeof(k_slus_21346_overrides[0]));
 
 const ps2_cleanroom_binding k_slus_21346_hooks[] = {
-    { 0u, NULL }
+    { 0x00100988u, rn_tap_cr_flush },
+    { 0x00102798u, rn_tap_cr_db_open },
+    { 0x001027B8u, rn_tap_cr_db_close },
+    { 0x00102B08u, rn_tap_cr_ot_open },
+    { 0x0016124Cu, rn_tap_cr_sun_zsample_after },
+    { 0x00161268u, rn_tap_cr_sun_zsample_after },
+    { 0x001619E4u, rn_tap_cr_sun_chain_after },
+    { 0x00161A9Cu, rn_tap_cr_sun_flare_after },
+    { 0x00161B70u, rn_tap_cr_sun_ghost_after },
+    { 0x00161BA8u, rn_tap_cr_sun_chain_after },
+    { 0x00161C60u, rn_tap_cr_sun_flare_after },
+    { 0x00164B50u, rn_tap_cr_sun_flare_enter },
+    { 0x00166288u, rn_tap_cr_sun_zsample_enter },
+    { 0x001664B0u, rn_tap_cr_sun_chain_enter },
+    { 0x0016E678u, rn_tap_cr_sun_ghost_enter },
 };
-const unsigned k_slus_21346_hook_count = 0u;
+const unsigned k_slus_21346_hook_count =
+    (unsigned)(sizeof(k_slus_21346_hooks) / sizeof(k_slus_21346_hooks[0]));
 
 const ps2_symbol k_slus_21346_symbols[] = {
     { 0x002FC8A8u, "write" },

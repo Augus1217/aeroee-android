@@ -365,7 +365,7 @@ else()
 endif()
 file(MAKE_DIRECTORY "${SHADER_OUT}")
 set(SPV_FILES)
-foreach(SH gs.vert gs.frag gs_zcopy.frag colclip.frag present.vert present.frag
+foreach(SH gs.vert gs.frag gs_zcopy.frag colclip.frag present.vert present.frag present_fast.frag
            rn_vis.frag rn_sun.vert rn_sun.frag mesh.vert mesh.frag)
   set(SH_DEPS "${CMAKE_SOURCE_DIR}/runtime/shaders/${SH}")
   if(SH STREQUAL "gs.vert" OR SH STREQUAL "gs.frag" OR SH STREQUAL "mesh.vert" OR SH STREQUAL "mesh.frag")

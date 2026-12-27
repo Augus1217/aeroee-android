@@ -12,6 +12,9 @@
 #include "ps2_settings.h"
 #include "ps2_vk.h"
 #include "rn.h"
+#ifdef PS2_CLEANROOM
+#include "ps2_title_profile.h"
+#endif
 
 #include <math.h>
 #include <pthread.h>
@@ -34,6 +37,7 @@ void ps2_gs_trx_stats(u64 *transfers, u64 *pixels);
 void ps2_mmio_w32(u32 a, u32 v);
 void ps2_vu_perf(u64 *insns, u64 *runs);
 void ps2_gs_tex_cache_stats(u64 *hits, u64 *misses, u64 *texels, u64 *scan);
+void ps2_gs_tex_cache_report(void);
 void ps2_gs_cap_save(ps2_gs_capstate *st);
 void ps2_gs_cap_load(const ps2_gs_capstate *st);
 void ps2_vu_cap_load(const ps2_vu_capstate *st);
@@ -41,6 +45,7 @@ void ps2_gif_cap_load(const ps2_gif_capstate *st);
 
 #define RB_CAP (8u << 20)
 #define MAX_BENCH_PASSES 16
+#define MAX_VP_SLOTS 32
 
 typedef struct {
     char cap_path[1024];
@@ -73,6 +78,9 @@ typedef struct {
     double hwm_mb;
     pass_result_t pr;
     ps2_vk_perf_t vk;
+    rn_vp_slot_stat_t vp_slots[MAX_VP_SLOTS];
+    unsigned vp_slot_n;
+    u64 vp_native, vp_fallback, vp_unrec;
 } pass_metrics_t;
 
 typedef struct {
@@ -528,6 +536,14 @@ static void write_result_json(const replay_cfg_t *cfg, const pass_metrics_t *pas
 
     fprintf(f, "{\n");
     fprintf(f, "  \"ok\": true,\n");
+#ifdef PS2_CLEANROOM
+    {
+        const ps2_title_profile_t *tp = ps2_title_get_active();
+        char esc_title[64];
+        json_escape(esc_title, sizeof(esc_title), (tp && tp->serial) ? tp->serial : "unknown");
+        fprintf(f, "  \"title_serial\": \"%s\",\n", esc_title);
+    }
+#endif
     fprintf(f, "  \"capture\": {\"path\": \"%s\", \"level\": \"%s\", \"fields\": %u, \"records\": %llu, \"stream_mb\": %.2f, \"truncated\": %s},\n",
             esc_path, hdr.level == PS2_CAP_LEVEL_DMA ? "dma" : "gs",
             hdr.nfields, (unsigned long long)hdr.nrec,
@@ -564,7 +580,8 @@ static void write_result_json(const replay_cfg_t *cfg, const pass_metrics_t *pas
         fprintf(f, "    \"draws\": %llu, \"draws_per_frame\": %.1f, \"mesh_draws\": %llu, \"rp_begins\": %llu, "
                 "\"snap_copies\": %llu, \"date_snaps\": %llu, \"rt_switches\": %llu, \"colclips\": %llu, "
                 "\"uploads\": %llu, \"selfreads\": %llu, \"new_pipes\": %llu, \"npipes\": %u, "
-                "\"tex_count\": %u, \"tex_mb\": %.2f, \"rss_mb\": %.2f, \"hwm_mb\": %.2f\n",
+                "\"tex_count\": %u, \"tex_mb\": %.2f, \"rss_mb\": %.2f, \"hwm_mb\": %.2f, "
+                "\"vu_runs\": %llu, \"vu_insns\": %llu, \"tex_hits\": %llu, \"tex_misses\": %llu,\n",
                 (unsigned long long)ref->vk.draws,
                 (double)ref->vk.draws / fcnt,
                 (unsigned long long)ref->vk.mesh_draws,
@@ -579,7 +596,33 @@ static void write_result_json(const replay_cfg_t *cfg, const pass_metrics_t *pas
                 ref->vk.npipes,
                 ref->vk.tex_count,
                 (double)ref->vk.tex_bytes / (1024.0 * 1024.0),
-                ref->rss_mb, ref->hwm_mb);
+                ref->rss_mb, ref->hwm_mb,
+                (unsigned long long)ref->pr.vu_runs,
+                (unsigned long long)ref->pr.vu_insns,
+                (unsigned long long)ref->pr.tex_hits,
+                (unsigned long long)ref->pr.tex_misses);
+        fprintf(f, "    \"rn_vp\": {\"native\": %llu, \"fallback\": %llu, \"unrec\": %llu, \"slots\": [",
+                (unsigned long long)ref->vp_native,
+                (unsigned long long)ref->vp_fallback,
+                (unsigned long long)ref->vp_unrec);
+        {
+            unsigned emitted = 0;
+            for (unsigned si = 0; si < ref->vp_slot_n; si++) {
+                const rn_vp_slot_stat_t *st = &ref->vp_slots[si];
+                char esc_nm[64];
+                if (!st->runs && !st->declined) continue;
+                json_escape(esc_nm, sizeof(esc_nm), st->name);
+                fprintf(f, "%s{\"name\": \"%s\", \"has_fn\": %s, \"runs\": %llu, \"declined\": %llu, \"declined_init\": %llu}",
+                        emitted ? ", " : "",
+                        esc_nm,
+                        st->has_fn ? "true" : "false",
+                        (unsigned long long)st->runs,
+                        (unsigned long long)st->declined,
+                        (unsigned long long)st->declined_init);
+                emitted++;
+            }
+        }
+        fprintf(f, "]}\n");
     }
     fprintf(f, "  },\n");
 
@@ -629,10 +672,14 @@ static void *replay_worker_main(void *arg) {
     int n_passes = 0;
     int ok = 1;
 
+    int prev_adpf = ps2_android_adpf_is_enabled();
+    ps2_android_adpf_set_enabled(0);
+
     rf = fopen(cfg->cap_path, "rb");
     if (!rf) {
         ps2_log("AC5ReplayBench: cannot open capture %s", cfg->cap_path);
         write_error_file(cfg->out_path, "cannot_open_capture");
+        if (prev_adpf) ps2_android_adpf_set_enabled(1);
         ps2_video_request_stop();
         return NULL;
     }
@@ -696,6 +743,27 @@ static void *replay_worker_main(void *arg) {
         free(bm);
     }
 
+#ifdef PS2_CLEANROOM
+    {
+        const ps2_title_profile_t *prof = NULL;
+        const char *env_title = getenv("PS2_REPLAY_TITLE");
+        if (env_title && *env_title) {
+            prof = ps2_title_find_by_serial(env_title);
+            if (!prof)
+                ps2_log("AC5ReplayBench: unknown PS2_REPLAY_TITLE='%s', falling back", env_title);
+        }
+        if (!prof && hdr.reserved[0] != 0u)
+            prof = ps2_title_find_by_id((ps2_title_id_t)hdr.reserved[0]);
+        if (!prof)
+            prof = ps2_title_profile_slus_20851();
+        ps2_title_set_active(prof);
+        ps2_log("AC5ReplayBench: active title profile %s (hdr_title=%u, env=%s)",
+                prof ? prof->serial : "none",
+                hdr.reserved[0],
+                (env_title && *env_title) ? env_title : "none");
+    }
+#endif
+    rn_vp_init();
     rn_vp_preparse();
 
     rbuf = (u8 *)malloc(RB_CAP);
@@ -726,6 +794,7 @@ static void *replay_worker_main(void *arg) {
         double t0, dt;
         memset(pm, 0, sizeof(*pm));
         restore_snapshot();
+        rn_vp_reset_stats();
         ps2_vk_perf_set(0, 0);
         ps2_vk_bench_reset_pass();
         if (cfg->phases) ps2_phase_set(1, 1);
@@ -737,6 +806,8 @@ static void *replay_worker_main(void *arg) {
             ps2_vk_screenshot(cfg->shot_path);
         dt = ps2_wall_seconds() - t0;
         ps2_vk_perf_snapshot(&pm->vk);
+        pm->vp_slot_n = rn_vp_get_slot_stats(pm->vp_slots, MAX_VP_SLOTS);
+        rn_vp_get_totals(&pm->vp_native, &pm->vp_fallback, &pm->vp_unrec);
         read_proc_rss(&pm->rss_mb, &pm->hwm_mb);
         ps2_vk_perf_set(0, 0);
         if (cfg->phases) ps2_phase_set(0, 0);
@@ -770,9 +841,11 @@ static void *replay_worker_main(void *arg) {
     else
         write_error_file(cfg->out_path, "no_passes_completed");
     rn_vp_report();
+    ps2_gs_tex_cache_report();
 
 done:
     free_snapshot();
+    if (prev_adpf) ps2_android_adpf_set_enabled(1);
     ps2_video_request_stop();
     return NULL;
 }
@@ -810,7 +883,6 @@ int ps2_android_replay_bench_run(void) {
     ps2_vk_set_bench_mode(cfg.nopresent ? 2 : 1);
 
     rn_dump_init();
-    rn_vp_init();
     ps2_settings_load();
     ps2_android_set_setup_phase(PS2_SETUP_READY, 1.0f, NULL, NULL);
 

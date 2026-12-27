@@ -339,10 +339,13 @@ static u64 gs_vram_epoch;
 
 u32 ps2_gs_frame_count;
 
+static void uprec_invalidate_all(void);
+
 void ps2_gs_init(void) {
     gs_vram = (u8 *)calloc(1, GS_VRAM_SIZE);
     if (!gs_vram) ps2_fatal("cannot allocate GS VRAM");
     gs_reg[GS_PRMODECONT] = 1;
+    uprec_invalidate_all();
     rn_claims_init();
 }
 
@@ -1273,6 +1276,12 @@ static void uprec_lru_push(u32 i, int newest) {
     }
 }
 static int uprec_cur = -1;
+static int trx_skip_slot = -1;
+static u32 trx_skip_off = 0u;
+static u64 gs_stat_trx_skipped = 0u;
+static u64 gs_stat_trx_skipped_bytes = 0u;
+static u64 gs_stat_trx_mismatch = 0u;
+static u64 gs_stat_trx_fresh = 0u;
 static u64 uprec_seq;
 static u32 uprec_id;
 static s32 uprec_head[UPREC_HASH];
@@ -1492,17 +1501,101 @@ static uprec *uprec_find(u32 dbp, u32 dbw, u32 dpsm, u32 need_w, u32 need_h) {
     return best;
 }
 
+static void uprec_invalidate_all(void) {
+    trx_skip_slot = -1;
+    trx_skip_off = 0u;
+    uprec_cur = -1;
+    blk_marking = 0xFFFFFFFFu;
+    for (u32 i = 0; i < uprec_n; i++) {
+        uprecs[i].valid = 0;
+        uprecs[i].lost = 1;
+    }
+    memset(blk_owner, 0, sizeof(blk_owner));
+    memset(blk_slot, 0, sizeof(blk_slot));
+}
+
+static int uprec_find_exact(u32 dbp, u32 dbw, u32 dpsm, u32 x, u32 y,
+                            u32 w, u32 h, u32 need) {
+    if (!uprec_heads_ready || !need) return -1;
+    for (s32 k = uprec_head[uprec_bucket(dbp)]; k >= 0; k = uprecs[k].next) {
+        uprec *r = &uprecs[k];
+        if (r->valid && !r->lost && r->bytes
+            && r->dbp == dbp && r->dbw == dbw && r->dpsm == dpsm
+            && r->x == x && r->y == y && r->w == w && r->h == h
+            && r->need == need)
+            return (int)k;
+    }
+    return -1;
+}
+
+static void trx_skip_abort_to_write(void) {
+    int slot = trx_skip_slot;
+    trx_skip_slot = -1;
+    gs_stat_trx_mismatch++;
+    if (slot < 0 || (u32)slot >= uprec_n) return;
+    uprec *r = &uprecs[slot];
+    if (!r->bytes || r->lost) {
+        u32 raw_dbw = (u32)((gs_reg[GS_BITBLTBUF] >> 48) & 0x3Full) * 64u;
+        uprec_begin(trx_dbp, raw_dbw, trx_dpsm, trx_sax, trx_say, trx_rrw, trx_rrh);
+        if (uprec_cur >= 0) uprecs[uprec_cur].pos = trx_skip_off;
+    } else {
+        r->pos = trx_skip_off;
+        r->valid = 0;
+        r->hashed = 0;
+        r->lost = 0;
+        r->seq = ++uprec_seq;
+        uprec_lru_unlink((u32)slot);
+        uprec_lru_push((u32)slot, 1);
+        r->id = ++uprec_id;
+        if (r->id == 0xFFFFFFFFu) r->id = ++uprec_id;
+        blk_marking = r->id;
+        blk_marking_slot = (u32)slot;
+        uprec_cur = slot;
+    }
+    gs_vram_epoch++;
+    gs_dirty_rect(trx_dbp, trx_dbw ? trx_dbw : 64u, trx_dpsm,
+                  trx_sax, trx_say, trx_rrw, trx_rrh);
+}
+
 static void trx_begin(void) {
     u64 pos = gs_reg[GS_TRXPOS], rg = gs_reg[GS_TRXREG];
     u64 bbc = gs_reg[GS_BITBLTBUF];
-    uprec_begin((u32)((bbc >> 32) & 0x3FFFull) * 256u, (u32)((bbc >> 48) & 0x3Full) * 64u,
-                (u32)((bbc >> 56) & 0x3Full), (u32)((pos >> 32) & 0x7FFull),
-                (u32)((pos >> 48) & 0x7FFull), (u32)(rg & 0xFFFull),
-                (u32)((rg >> 32) & 0xFFFull));
+    u32 dbp = (u32)((bbc >> 32) & 0x3FFFull) * 256u;
+    u32 raw_dbw = (u32)((bbc >> 48) & 0x3Full) * 64u;
+    u32 dpsm = (u32)((bbc >> 56) & 0x3Full);
+    u32 sax = (u32)((pos >> 32) & 0x7FFull);
+    u32 say = (u32)((pos >> 48) & 0x7FFull);
+    u32 rrw = (u32)(rg & 0xFFFull);
+    u32 rrh = (u32)((rg >> 32) & 0xFFFull);
+    trx_skip_slot = -1;
+    trx_skip_off = 0u;
     trx_sum = 2166136261u;
     trx_geom_sync();
     fmv_lin_cur = -1;
     fmv_lin_off = 0u;
+    if (!vram_watch_ready) vram_watch_init();
+    {
+        u32 bits = psm_upload_bits(dpsm);
+        if (gs_vram && rrw && rrh && bits
+            && vram_watch == 0xFFFFFFFFu && !PS2_ENV("PS2_TRACE_MPEG")
+            && !ps2_diag_armed && !gs_is_fmv_strip(dpsm, rrw, rrh)) {
+            u32 need = (u32)(((u64)rrw * rrh * bits + 7u) / 8u);
+            int slot = uprec_find_exact(dbp, raw_dbw, dpsm, sax, say, rrw, rrh, need);
+            if (slot >= 0) {
+                trx_skip_slot = slot;
+                trx_skip_off = 0u;
+                uprec_cur = -1;
+                blk_marking = 0xFFFFFFFFu;
+                gs_stat_trx++;
+                trx_x = sax;
+                trx_y = say;
+                trx_left = rrw * rrh;
+                return;
+            }
+        }
+    }
+    gs_stat_trx_fresh++;
+    uprec_begin(dbp, raw_dbw, dpsm, sax, say, rrw, rrh);
     if (trx_dpsm == PSM_CT32 && trx_dbw == 64u && trx_sax == 0u && trx_say == 0u
         && trx_rrw == 16u && trx_rrh >= 224u && trx_rrh <= 512u && ps2_perf_ipu_active()) {
         u32 slot = FMV_LIN_N;
@@ -1620,6 +1713,7 @@ static void trx_local(void) {
         }
     }
     blk_marking = 0xFFFFFFFFu;
+    trx_skip_slot = -1;
     fmv_lin_cur = -1;
     gs_dirty_rect(dbp, dbw, dpsm, dsax, dsay, w, h);
     gs_stat_trxlocal++;
@@ -1689,6 +1783,40 @@ static void trx_data(u64 qw) {
     PS2_PHASE_END(PS2_PH_TRX);
 }
 static void trx_data_inner(u64 qw) {
+    if (trx_skip_slot >= 0) {
+        if (gs_reg[GS_BITBLTBUF] != trx_bb_seen
+            || gs_reg[GS_TRXREG] != trx_rg_seen
+            || gs_reg[GS_TRXPOS] != trx_pos_seen) {
+            trx_skip_abort_to_write();
+            trx_geom_sync();
+        } else {
+            uprec *r = &uprecs[trx_skip_slot];
+            u32 avail = r->need > trx_skip_off ? r->need - trx_skip_off : 0u;
+            u32 take = avail < 8u ? avail : 8u;
+            if (!r->lost && r->bytes && take > 0u
+                && memcmp(r->bytes + trx_skip_off, &qw, take) == 0) {
+                u32 total = trx_npix < trx_left ? trx_npix : trx_left;
+                trx_skip_off += take;
+                if (total > 0u && trx_rrw > 0u) {
+                    u32 rel = (trx_x - trx_sax) + total;
+                    trx_y += rel / trx_rrw;
+                    trx_x = trx_sax + (rel % trx_rrw);
+                    trx_left -= total;
+                    gs_stat_trxpix += total;
+                }
+                if (trx_left == 0u) {
+                    r->seq = ++uprec_seq;
+                    uprec_lru_unlink((u32)trx_skip_slot);
+                    uprec_lru_push((u32)trx_skip_slot, 1);
+                    gs_stat_trx_skipped++;
+                    gs_stat_trx_skipped_bytes += r->need;
+                    trx_skip_slot = -1;
+                }
+                return;
+            }
+            trx_skip_abort_to_write();
+        }
+    }
     if (fmv_lin_cur >= 0 && trx_left > 0u) {
         u8 pair[8];
         memcpy(pair, &qw, 8);
@@ -1956,6 +2084,12 @@ void ps2_gs_tex_cache_report(void) {
                 "(%.1f%%)", (unsigned long long)fs_memo_misses,
                 (unsigned long long)fs_memo_hits,
                 100.0 * (double)fs_memo_hits / (double)(fs_memo_hits + fs_memo_misses));
+    if (gs_stat_trx_skipped || gs_stat_trx_mismatch || gs_stat_trx_fresh)
+        ps2_log("GS TRX verify-skip: %llu skipped (%.1f MB), %llu mismatch, %llu fresh",
+                (unsigned long long)gs_stat_trx_skipped,
+                (double)gs_stat_trx_skipped_bytes / (1024.0 * 1024.0),
+                (unsigned long long)gs_stat_trx_mismatch,
+                (unsigned long long)gs_stat_trx_fresh);
 }
 
 void ps2_gs_tex_census_report(void) {
@@ -2770,8 +2904,19 @@ static u32 current_texture_inner(float *out_w, float *out_h) {
         texcache[slot].tlo = tbp;
         texcache[slot].tbw = tbw;
         texcache[slot].thi = tbp + t_span_pages * GS_PAGE_BYTES;
-        texcache[slot].clo = cbp;
-        texcache[slot].chi = cbp + GS_PAGE_BYTES;
+        {
+            int indexed = (psm == PSM_T8 || psm == PSM_T4 || psm == PSM_T8H
+                           || psm == PSM_T4HL || psm == PSM_T4HH);
+            if (indexed) {
+                u32 clut_bytes = (psm == PSM_T4 || psm == PSM_T4HL
+                                  || psm == PSM_T4HH) ? 256u : 2048u;
+                texcache[slot].clo = cbp;
+                texcache[slot].chi = cbp + clut_bytes;
+            } else {
+                texcache[slot].clo = 0u;
+                texcache[slot].chi = 0u;
+            }
+        }
         { u32 e = gs_content_epoch(tbp, tbw, texcache[slot].tlo,
                                    texcache[slot].thi);
           u32 c = gs_range_epoch(texcache[slot].clo, texcache[slot].chi);
@@ -3013,6 +3158,7 @@ void ps2_gs_cap_load(const ps2_gs_capstate *st) {
     gs_disp_base = st->disp_base;
     gs_epoch_seq = st->epoch_seq;
     ++gs_validation_seq;
+    uprec_invalidate_all();
     memset(texcache, 0, sizeof texcache);
     memset(texmembers, 0, sizeof texmembers);
     memset(texidx, 0, sizeof texidx);
@@ -4517,6 +4663,45 @@ void ps2_gs_hwreg_stream(const void *data, u32 qwc) {
     gs_reg_hist[GS_HWREG] += (u64)qwc * 2u;
     PS2_PHASE_BEGIN(PS2_PH_TRX);
     if (qwc > 0u) {
+        if (trx_skip_slot >= 0) {
+            if (gs_reg[GS_BITBLTBUF] != trx_bb_seen
+                || gs_reg[GS_TRXREG] != trx_rg_seen
+                || gs_reg[GS_TRXPOS] != trx_pos_seen) {
+                trx_skip_abort_to_write();
+                trx_geom_sync();
+            } else {
+                uprec *r = &uprecs[trx_skip_slot];
+                u32 nb = qwc * 16u;
+                u32 avail = r->need > trx_skip_off ? r->need - trx_skip_off : 0u;
+                u32 take = nb < avail ? nb : avail;
+                if (!r->lost && r->bytes && take > 0u
+                    && memcmp(r->bytes + trx_skip_off, src, take) == 0) {
+                    u32 ppq = trx_npix * 2u;
+                    u32 total = qwc * ppq;
+                    if (total > trx_left) total = trx_left;
+                    memcpy(&gs_reg[GS_HWREG], src + (size_t)(qwc - 1u) * 16u + 8u, 8);
+                    trx_skip_off += take;
+                    if (total > 0u && trx_rrw > 0u) {
+                        u32 rel = (trx_x - trx_sax) + total;
+                        trx_y += rel / trx_rrw;
+                        trx_x = trx_sax + (rel % trx_rrw);
+                        trx_left -= total;
+                        gs_stat_trxpix += total;
+                    }
+                    if (trx_left == 0u) {
+                        r->seq = ++uprec_seq;
+                        uprec_lru_unlink((u32)trx_skip_slot);
+                        uprec_lru_push((u32)trx_skip_slot, 1);
+                        gs_stat_trx_skipped++;
+                        gs_stat_trx_skipped_bytes += r->need;
+                        trx_skip_slot = -1;
+                    }
+                    PS2_PHASE_END(PS2_PH_TRX);
+                    return;
+                }
+                trx_skip_abort_to_write();
+            }
+        }
         if (gs_reg[GS_BITBLTBUF] != trx_bb_seen
             || gs_reg[GS_TRXREG] != trx_rg_seen
             || gs_reg[GS_TRXPOS] != trx_pos_seen)

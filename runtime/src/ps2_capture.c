@@ -5,7 +5,11 @@
  */
 
 #include "ps2_capture.h"
+#include "ps2_gfxq.h"
 #include "ps2_hle.h"
+#ifdef PS2_CLEANROOM
+#include "ps2_title_profile.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -527,6 +531,7 @@ void ps2_cap_stop(const char *why) {
     }
     g_stopping = 0;
     __atomic_store_n(&g_cap_finished, 1, __ATOMIC_RELEASE);
+    ps2_gfxq_notify_capture_done();
 }
 
 void ps2_cap_report(void) {
@@ -727,6 +732,12 @@ void ps2_cap_maybe_start(void) {
     g_hdr.dict_max = dict_max;
     g_hdr.dict_budget = dict_budget;
     g_hdr.first_field = gst.frame_count;
+#ifdef PS2_CLEANROOM
+    {
+        const ps2_title_profile_t *tp = ps2_title_get_active();
+        g_hdr.reserved[0] = tp ? (u32)tp->id : 0u;
+    }
+#endif
     fwrite(&g_hdr, sizeof g_hdr, 1, g_cf);
 
     fwrite(&gst, sizeof gst, 1, g_cf);

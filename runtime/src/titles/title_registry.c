@@ -43,6 +43,16 @@ const ps2_title_profile_t *ps2_title_find_by_serial(const char *serial) {
     return NULL;
 }
 
+const ps2_title_profile_t *ps2_title_find_by_id(ps2_title_id_t id) {
+    if (id == PS2_TITLE_UNKNOWN) return NULL;
+    for (unsigned i = 0; i < k_profile_count; i++) {
+        const ps2_title_profile_t *p = k_profile_getters[i]();
+        if (p && p->id == id)
+            return p;
+    }
+    return NULL;
+}
+
 const ps2_title_profile_t *ps2_title_detect_from_vfs(char *err_buf, size_t err_cap) {
     for (unsigned i = 0; i < k_profile_count; i++) {
         const ps2_title_profile_t *p = k_profile_getters[i]();

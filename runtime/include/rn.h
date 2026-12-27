@@ -45,6 +45,7 @@ void rn_tap_cr_db_open(ps2_ctx *ctx);
 void rn_tap_cr_db_close(ps2_ctx *ctx);
 void rn_tap_cr_ot_open(ps2_ctx *ctx);
 void rn_tap_cr_flush(ps2_ctx *ctx);
+void rn_tap_on_field_end(void);
 void rn_tap_cr_2d_0(ps2_ctx *ctx);
 void rn_tap_cr_2d_1(ps2_ctx *ctx);
 void rn_tap_cr_2d_2(ps2_ctx *ctx);
@@ -162,6 +163,19 @@ int  rn_vpfuzz_main(u32 start, u32 iterations, u32 seed);
 int rn_vp_resident_slot(void);
 const char *rn_vp_prog_name(int slot);
 void rn_vp_get_totals(u64 *native_runs, u64 *fallback_runs, u64 *unrec_runs);
+
+typedef struct rn_vp_slot_stat {
+    const char *name;
+    u32 start;
+    u32 end;
+    int has_fn;
+    u64 runs;
+    u64 declined;
+    u64 declined_init;
+} rn_vp_slot_stat_t;
+
+unsigned rn_vp_get_slot_stats(rn_vp_slot_stat_t *out, unsigned cap);
+void     rn_vp_reset_stats(void);
 extern int rn_census_vu_prog;
 extern int rn_census_native_prog;
 extern int rn_vu_kicking;

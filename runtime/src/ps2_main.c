@@ -507,6 +507,7 @@ static void *android_guest_main(void *arg) {
     clock_t t0 = clock();
 
     pthread_setname_np(pthread_self(), "ac5_ee_main");
+    ps2_android_adpf_register_tid(PS2_ADPF_THREAD_EE);
     ps2_kernel_attach_main_thread();
 
 #ifdef PS2_CLEANROOM

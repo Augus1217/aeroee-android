@@ -29,9 +29,12 @@ extern void ps2_memcard_flush_all(void);
 #include <SDL3/SDL_system.h>
 #include <jni.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -1602,3 +1605,222 @@ int ps2_android_update_available(void) {
     pthread_mutex_unlock(&g_update_lock);
     return avail;
 }
+
+#ifdef __ANDROID__
+typedef struct APerformanceHintManager APerformanceHintManager;
+typedef struct APerformanceHintSession APerformanceHintSession;
+
+typedef APerformanceHintManager *(*adpf_get_manager_fn)(void);
+typedef APerformanceHintSession *(*adpf_create_session_fn)(
+    APerformanceHintManager *, const int32_t *, size_t, int64_t);
+typedef int (*adpf_report_actual_fn)(APerformanceHintSession *, int64_t);
+typedef int (*adpf_set_threads_fn)(APerformanceHintSession *, const int32_t *, size_t);
+typedef void (*adpf_close_session_fn)(APerformanceHintSession *);
+
+static pthread_mutex_t g_adpf_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_adpf_probed;
+static int g_adpf_supported;
+static atomic_int g_adpf_paused;
+static atomic_int g_adpf_enabled = 1;
+static int32_t g_adpf_tids[3];
+static int64_t g_adpf_target_ns = 13333333LL;
+static _Atomic int64_t g_adpf_last_ns = 0;
+static _Atomic int64_t g_adpf_last_gfxq_ns = 0;
+static _Atomic int64_t g_adpf_last_gfxq_mono_ns = 0;
+static _Atomic int64_t g_adpf_last_report_mono_ns = 0;
+static APerformanceHintManager *g_adpf_mgr;
+static APerformanceHintSession *g_adpf_session;
+static adpf_create_session_fn g_adpf_create;
+static adpf_report_actual_fn g_adpf_report;
+static adpf_set_threads_fn g_adpf_set_threads;
+static adpf_close_session_fn g_adpf_close;
+
+static int64_t adpf_mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static void adpf_probe_locked(void) {
+    if (g_adpf_probed) return;
+    g_adpf_probed = 1;
+    void *lib = NULL;
+    adpf_get_manager_fn fn_get_mgr = (adpf_get_manager_fn)dlsym(RTLD_DEFAULT, "APerformanceHint_getManager");
+    if (!fn_get_mgr) {
+        lib = dlopen("libandroid.so", RTLD_LAZY | RTLD_LOCAL);
+        if (lib) fn_get_mgr = (adpf_get_manager_fn)dlsym(lib, "APerformanceHint_getManager");
+    }
+    void *sym_src = lib ? lib : RTLD_DEFAULT;
+    g_adpf_create = (adpf_create_session_fn)dlsym(sym_src, "APerformanceHint_createSession");
+    g_adpf_report = (adpf_report_actual_fn)dlsym(sym_src, "APerformanceHint_reportActualWorkDuration");
+    g_adpf_set_threads = (adpf_set_threads_fn)dlsym(sym_src, "APerformanceHint_setThreads");
+    g_adpf_close = (adpf_close_session_fn)dlsym(sym_src, "APerformanceHint_closeSession");
+    if (!fn_get_mgr || !g_adpf_create || !g_adpf_report || !g_adpf_close) {
+        ps2_log("adpf: unavailable on this API level (missing symbols)");
+        return;
+    }
+    g_adpf_mgr = fn_get_mgr();
+    if (!g_adpf_mgr) {
+        ps2_log("adpf: unavailable (APerformanceHint_getManager returned NULL)");
+        return;
+    }
+    g_adpf_supported = 1;
+}
+
+void ps2_android_adpf_register_tid(int slot) {
+    if (slot < 0 || slot > 2) return;
+    int32_t tid = (int32_t)syscall(SYS_gettid);
+    if (tid <= 0) return;
+
+    pthread_mutex_lock(&g_adpf_lock);
+    adpf_probe_locked();
+    if (g_adpf_tids[slot] == tid) {
+        pthread_mutex_unlock(&g_adpf_lock);
+        return;
+    }
+    g_adpf_tids[slot] = tid;
+    if (!g_adpf_supported || !g_adpf_mgr) {
+        pthread_mutex_unlock(&g_adpf_lock);
+        return;
+    }
+    if (!atomic_load_explicit(&g_adpf_enabled, memory_order_relaxed)) {
+        pthread_mutex_unlock(&g_adpf_lock);
+        return;
+    }
+    int32_t list[3];
+    size_t n = 0;
+    for (int i = 0; i < 3; i++) {
+        if (g_adpf_tids[i] > 0) list[n++] = g_adpf_tids[i];
+    }
+    if (n == 0) {
+        pthread_mutex_unlock(&g_adpf_lock);
+        return;
+    }
+    if (!g_adpf_session) {
+        g_adpf_session = g_adpf_create(g_adpf_mgr, list, n, g_adpf_target_ns);
+    } else if (g_adpf_set_threads) {
+        if (g_adpf_set_threads(g_adpf_session, list, n) != 0) {
+            g_adpf_close(g_adpf_session);
+            g_adpf_session = g_adpf_create(g_adpf_mgr, list, n, g_adpf_target_ns);
+        }
+    } else {
+        g_adpf_close(g_adpf_session);
+        g_adpf_session = g_adpf_create(g_adpf_mgr, list, n, g_adpf_target_ns);
+    }
+    if (g_adpf_session) {
+        ps2_log("adpf: session active (%zu threads: r=%d q=%d ee=%d, target=%.2fms)",
+                n, (int)g_adpf_tids[0], (int)g_adpf_tids[1], (int)g_adpf_tids[2],
+                (double)g_adpf_target_ns / 1e6);
+    } else {
+        ps2_log("adpf: createSession failed (%zu threads)", n);
+    }
+    pthread_mutex_unlock(&g_adpf_lock);
+}
+
+void ps2_android_adpf_report_frame_ns(int64_t actual_ns, int64_t target_ns) {
+    (void)target_ns;
+    if (atomic_load_explicit(&g_adpf_paused, memory_order_relaxed)) return;
+    if (!atomic_load_explicit(&g_adpf_enabled, memory_order_relaxed)) return;
+    int64_t now = adpf_mono_ns();
+    int64_t gfxq_ns = atomic_load_explicit(&g_adpf_last_gfxq_ns, memory_order_relaxed);
+    int64_t gfxq_ts = atomic_load_explicit(&g_adpf_last_gfxq_mono_ns, memory_order_relaxed);
+    if (gfxq_ns > 0 && (now - gfxq_ts) < 500000000LL && gfxq_ns > actual_ns)
+        actual_ns = gfxq_ns;
+    if (actual_ns < 500000LL) actual_ns = 500000LL;
+    if (actual_ns > 100000000LL) actual_ns = 100000000LL;
+    if (pthread_mutex_trylock(&g_adpf_lock) != 0) return;
+    if (g_adpf_session && g_adpf_report) {
+        g_adpf_report(g_adpf_session, actual_ns);
+        atomic_store_explicit(&g_adpf_last_ns, actual_ns, memory_order_relaxed);
+        atomic_store_explicit(&g_adpf_last_report_mono_ns, now, memory_order_relaxed);
+    }
+    pthread_mutex_unlock(&g_adpf_lock);
+}
+
+void ps2_android_adpf_note_gfxq_ns(int64_t work_ns) {
+    int64_t now = adpf_mono_ns();
+    atomic_store_explicit(&g_adpf_last_gfxq_ns, work_ns, memory_order_relaxed);
+    atomic_store_explicit(&g_adpf_last_gfxq_mono_ns, now, memory_order_relaxed);
+    if (atomic_load_explicit(&g_adpf_enabled, memory_order_relaxed) &&
+        !atomic_load_explicit(&g_adpf_paused, memory_order_relaxed)) {
+        int64_t last_rep = atomic_load_explicit(&g_adpf_last_report_mono_ns, memory_order_relaxed);
+        if (now - last_rep >= 18000000LL) {
+            ps2_android_adpf_report_frame_ns(work_ns, g_adpf_target_ns);
+        }
+    }
+}
+
+void ps2_android_adpf_set_paused(int paused) {
+    atomic_store_explicit(&g_adpf_paused, paused ? 1 : 0, memory_order_relaxed);
+}
+
+void ps2_android_adpf_set_enabled(int enabled) {
+    int en = enabled ? 1 : 0;
+    atomic_store_explicit(&g_adpf_enabled, en, memory_order_relaxed);
+    pthread_mutex_lock(&g_adpf_lock);
+    if (!en) {
+        if (g_adpf_session && g_adpf_close) {
+            g_adpf_close(g_adpf_session);
+            g_adpf_session = NULL;
+            ps2_log("adpf: disabled (session closed)");
+        }
+    } else {
+        adpf_probe_locked();
+        if (!g_adpf_session && g_adpf_supported && g_adpf_mgr) {
+            int32_t list[3];
+            size_t n = 0;
+            for (int i = 0; i < 3; i++) {
+                if (g_adpf_tids[i] > 0) list[n++] = g_adpf_tids[i];
+            }
+            if (n > 0) {
+                g_adpf_session = g_adpf_create(g_adpf_mgr, list, n, g_adpf_target_ns);
+                if (g_adpf_session) {
+                    ps2_log("adpf: enabled (%zu threads: r=%d q=%d ee=%d, target=%.2fms)",
+                            n, (int)g_adpf_tids[0], (int)g_adpf_tids[1], (int)g_adpf_tids[2],
+                            (double)g_adpf_target_ns / 1e6);
+                } else {
+                    ps2_log("adpf: enable createSession failed (%zu threads)", n);
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_adpf_lock);
+}
+
+int ps2_android_adpf_is_enabled(void) {
+    return atomic_load_explicit(&g_adpf_enabled, memory_order_relaxed);
+}
+
+int64_t ps2_android_adpf_get_last_gfxq_ns(void) {
+    return atomic_load_explicit(&g_adpf_last_gfxq_ns, memory_order_relaxed);
+}
+
+void ps2_android_adpf_get_status(int *supported, int *active,
+                                 int *tid_count, int64_t *last_ns) {
+    pthread_mutex_lock(&g_adpf_lock);
+    int n = 0;
+    for (int i = 0; i < 3; i++) if (g_adpf_tids[i] > 0) n++;
+    if (supported) *supported = g_adpf_supported;
+    if (active) *active = (g_adpf_session != NULL) ? 1 : 0;
+    if (tid_count) *tid_count = n;
+    if (last_ns) *last_ns = atomic_load_explicit(&g_adpf_last_ns, memory_order_relaxed);
+    pthread_mutex_unlock(&g_adpf_lock);
+}
+#else
+void ps2_android_adpf_register_tid(int slot) { (void)slot; }
+void ps2_android_adpf_report_frame_ns(int64_t actual_ns, int64_t target_ns) {
+    (void)actual_ns; (void)target_ns;
+}
+void ps2_android_adpf_note_gfxq_ns(int64_t work_ns) { (void)work_ns; }
+void ps2_android_adpf_set_paused(int paused) { (void)paused; }
+void ps2_android_adpf_set_enabled(int enabled) { (void)enabled; }
+int ps2_android_adpf_is_enabled(void) { return 0; }
+int64_t ps2_android_adpf_get_last_gfxq_ns(void) { return 0; }
+void ps2_android_adpf_get_status(int *supported, int *active,
+                                 int *tid_count, int64_t *last_ns) {
+    if (supported) *supported = 0;
+    if (active) *active = 0;
+    if (tid_count) *tid_count = 0;
+    if (last_ns) *last_ns = 0;
+}
+#endif

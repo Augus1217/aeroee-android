@@ -92,6 +92,8 @@ flowchart TD
 | Atomic state | `ps2_android.c` | `g_safe_insets[4]`, `g_display_rotation` (`0..3`), `g_rescan_req`. |
 | `AGENT_CMD` mailbox | `ps2_android_agent.cpp` | `AeroActivity` waits `<= 800 ms`; executed exclusively by `ps2_agent_tick()` inside `pump_events()`. **Never poll or dispatch inside `ps2_ui_draw()`.** |
 
+> **Android ADPF Hint Session (`ps2_android.c`, API 33+ via `dlsym`):** Binds `RENDER`, `GFXQ`, and `EE` threads to an `APerformanceHintManager` session against a `13.33 ms` headroom target, reporting `max(frame_ns, gfxq_ns)` with a `>= 20 ms` backlog overload signal (and direct fallback when render stalls `>= 18 ms`). Controllable at runtime via `AGENT_CMD adpf on|off|status` and automatically disabled during uncapped `replay-bench` runs.
+
 ---
 
 ## 4. Clean-Room Execution Engine, Memory Map & Hook Registry
@@ -111,7 +113,7 @@ Title-specific ELF identities, HLE tables, symbols, capabilities (`PS2_TITLE_CAP
 | Title Serial | ELF Name | Exact Size (B) | Overrides | Hooks | Native VU1 (`rn_vp`) | `jit_version_salt` | `caps` |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`SLUS-20851`** | `SLUS_208.51` | `3,634,092` | `73` | `83` | `15 / 19` | `14u` | `0x7Fu` (`ALL`) |
-| **`SLUS-21346`** | `SLUS_213.46` | `3,293,064` | `46` | `0` | `14 / 19` (`18` ranges mapped; slot 3 skinned on NEON fallback) | `2u` | `0x0u` (core only) |
+| **`SLUS-21346`** | `SLUS_213.46` | `3,293,064` | `46` | `15` | `14 / 19` (`18` ranges mapped; slot 3 skinned on NEON fallback) | `4u` | `0x1u` (`PS2_TITLE_CAP_RN_SUN`) |
 
 - SHA-256 verification pins `SLUS_208.51` to `C3594227...26667385` and `SLUS_213.46` to `34EE58CA...0EA243C1`.
 - Parses `PT_LOAD` segments directly into `ps2_ram`, computes `.text` bounds excluding `.vutext`, and caches **`ps2_image.bin`** + **`ps2_image.meta`** (`AC5_META_MAGIC = "AC5M"`, v1) inside `/data/data/com.aeroee.android/cache/<title_id>/`.
@@ -124,11 +126,11 @@ Title-specific ELF identities, HLE tables, symbols, capabilities (`PS2_TITLE_CAP
   - `x19 = ps2_ctx *ctx`, `x20 = ps2_ram`, `x21 = block_tbl`, `x22 = ps2_arm64_helpers *`
   - `w23 = text_lo`, `w24 = text_span`, `w25 = preempt_budget`, `w27 = delay_target`, `x28 = &dispatch_loop`
 - **Oracle & Differential Self-Test:** `ps2_r5900_interp.c` executes CPU/MMI/COP0/COP1/COP2 fallbacks and verifies JIT output on startup (`arm64-jit selftest: PASSED`, incl. Test 11).
-- **Disk Cache:** `/data/data/com.aeroee.android/cache/<title_id>/arm64_cache.bin` (`AC5_JIT_MAGIC = "AC5J"`, salted by `profile->jit_version_salt` — **`14u`** for `SLUS-20851`, **`2u`** for `SLUS-21346` — validated by `text_lo`, `text_hi`, `ctx_size`, `abi_hash`, and `elf_sha256`).
+- **Disk Cache:** `/data/data/com.aeroee.android/cache/<title_id>/arm64_cache.bin` (`AC5_JIT_MAGIC = "AC5J"`, salted by `profile->jit_version_salt` — **`14u`** for `SLUS-20851`, **`4u`** for `SLUS-21346` — validated by `text_lo`, `text_hi`, `ctx_size`, `abi_hash`, and `elf_sha256`).
 
 ### Clean-Room Override & Hook Registry (`runtime/src/titles/slus_20851/hooks_20851.c`, `slus_21346/hooks_21346.c`)
 
-- **`SLUS-20851`:** **`k_slus_20851_overrides[73]`** (`0x0032FF68..0x0033F938`) and **`k_slus_20851_hooks[83]`** (`9` gated by `#ifdef __ANDROID__`). **`SLUS-21346`:** **`k_slus_21346_overrides[46]`** and `0` hooks (`caps = 0x0u`).
+- **`SLUS-20851`:** **`k_slus_20851_overrides[73]`** (`0x0032FF68..0x0033F938`) and **`k_slus_20851_hooks[83]`** (`9` gated by `#ifdef __ANDROID__`). **`SLUS-21346`:** **`k_slus_21346_overrides[46]`** and **`k_slus_21346_hooks[15]`** (`0x00100988`, `0x00102798`/`27B8`, `0x00102B08`, and `0x0016124C..0x0016E678` for DMA/OT flush and native sun occlusion/flare/ghosts, backed by `rn_tap_on_field_end()` from `ps2_gfxq_field()` and `SUN_CLUT_GHOST_21346 = 0x003FF000u` in `rn_sun.c`).
 
 | Group | Count | Guest PC Range / Addresses | Owning Module(s) |
 | :--- | :---: | :--- | :--- |
@@ -173,17 +175,19 @@ flowchart LR
 
 ### Vulkan 1.3 TBDR Arenas & Pass Pipeline (`runtime/src/ps2_video.c`)
 
-- **Android Arenas:** `FRAMES_IN_FLIGHT = 2`, `LIST_SLOTS = 3`, `VK_MAX_VERTS = 262,144`, `VK_MAX_DRAWS = 16,384`, `VK_MAX_TEXTURES = 8,192` + `VK_FMV_SLOTS = 240`, `VK_TEX_BYTES = 192 MB` ceiling (`64 MB` Android soft cap, O(1) `(w,h,levels)` dimension hash index for texture recycling, `TEXMEM_BLOCK = 16 MB`, `VK_TEX_RECLAIM_TARGET = 75%`), `VK_STAGING_BYTES = 12 MB`, `VK_COLCLIP_FMT = R16G16B16A16_SFLOAT`, `PIPE_KEYS_MAGIC = "AC5PIPE4"`.
-- **Frame Optimization Passes (`Passes 1–5E`):**
+- **Android Arenas:** `FRAMES_IN_FLIGHT = 2`, `LIST_SLOTS = 3`, `VK_MAX_VERTS = 262,144`, `VK_MAX_DRAWS = 16,384`, `VK_MAX_TEXTURES = 4,096` + `VK_FMV_SLOTS = 240`, `VK_TEX_BYTES = 160 MB` ceiling (`3,072` slots / `128 MB` Android soft cap, O(1) `(w,h,levels)` dimension hash index for texture recycling, `TEXMEM_BLOCK = 16 MB`, `TEXMEM_MAX_BLOCKS = 16` / `256 MB` max slab pool, `VK_TEX_RECLAIM_TARGET = 75%`), lazy `D32_SFLOAT` depth allocation (`ensure_target_depth()`), Android idle RT reclamation (`reclaim_idle_targets()`, `1,800` frames / 30 s idle checked every `600` frames / 10 s), dedicated non-AF linear `sampler_rt` for `rts[k].set`/`sset`, `VK_STAGING_BYTES = 12 MB`, `VK_COLCLIP_FMT = R16G16B16A16_SFLOAT`, `PIPE_KEYS_MAGIC = "AC5PIPE4"`.
+- **Frame Optimization Passes (`Passes 1–5E` + Wave 2A/2B):**
+  - `ps2_gs.c`: identical-TRX verify-skip (`uprec_find_exact()` / `trx_skip_abort_to_write()`) and exact `texcache[slot].clo`/`chi` bounds (`0..0` non-indexed, `cbp..cbp+(256|2048)` indexed) to avoid redundant uploads and invalidations.
+  - `rn_vp_model.c`: ARM64 NEON frustum clip-test (`vfmaq_laneq_f32`) with fast-exit skipping `convert_records()` for wholly culled batches.
   - `optimize_draw_list()`: Pass A stable-partitions `prog == 1` terrain runs by pass; Pass B de-interleaves opaque diffuse bases vs additive env-map overlays; Pass C compacts `opt_idx`/`opt_verts`, coalesces draws via `draws_mergeable()`, and **writes compacted indices back into `rep_mesh->idx`** so paused MENU Settings re-renders remain valid.
-  - Hardware bilinear fast-path routes in-bounds `fst=1` region-repeat draws to 1-tap TMU `texture()`, hoisted with `pc.tex_size`/`pc.img_size` before `get_pipeline_ex()` so `GS_FAST_LINEAR` (`fast_flag` bit `53`) applies to `rt=1` draws.
+  - Hardware bilinear fast-path routes in-bounds `fst=1` region-repeat draws (relaxed `[-0.5, img_size - 0.5]` UV bounds for `tex_rt != 0`) to 1-tap TMU `texture()`, hoisted with `pc.tex_size`/`pc.img_size` before `get_pipeline_ex()` so `GS_FAST_LINEAR` (`fast_flag` bit `53`) applies to `rt=1` draws.
   - Classic `VkRenderPass` swapchain presentation (`present_rp` + Dear ImGui) with per-image `swap_rendered[8]` semaphores and `VK_EXT_device_fault` logging.
 
-### 27 SPIR-V Shaders & Mobile GPU Capability Matrix
+### 28 SPIR-V Shaders & Mobile GPU Capability Matrix
 
 Compiled at build time via NDK `glslc` into `android/app/src/main/assets/shaders/` (uncompressed via `noCompress += listOf("bin", "spv")`):
 
-- **11 Base Shaders:** `gs.vert`, `gs.frag`, `gs_zcopy.frag`, `colclip.frag`, `present.vert`, `present.frag`, `rn_vis.frag`, `rn_sun.vert`, `rn_sun.frag`, `mesh.vert`, `mesh.frag`.
+- **12 Base Shaders:** `gs.vert`, `gs.frag`, `gs_zcopy.frag`, `colclip.frag`, `present.vert`, `present.frag`, **`present_fast.frag`** (`900 B` low-GPR 1-tap bilinear fast-path for default upscale with no postfx/shrink, avoiding Adreno 732 GPR pressure at `3200×2136`), `rn_vis.frag`, `rn_sun.vert`, `rn_sun.frag`, `mesh.vert`, `mesh.frag`.
 - **16 Mobile / Pass Variants:** `{gs,mesh}_nodual.frag` (`-DNO_DUAL_SRC_BLEND`), `{gs,mesh}_opaque.frag` (`-DNO_DISCARD`), `{gs,mesh}_nodual_opaque.frag`, `{gs,mesh}_date.frag` (`-DDATE_SUBPASS`), `{gs,mesh}_nodual_date.frag`, `mesh_noclip.vert` (`-DNO_CLIP_DISTANCE`), `gs_fast.frag` (`-DGS_FAST_LINEAR`), `gs_nodual_fast.frag`, `gs_nodual_af3_roaa.frag` (`-DAF3_ROAA_SUBPASS`), `gs_nodual_af3_roaa_fast.frag`, and **`gs_nodual_roaa_disc.frag`** (`-DNO_DUAL_SRC_BLEND -DAF3_ROAA_SUBPASS`, discard-capable + early `DATE` check for `FBA + ROAA`).
 
 | GPU Family | `dualSrcBlend` | `shaderClipDistance` | `roaa` | Key Runtime Strategy |
@@ -193,8 +197,8 @@ Compiled at build time via NDK `glslc` into `android/app/src/main/assets/shaders
 
 ### Deterministic `GSCAP2` Capture & Replay
 
-- `ps2_capture.c` records deterministic DMA streams (`GSCAP2`, `.gscap`).
-- `ps2_android_replay.c` replays streams headlessly or with `PS2_REPLAY_SHOT`, verifying field-exact fidelity and emitting per-pass GPU timestamps (`PS2_REPLAY_PROFILE_PASSES=1`).
+- `ps2_capture.c` records deterministic DMA streams (`GSCAP2`, `.gscap`), stamping `g_hdr.reserved[0] = (u32)tp->id` for automatic multi-title replay resolution via `ps2_title_find_by_id()`.
+- `ps2_android_replay.c` replays streams headlessly or with `PS2_REPLAY_SHOT`, supporting `PS2_REPLAY_TITLE` / `PS2_RN_VP` overrides, verifying field-exact fidelity, reporting per-slot VU1 counts (`rn_vp_get_slot_stats()`), and emitting per-pass GPU timestamps (`PS2_REPLAY_PROFILE_PASSES=1`).
 - `AeroActivity.java` forwards `PS2_REPLAY_*`, `PS2_UPSCALE`, `PS2_PRESENT_MODE`, and `PS2_ASYNC_GFX` intent extras **only when `isAgentEnabled()`** (`debug` / `benchmark`), rejecting out-of-scope paths for `PS2_REPLAY_OUT` / `PS2_REPLAY_SHOT`.
 
 ---
@@ -254,3 +258,4 @@ Compiled at build time via NDK `glslc` into `android/app/src/main/assets/shaders
 11. **HyperOS logcat & Windows port 5037:** On HyperOS, global `adb logcat -d -t N` drops `AC5Recomp` entries—use `--pid=<pid>` and `-b crash`. If third-party `adb.exe` hijacks port `5037`, pass `-ServerPort 5038` to `ac5_adb.ps1`.
 12. **Stripping `FBA` on `dualSrcBlend=0` GPUs (ARM Mali):** Stripping bit 21 (`FBA`) on `abe=1, alpha_c=0` draws clobbers destination alpha (`rt0.a -> 0.0`), causing downstream `DATE=1, DATM=1` passes (e.g., `SLUS-21346` Title Screen and Main Menu background) to discard every pixel. Always keep these routed through `fba_roaa_ok` (`gs_nodual_roaa_disc.frag.spv` when discard/`DATE` is active) or the 2-pass RGB/Alpha fallback.
 13. **Leaking title-specific hooks/UI across titles:** Never assume `SLUS-20851` addresses or hooks exist on other profiles. Always gate UI panels, touch screen-mode tracking, gyro, camera, menu touch, and aspect hooks on `ps2_android_has_title_cap(PS2_TITLE_CAP_*)`.
+14. **MediaTek ADPF `uclamp.max` starvation:** On MediaTek Dimensity PowerHAL, `APerformanceHint_reportActualWorkDuration()` sets a tight `[uclamp.min, uclamp.max]` ceiling across every TID in the session. Reporting only `max(SDLThread, gpu_ns)` without `ac5_gfxq` clamps `ac5_gfxq` to ~28–32% CPU (`uclamp.max ≈ 286–327`) and starves CPU-bound scenes (e.g., `SLUS-21346` Hangar dropping to ~34 FPS). Always merge real `ac5_gfxq` per-field active work plus a `>= 20 ms` backlog overload signal against the `13.33 ms` target, and disable ADPF during uncapped `replay-bench`.
