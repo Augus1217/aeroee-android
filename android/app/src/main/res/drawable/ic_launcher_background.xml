@@ -1,29 +1,122 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
-    android:viewportWidth="512"
-    android:viewportHeight="512">
+    android:viewportWidth="108"
+    android:viewportHeight="108">
 
-    <!-- Base Background Gradient -->
-    <path android:pathData="M0,0 H512 V512 H0 Z">
+    <!-- Horizontal Military/Emerald Green to Crimson Red base for lower half (zero black center) -->
+    <path android:pathData="M0,0 H108 V108 H0 Z">
         <aapt:attr name="android:fillColor">
             <gradient
-                android:type="radial"
-                android:centerX="245.76"
-                android:centerY="215.04"
-                android:gradientRadius="348.16">
-                <item android:offset="0.0" android:color="#FF103822" />
-                <item android:offset="0.65" android:color="#FF06170E" />
-                <item android:offset="1.0" android:color="#FF020805" />
+                android:type="linear"
+                android:startX="0"
+                android:startY="86.4"
+                android:endX="108"
+                android:endY="86.4">
+                <item android:offset="0.0" android:color="#FF0B612E" />
+                <item android:offset="0.30" android:color="#FF11593F" />
+                <item android:offset="0.50" android:color="#FF1E3C61" />
+                <item android:offset="0.70" android:color="#FF5E1D39" />
+                <item android:offset="1.0" android:color="#FFA30D20" />
             </gradient>
         </aapt:attr>
     </path>
 
-    <!-- Subtle Tactical HUD Grid -->
-    <path
-        android:pathData="M128,0 V512 M256,0 V512 M384,0 V512 M0,128 H512 M0,256 H512 M0,384 H512"
-        android:strokeColor="#22C55E"
-        android:strokeWidth="1.5"
-        android:strokeAlpha="0.12" />
+    <!-- Full-width Top True Navy Blue wash: owns entire top edge & corners -->
+    <path android:pathData="M0,0 H108 V108 H0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="54"
+                android:startY="0"
+                android:endX="54"
+                android:endY="84.24">
+                <item android:offset="0.0" android:color="#FF021334" />
+                <item android:offset="0.32" android:color="#F7051E4E" />
+                <item android:offset="0.60" android:color="#99092A66" />
+                <item android:offset="0.84" android:color="#330D3475" />
+                <item android:offset="1.0" android:color="#000D3475" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Lower-left Military / Emerald Green wash -->
+    <path android:pathData="M0,0 H108 V108 H0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="10.8"
+                android:centerY="95.04"
+                android:gradientRadius="69.12">
+                <item android:offset="0.0" android:color="#FF0A6630" />
+                <item android:offset="0.44" android:color="#E0095428" />
+                <item android:offset="0.74" android:color="#57095428" />
+                <item android:offset="1.0" android:color="#00095428" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Lower-right True Crimson Red wash -->
+    <path android:pathData="M0,0 H108 V108 H0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="97.2"
+                android:centerY="95.04"
+                android:gradientRadius="69.12">
+                <item android:offset="0.0" android:color="#F0A60B1E" />
+                <item android:offset="0.42" android:color="#BD8C0919" />
+                <item android:offset="0.70" android:color="#478C0919" />
+                <item android:offset="1.0" android:color="#008C0919" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Equalizing Military/Emerald Green pass so Crimson does not overpower Green -->
+    <path android:pathData="M0,0 H108 V108 H0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="10.8"
+                android:centerY="95.04"
+                android:gradientRadius="62.64">
+                <item android:offset="0.0" android:color="#940A6630" />
+                <item android:offset="0.48" android:color="#52095428" />
+                <item android:offset="1.0" android:color="#00095428" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Top True Navy Blue corner reinforcement (AC04) -->
+    <path android:pathData="M0,0 H108 V108 H0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="54"
+                android:startY="0"
+                android:endX="54"
+                android:endY="47.52">
+                <item android:offset="0.0" android:color="#F002112E" />
+                <item android:offset="0.56" android:color="#80041B47" />
+                <item android:offset="1.0" android:color="#00041B47" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Soft luminous center lift where all three hues meet -->
+    <path android:pathData="M0,0 H108 V108 H0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="54"
+                android:centerY="59.4"
+                android:gradientRadius="36.72">
+                <item android:offset="0.0" android:color="#381E4675" />
+                <item android:offset="0.58" android:color="#141E4675" />
+                <item android:offset="1.0" android:color="#001E4675" />
+            </gradient>
+        </aapt:attr>
+    </path>
 </vector>

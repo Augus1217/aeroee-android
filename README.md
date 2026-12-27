@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/aeroee_icon.svg" alt="AeroEE app icon" width="160" height="160">
+</p>
+
 # AeroEE — Clean-Room Android (`arm64-v8a`) PS2 Runtime
 
 Experimental clean-room **Android-only (`arm64-v8a`)** Emotion Engine ARM64 JIT + **Vulkan 1.3 + SDL3 + Dear ImGui** HLE runtime, supporting user-supplied USA NTSC-U (`SLUS-20851` and `SLUS-21346`) PlayStation 2 disc images (ISO or CHD).
