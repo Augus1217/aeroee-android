@@ -227,9 +227,10 @@ void write_status_json(char *out, int cap, bool include_dump) {
         "\"idle_hide_sec\":%d,\"idle_hidden\":%s,"
         "\"dual_control_mode\":%s,\"dual_cam_only\":%s,\"cam_drag_active\":%s,"
         "\"radar_map_cycle\":%s,\"radar_map_active\":%s,\"radar_map_mode\":%d,\"radar_map_zoom\":%.3f,"
+        "\"cockpit_down_extra_deg\":%.1f,"
         "\"flight_fov\":{\"active\":%s,\"scale\":%.3f,\"base\":%.3f,\"dyn_offset\":%.4f,\"kick\":%.2f,\"cockpit\":%s,\"view_mode\":%d},"
 #ifdef __ANDROID__
-        "\"gyro\":{\"mode\":%d,\"available\":%s,\"open\":%s,\"active\":%s,\"rot\":%d,\"sens\":%.2f,\"world_yaw\":%s,\"view_mask\":%d,\"samples\":%llu},"
+        "\"gyro\":{\"mode\":%d,\"available\":%s,\"open\":%s,\"active\":%s,\"rot\":%d,\"sens\":%.2f,\"world_yaw\":%s,\"limit_sync\":%s,\"limit_sync_deg\":%.1f,\"view_mask\":%d,\"samples\":%llu},"
         "\"adpf\":{\"supported\":%s,\"enabled\":%s,\"active\":%s,\"tids\":%d,\"last_ms\":%.2f,\"gfxq_ms\":%.2f},"
 #endif
         "\"reloads\":{\"theme\":%d,\"touch\":%d},\"viewport\":{"
@@ -278,6 +279,7 @@ void write_status_json(char *out, int cap, bool include_dump) {
         rms.active ? "true" : "false",
         rms.mode,
         (double)rms.zoom,
+        (double)ps2_cfg.cockpit_down_extra_deg,
         fst.active ? "true" : "false",
         (double)fst.active_scale,
         (double)fst.base_scale,
@@ -293,6 +295,8 @@ void write_status_json(char *out, int cap, bool include_dump) {
         (gst.display_rotation & 3) * 90,
         (double)gst.sens,
         gst.world_yaw ? "true" : "false",
+        gst.limit_sync ? "true" : "false",
+        (double)gst.limit_sync_deg,
         gst.view_mask,
         (unsigned long long)gst.sample_count,
         adpf_sup ? "true" : "false",
@@ -1816,7 +1820,10 @@ int ps2_agent_exec_command(const char *raw_cmd, char *out_json, int out_cap) {
                 "\"view_mode\":%d,\"on_ground\":%d,\"target_look\":%s,\"locked\":%s,"
                 "\"cam_ptr\":\"0x%08X\",\"yaw_rad\":%.5f,\"pitch_rad\":%.5f,"
                 "\"yaw_deg\":%.2f,\"pitch_deg\":%.2f,"
-                "\"game_yaw_rad\":%.5f,\"game_pitch_rad\":%.5f,\"last_field\":%llu}",
+                "\"overshoot_yaw_deg\":%.2f,\"overshoot_pitch_deg\":%.2f,"
+                "\"gyro_limit_sync\":%s,\"gyro_limit_sync_deg\":%.1f,"
+                "\"game_yaw_rad\":%.5f,\"game_pitch_rad\":%.5f,"
+                "\"cockpit_down_extra_deg\":%.1f,\"last_field\":%llu}",
                 st.flight_active ? "true" : "false",
                 st.override_active ? "true" : "false",
                 st.touch_held ? "true" : "false",
@@ -1829,7 +1836,11 @@ int ps2_agent_exec_command(const char *raw_cmd, char *out_json, int out_cap) {
                 st.cam_ptr,
                 (double)st.yaw_rad, (double)st.pitch_rad,
                 (double)st.yaw_rad * r2d, (double)st.pitch_rad * r2d,
+                (double)st.overshoot_yaw_rad * r2d, (double)st.overshoot_pitch_rad * r2d,
+                ps2_cfg.gyro_limit_sync ? "true" : "false",
+                (double)ps2_cfg.gyro_limit_sync_deg,
                 (double)st.game_yaw_rad, (double)st.game_pitch_rad,
+                (double)ps2_cfg.cockpit_down_extra_deg,
                 (unsigned long long)st.last_field);
             return 1;
         }
@@ -1846,6 +1857,20 @@ int ps2_agent_exec_command(const char *raw_cmd, char *out_json, int out_cap) {
             std::snprintf(out_json, (size_t)out_cap,
                 "{\"ok\":true,\"dyaw_deg\":%.2f,\"dpitch_deg\":%.2f}",
                 (double)dy_deg, (double)dp_deg);
+            return 1;
+        }
+        if (SDL_strncasecmp(arg, "downextra ", 10) == 0) {
+            float deg = std::strtof(arg + 10, nullptr);
+            if (!std::isfinite(deg)) {
+                write_error_json(out_json, out_cap, "invalid_downextra");
+                return 0;
+            }
+            ps2_cfg.cockpit_down_extra_deg = std::clamp(deg, 0.0f, 25.0f);
+            ps2_settings_touch(PS2_CFG_SAVE);
+            ps2_settings_save();
+            std::snprintf(out_json, (size_t)out_cap,
+                "{\"ok\":true,\"cockpit_down_extra_deg\":%.1f}",
+                (double)ps2_cfg.cockpit_down_extra_deg);
             return 1;
         }
         if (SDL_strcasecmp(arg, "reset") == 0) {
@@ -1875,7 +1900,7 @@ int ps2_agent_exec_command(const char *raw_cmd, char *out_json, int out_cap) {
             std::snprintf(out_json, (size_t)out_cap,
                 "{\"ok\":true,\"mode\":%d,\"gyro_available\":%s,\"accel_available\":%s,"
                 "\"gyro_open\":%s,\"accel_open\":%s,\"active\":%s,\"paused\":%s,"
-                "\"display_rotation\":%d,\"world_yaw\":%s,\"view_mask\":%d,"
+                "\"display_rotation\":%d,\"world_yaw\":%s,\"limit_sync\":%s,\"limit_sync_deg\":%.1f,\"view_mask\":%d,"
                 "\"views\":{\"hud\":%s,\"third_person\":%s,\"cockpit\":%s},\"view_mode\":%d,\"accel_valid\":%s,"
                 "\"sens\":%.2f,\"invert_x\":%d,\"invert_y\":%d,"
                 "\"last_yaw_rate\":%.4f,\"last_pitch_rate\":%.4f,"
@@ -1890,6 +1915,8 @@ int ps2_agent_exec_command(const char *raw_cmd, char *out_json, int out_cap) {
                 st.paused ? "true" : "false",
                 (st.display_rotation & 3) * 90,
                 st.world_yaw ? "true" : "false",
+                st.limit_sync ? "true" : "false",
+                (double)st.limit_sync_deg,
                 st.view_mask,
                 (st.view_mask & PS2_GYRO_VIEW_HUD) ? "true" : "false",
                 (st.view_mask & PS2_GYRO_VIEW_THIRD) ? "true" : "false",
@@ -1977,6 +2004,46 @@ int ps2_agent_exec_command(const char *raw_cmd, char *out_json, int out_cap) {
             write_gyro_json();
             return 1;
         }
+        if (SDL_strncasecmp(arg, "limitsync ", 10) == 0) {
+            const char *lv = trim_inplace(const_cast<char *>(arg + 10));
+            if (SDL_strcasecmp(lv, "1") == 0 || SDL_strcasecmp(lv, "synced") == 0 || SDL_strcasecmp(lv, "on") == 0) {
+                ps2_cfg.gyro_limit_sync = 1;
+            } else if (SDL_strcasecmp(lv, "0") == 0 || SDL_strcasecmp(lv, "immediate") == 0 || SDL_strcasecmp(lv, "off") == 0) {
+                ps2_cfg.gyro_limit_sync = 0;
+            } else {
+                write_error_json(out_json, out_cap, "usage_gyro_limitsync_0_1");
+                return 0;
+            }
+            ps2_settings_touch(PS2_CFG_SAVE);
+            ps2_settings_save();
+            write_gyro_json();
+            return 1;
+        }
+        if (SDL_strncasecmp(arg, "limitcap ", 9) == 0) {
+            float deg = std::strtof(arg + 9, nullptr);
+            if (!std::isfinite(deg)) {
+                write_error_json(out_json, out_cap, "usage_gyro_limitcap_10_60");
+                return 0;
+            }
+            ps2_cfg.gyro_limit_sync_deg = std::clamp(deg, 10.0f, 60.0f);
+            ps2_settings_touch(PS2_CFG_SAVE);
+            ps2_settings_save();
+            write_gyro_json();
+            return 1;
+        }
+        if (SDL_strncasecmp(arg, "delta ", 6) == 0) {
+            float dy_deg = 0.0f, dp_deg = 0.0f;
+            if (std::sscanf(arg + 6, "%f %f", &dy_deg, &dp_deg) < 2) {
+                write_error_json(out_json, out_cap, "usage_gyro_delta_dyaw_dpitch");
+                return 0;
+            }
+            const float d2r = 3.14159265f / 180.0f;
+            ps2_cam_touch_gyro_add_delta(dy_deg * d2r, dp_deg * d2r);
+            std::snprintf(out_json, (size_t)out_cap,
+                "{\"ok\":true,\"dyaw_deg\":%.2f,\"dpitch_deg\":%.2f}",
+                (double)dy_deg, (double)dp_deg);
+            return 1;
+        }
         if (SDL_strcasecmp(arg, "recenter") == 0) {
             ps2_cam_touch_recenter();
             write_gyro_json();
@@ -1988,6 +2055,8 @@ int ps2_agent_exec_command(const char *raw_cmd, char *out_json, int out_cap) {
             ps2_cfg.gyro_invert_x = 0;
             ps2_cfg.gyro_invert_y = 0;
             ps2_cfg.gyro_world_yaw = 1;
+            ps2_cfg.gyro_limit_sync = 1;
+            ps2_cfg.gyro_limit_sync_deg = 25.0f;
             ps2_cfg.gyro_view_mask = PS2_GYRO_VIEW_ALL;
             ps2_settings_touch(PS2_CFG_SAVE);
             ps2_gyro_tick();

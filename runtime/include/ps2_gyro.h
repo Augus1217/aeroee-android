@@ -36,6 +36,8 @@ typedef struct {
     int      paused;
     int      display_rotation;
     int      world_yaw;
+    int      limit_sync;
+    float    limit_sync_deg;
     int      view_mask;
     int      current_view_mode;
     int      accel_valid;

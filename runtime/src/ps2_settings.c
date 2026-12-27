@@ -190,6 +190,7 @@ void ps2_settings_defaults(ps2_settings *s) {
     s->flight_fov_scale = 1.0f;
     s->flight_fov_cockpit = 1;
     s->dynamic_fov_kick = 0.0f;
+    s->cockpit_down_extra_deg = 13.5f;
     s->present_mode = PS2_PRESENT_MAILBOX;
     s->check_updates = 1;
     s->ui_scale = 1.0f;
@@ -200,6 +201,8 @@ void ps2_settings_defaults(ps2_settings *s) {
     s->gyro_invert_y = 0;
     s->gyro_world_yaw = 1;
     s->gyro_view_mask = 7;
+    s->gyro_limit_sync = 1;
+    s->gyro_limit_sync_deg = 25.0f;
     ps2_settings_default_bindings(s, 1, 1);
     s->deadzone = 0.0f;
     s->axis_scale = 1.33f;
@@ -213,6 +216,7 @@ void ps2_settings_defaults(ps2_settings *s) {
     s->flight_fov_scale = 1.0f;
     s->flight_fov_cockpit = 1;
     s->dynamic_fov_kick = 0.0f;
+    s->cockpit_down_extra_deg = 13.5f;
     s->internal_res = 2;
     s->show_fps = 1;
     s->ui_scale = 1.25f;
@@ -256,6 +260,7 @@ static void sanitize(ps2_settings *s) {
     s->flight_fov_scale = clampf(s->flight_fov_scale, 0.85f, 1.35f);
     s->flight_fov_cockpit = s->flight_fov_cockpit != 0;
     s->dynamic_fov_kick = clampf(s->dynamic_fov_kick, 0.0f, 1.0f);
+    s->cockpit_down_extra_deg = clampf(s->cockpit_down_extra_deg, 0.0f, 25.0f);
     s->present_mode = clampi(s->present_mode, 0, 3);
     s->fps_limit = clampi(s->fps_limit, 0, 1000);
     s->show_fps = s->show_fps != 0;
@@ -270,6 +275,8 @@ static void sanitize(ps2_settings *s) {
     s->gyro_invert_y = s->gyro_invert_y != 0;
     s->gyro_world_yaw = s->gyro_world_yaw != 0;
     s->gyro_view_mask = clampi(s->gyro_view_mask, 0, 7);
+    s->gyro_limit_sync = s->gyro_limit_sync != 0;
+    s->gyro_limit_sync_deg = clampf(s->gyro_limit_sync_deg, 10.0f, 60.0f);
     for (int a = 0; a < PS2_ACT_COUNT; a++)
         for (int k = 0; k < PS2_BIND_SLOTS; k++) {
             if (s->key[a][k] < 0 || s->key[a][k] >= SDL_SCANCODE_COUNT) s->key[a][k] = 0;
@@ -320,6 +327,7 @@ static const cfg_field fields[] = {
     FF("display", "flight_fov_scale", flight_fov_scale, "0.85..1.35 custom flight FOV multiplier (1.0 = stock)"),
     FI("display", "flight_fov_cockpit", flight_fov_cockpit, "1 apply safe-capped custom FOV (max 1.18x) in cockpit view"),
     FF("display", "dynamic_fov_kick", dynamic_fov_kick, "0..1 dynamic afterburner/airbrake FOV kick strength"),
+    FF("camera", "cockpit_down_extra_deg", cockpit_down_extra_deg, "0..25 extra downward pitch degrees in cockpit view (default 13.5)"),
     FI("display", "present_mode", present_mode, "0 mailbox, 1 vsync (fifo), 2 immediate, 3 adaptive vsync"),
     FI("display", "fps_limit", fps_limit, "0 off"),
     FI("display", "show_fps", show_fps, "1 on"),
@@ -334,6 +342,8 @@ static const cfg_field fields[] = {
     FI("input", "gyro_invert_y", gyro_invert_y, "1 invert vertical gyroscope look"),
     FI("input", "gyro_world_yaw", gyro_world_yaw, "1 gravity-projected world-space yaw, 0 screen Y-axis"),
     FI("input", "gyro_view_mask", gyro_view_mask, "bitmask: 1=HUD, 2=3rd-Person, 4=Cockpit (default 7 = all)"),
+    FI("input", "gyro_limit_sync", gyro_limit_sync, "1 keep capped 25 deg virtual head sync past camera limits, 0 hard clamp"),
+    FF("input", "gyro_limit_sync_deg", gyro_limit_sync_deg, "10..60 device-tilt degrees of capped overshoot past camera limits (default 25)"),
     FF("analog", "deadzone", deadzone, "PCSX2 Analog Deadzone, both sticks, 0..1"),
     FF("analog", "axis_scale", axis_scale, "PCSX2 Analog Sensitivity, 0.01..2 (default 1.33)"),
     FF("analog", "button_deadzone", button_deadzone, "PCSX2 Button/Trigger Deadzone, 0..1"),

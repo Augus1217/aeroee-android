@@ -134,7 +134,16 @@ struct SimViewport {
 };
 
 MobileTheme g_theme;
-constexpr int kMobileTabCount = 6;
+enum MobileTabId {
+    MTAB_QUICK = 0,
+    MTAB_DISPLAY,
+    MTAB_GRAPHICS,
+    MTAB_TOUCH,
+    MTAB_GAMEPAD,
+    MTAB_CAMERA,
+    MTAB_GYRO,
+    MTAB_COUNT
+};
 int g_mobile_tab = 0;
 
 bool has_cap_hud() {
@@ -169,8 +178,21 @@ bool has_cap_menu_touch() {
 #endif
 }
 
+int build_visible_tabs(int out[MTAB_COUNT]) {
+    int n = 0;
+    out[n++] = MTAB_QUICK;
+    out[n++] = MTAB_DISPLAY;
+    out[n++] = MTAB_GRAPHICS;
+    out[n++] = MTAB_TOUCH;
+    out[n++] = MTAB_GAMEPAD;
+    if (has_cap_aspect() || has_cap_cam_touch()) out[n++] = MTAB_CAMERA;
+    if (has_cap_cam_touch()) out[n++] = MTAB_GYRO;
+    return n;
+}
+
 int visible_tab_count() {
-    return has_cap_cam_touch() ? kMobileTabCount : (kMobileTabCount - 1);
+    int tmp[MTAB_COUNT];
+    return build_visible_tabs(tmp);
 }
 int g_theme_reload_count = 0;
 UiFileStamp g_theme_stamp;
@@ -187,12 +209,22 @@ enum class TouchGestureState {
     Forwarding
 };
 
+enum class TouchScrollTarget {
+    None,
+    Content,
+    Nav
+};
+
 TouchGestureState g_touch_gesture = TouchGestureState::Idle;
+TouchScrollTarget g_touch_target = TouchScrollTarget::None;
 float g_touch_start_x = 0.0f, g_touch_start_y = 0.0f;
 float g_touch_last_y = 0.0f;
 float g_touch_scroll_delta = 0.0f;
+float g_nav_scroll_delta = 0.0f;
 ImVec2 g_content_min(0.0f, 0.0f), g_content_max(0.0f, 0.0f);
 bool g_content_bounds_valid = false;
+ImVec2 g_nav_min(0.0f, 0.0f), g_nav_max(0.0f, 0.0f);
+bool g_nav_bounds_valid = false;
 
 char *trim_inplace(char *s) {
     while (*s && std::isspace((unsigned char)*s)) s++;
@@ -946,58 +978,6 @@ void mobile_tab_display() {
         }
         ImGui::Spacing();
     }
-
-    mobile_section("FLIGHT CAMERA FOV [EXPERIMENTAL]");
-    {
-        const float dpi = ps2_ui_g_dpi > 0.5f ? ps2_ui_g_dpi : 1.0f;
-        const float text_k = control_text_scale();
-        const float btn_h = g_theme.ctrl_h * dpi * text_k;
-
-        float fov_pct = ps2_cfg.flight_fov_scale * 100.0f;
-        ImGui::TextUnformatted("Flight FOV");
-        ImGui::SetNextItemWidth(-FLT_MIN);
-        if (ImGui::SliderFloat("##flight_fov", &fov_pct, 85.0f, 135.0f, "%.0f%%")) {
-            ps2_cfg.flight_fov_scale = std::clamp(fov_pct * 0.01f, 0.85f, 1.35f);
-            ps2_ui_shared_changed(0);
-        }
-
-        bool cp_on = ps2_cfg.flight_fov_cockpit != 0;
-        if (ImGui::Checkbox("Apply Custom FOV to Cockpit (Max 118%)", &cp_on)) {
-            ps2_cfg.flight_fov_cockpit = cp_on ? 1 : 0;
-            ps2_ui_shared_changed(0);
-        }
-
-        float kick_pct = ps2_cfg.dynamic_fov_kick * 100.0f;
-        ImGui::TextUnformatted("Dynamic Afterburner FOV Kick");
-        ImGui::SetNextItemWidth(-FLT_MIN);
-        if (ImGui::SliderFloat("##dyn_fov_kick", &kick_pct, 0.0f, 100.0f,
-                               kick_pct < 1.0f ? "Off" : "%.0f%%")) {
-            ps2_cfg.dynamic_fov_kick = std::clamp(kick_pct * 0.01f, 0.0f, 1.0f);
-            ps2_ui_shared_changed(0);
-        }
-
-        float rfov_w = std::min(ImGui::GetContentRegionAvail().x, 220.0f * dpi);
-        if (ImGui::Button("Reset FOV Defaults", ImVec2(rfov_w, btn_h))) {
-            ps2_cfg.flight_fov_scale = 1.0f;
-            ps2_cfg.flight_fov_cockpit = 1;
-            ps2_cfg.dynamic_fov_kick = 0.0f;
-            ps2_ui_shared_changed(0);
-        }
-
-        ps2_fov_state fst;
-        ps2_aspect_get_fov_state(&fst);
-        if (fst.active) {
-            char fmsg[220];
-            std::snprintf(fmsg, sizeof(fmsg),
-                          "Active Flight FOV: %.0f%% (Base %.0f%%, Afterburner %+.1f%%) | Applies only in active flight; menus, Hangar, and cutscenes stay stock.",
-                          (double)(fst.active_scale * 100.0f),
-                          (double)(fst.base_scale * 100.0f),
-                          (double)(fst.dyn_offset * 100.0f));
-            mobile_hint(fmsg);
-        } else {
-            mobile_hint("Applies only in active flight (3D HUD markers stay aligned). Menus, Hangar, and cutscenes remain original framing.");
-        }
-    }
     } else {
         mobile_section("SCREEN SCALING");
     }
@@ -1391,6 +1371,117 @@ void mobile_tab_gamepad(const ps2_ui_viewport &vp) {
     ps2_ui_shared_binding_table(true);
 }
 
+void mobile_tab_camera(const ps2_ui_viewport &vp) {
+    float dpi = vp.dpi;
+    float text_k = control_text_scale();
+    float btn_h = g_theme.ctrl_h * dpi * text_k;
+    float avail_w = ImGui::GetContentRegionAvail().x;
+    float avail_dp = avail_w / std::max(0.4f, dpi);
+
+    if (has_cap_aspect()) {
+        mobile_section("FLIGHT CAMERA FOV [EXPERIMENTAL]");
+
+        float fov_pct = ps2_cfg.flight_fov_scale * 100.0f;
+        ImGui::TextUnformatted("Flight FOV");
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::SliderFloat("##flight_fov", &fov_pct, 85.0f, 135.0f, "%.0f%%")) {
+            ps2_cfg.flight_fov_scale = std::clamp(fov_pct * 0.01f, 0.85f, 1.35f);
+            ps2_ui_shared_changed(0);
+        }
+
+        bool cp_on = ps2_cfg.flight_fov_cockpit != 0;
+        if (ImGui::Checkbox("Apply Custom FOV to Cockpit (Max 118%)", &cp_on)) {
+            ps2_cfg.flight_fov_cockpit = cp_on ? 1 : 0;
+            ps2_ui_shared_changed(0);
+        }
+
+        float kick_pct = ps2_cfg.dynamic_fov_kick * 100.0f;
+        ImGui::TextUnformatted("Dynamic Afterburner FOV Kick");
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::SliderFloat("##dyn_fov_kick", &kick_pct, 0.0f, 100.0f,
+                               kick_pct < 1.0f ? "Off" : "%.0f%%")) {
+            ps2_cfg.dynamic_fov_kick = std::clamp(kick_pct * 0.01f, 0.0f, 1.0f);
+            ps2_ui_shared_changed(0);
+        }
+
+        float rfov_w = std::min(avail_w, 220.0f * dpi);
+        if (ImGui::Button("Reset FOV Defaults", ImVec2(rfov_w, btn_h))) {
+            ps2_cfg.flight_fov_scale = 1.0f;
+            ps2_cfg.flight_fov_cockpit = 1;
+            ps2_cfg.dynamic_fov_kick = 0.0f;
+            ps2_ui_shared_changed(0);
+        }
+
+        ps2_fov_state fst;
+        ps2_aspect_get_fov_state(&fst);
+        if (fst.active) {
+            char fmsg[220];
+            std::snprintf(fmsg, sizeof(fmsg),
+                          "Active Flight FOV: %.0f%% (Base %.0f%%, Afterburner %+.1f%%) | Applies only in active flight; menus, Hangar, and cutscenes stay stock.",
+                          (double)(fst.active_scale * 100.0f),
+                          (double)(fst.base_scale * 100.0f),
+                          (double)(fst.dyn_offset * 100.0f));
+            mobile_hint(fmsg);
+        } else {
+            mobile_hint("Applies only in active flight (3D HUD markers stay aligned). Menus, Hangar, and cutscenes remain original framing.");
+        }
+    }
+
+    if (has_cap_cam_touch()) {
+        mobile_section("COCKPIT CAMERA LIMITS [EXPERIMENTAL]");
+
+        float extra_deg = ps2_cfg.cockpit_down_extra_deg;
+        ImGui::TextUnformatted("Cockpit Downward Look Expansion");
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::SliderFloat("##cockpit_down_extra", &extra_deg, 0.0f, 25.0f,
+                               extra_deg < 0.25f ? "Stock (0.0 deg)" : "+%.1f deg")) {
+            ps2_cfg.cockpit_down_extra_deg = std::clamp(extra_deg, 0.0f, 25.0f);
+            ps2_ui_shared_changed(0);
+        }
+
+        if (avail_dp >= 340.0f) {
+            float half_w = (avail_w - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+            if (ImGui::Button("Default (+13.5 deg)", ImVec2(half_w, btn_h))) {
+                ps2_cfg.cockpit_down_extra_deg = 13.5f;
+                ps2_ui_shared_changed(0);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Stock (0 deg)", ImVec2(half_w, btn_h))) {
+                ps2_cfg.cockpit_down_extra_deg = 0.0f;
+                ps2_ui_shared_changed(0);
+            }
+        } else {
+            if (ImGui::Button("Default (+13.5 deg)", ImVec2(-FLT_MIN, btn_h))) {
+                ps2_cfg.cockpit_down_extra_deg = 13.5f;
+                ps2_ui_shared_changed(0);
+            }
+            if (ImGui::Button("Stock (0 deg)", ImVec2(-FLT_MIN, btn_h))) {
+                ps2_cfg.cockpit_down_extra_deg = 0.0f;
+                ps2_ui_shared_changed(0);
+            }
+        }
+
+        const float arc_pct = (ps2_cfg.cockpit_down_extra_deg / 90.0f) * 100.0f;
+        ps2_cam_touch_state cst;
+        ps2_cam_touch_get_state(&cst);
+        if (cst.flight_active && cst.view_mode == 2) {
+            const float r2d = 180.0f / 3.14159265f;
+            char cmsg[320];
+            std::snprintf(cmsg, sizeof(cmsg),
+                          "Extra downward headroom: +%.1f deg (~%.0f%% of 90 deg)  |  Live Cockpit Pitch %.1f deg, Yaw %.1f deg. Default +13.5 deg (~15%%) shows instruments cleanly while staying above unmodeled floor geometry on most aircraft.",
+                          (double)ps2_cfg.cockpit_down_extra_deg, (double)arc_pct,
+                          (double)(cst.pitch_rad * r2d), (double)(cst.yaw_rad * r2d));
+            mobile_hint(cmsg);
+        } else {
+            char cmsg[320];
+            std::snprintf(cmsg, sizeof(cmsg),
+                          "Extra downward headroom: +%.1f deg (~%.0f%% of 90 deg). Applies to both Native Touch Look and Gyroscope in Cockpit view. Default +13.5 deg (~15%%) shows instruments cleanly while staying above unmodeled floor geometry on most aircraft.",
+                          (double)ps2_cfg.cockpit_down_extra_deg, (double)arc_pct);
+            mobile_hint(cmsg);
+        }
+    }
+}
+
 void mobile_tab_gyro(const ps2_ui_viewport &vp) {
     float dpi = vp.dpi;
     float text_k = control_text_scale();
@@ -1468,6 +1559,34 @@ void mobile_tab_gyro(const ps2_ui_viewport &vp) {
         }
         mobile_hint("Projects horizontal turn onto gravity so yaw stays natural upright, reclined at 45 deg, or flat.");
 
+        static const char *const LIMIT_SYNC_MODES[] = {
+            "Synced (Capped, Recommended)",
+            "Immediate (Hard Clamp)"
+        };
+        int lsync_idx = ps2_cfg.gyro_limit_sync ? 0 : 1;
+        ImGui::TextUnformatted("Camera Limit Sync");
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::Combo("##gyro_limit_sync", &lsync_idx, LIMIT_SYNC_MODES, 2)) {
+            ps2_cfg.gyro_limit_sync = (lsync_idx == 0) ? 1 : 0;
+            ps2_ui_shared_changed(0);
+        }
+        if (ps2_cfg.gyro_limit_sync) {
+            float cap_deg = ps2_cfg.gyro_limit_sync_deg;
+            ImGui::TextUnformatted("Limit Sync Cap (Device Tilt)");
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            if (ImGui::SliderFloat("##gyro_limit_sync_deg", &cap_deg, 10.0f, 60.0f, "%.0f deg")) {
+                ps2_cfg.gyro_limit_sync_deg = std::clamp(cap_deg, 10.0f, 60.0f);
+                ps2_ui_shared_changed(0);
+            }
+            char shint[240];
+            std::snprintf(shint, sizeof(shint),
+                          "Tracks up to %.0f deg of device tilt past camera limits (scales with Gyro Sensitivity, max 90 deg camera) so returning to neutral stays 1:1 synced. Touch swipe or Recenter clears overshoot instantly.",
+                          (double)ps2_cfg.gyro_limit_sync_deg);
+            mobile_hint(shint);
+        } else {
+            mobile_hint("Discards gyro movement past camera limits immediately so reversing direction responds at once.");
+        }
+
         bool g_inv_x = ps2_cfg.gyro_invert_x != 0;
         if (ImGui::Checkbox("Invert Horizontal Gyro", &g_inv_x)) {
             ps2_cfg.gyro_invert_x = g_inv_x ? 1 : 0;
@@ -1487,6 +1606,8 @@ void mobile_tab_gyro(const ps2_ui_viewport &vp) {
             ps2_cfg.gyro_invert_y = 0;
             ps2_cfg.gyro_world_yaw = 1;
             ps2_cfg.gyro_view_mask = PS2_GYRO_VIEW_ALL;
+            ps2_cfg.gyro_limit_sync = 1;
+            ps2_cfg.gyro_limit_sync_deg = 25.0f;
             ps2_ui_shared_changed(0);
             ps2_gyro_tick();
             ps2_cam_touch_recenter();
@@ -1784,8 +1905,23 @@ int ps2_ui_mobile_exec_command(const char *raw_line) {
     } else if (std::strcmp(cmd, "menu toggle") == 0) {
         ps2_ui_set_visible(!ps2_ui_visible());
     } else if (std::strncmp(cmd, "menu tab ", 9) == 0) {
-        int tab = std::atoi(cmd + 9);
-        g_mobile_tab = std::clamp(tab, 0, visible_tab_count() - 1);
+        const char *arg = trim_inplace(cmd + 9);
+        int vis_ids[MTAB_COUNT];
+        int vis_tabs = build_visible_tabs(vis_ids);
+        int target_idx = -1;
+        static const char *const TAB_NAMES[MTAB_COUNT] = {
+            "quick", "display", "graphics", "touch", "gamepad", "camera", "gyro"
+        };
+        for (int i = 0; i < vis_tabs; i++) {
+            if (SDL_strcasecmp(arg, TAB_NAMES[vis_ids[i]]) == 0) {
+                target_idx = i;
+                break;
+            }
+        }
+        if (target_idx < 0) {
+            target_idx = std::clamp(std::atoi(arg), 0, vis_tabs - 1);
+        }
+        g_mobile_tab = target_idx;
         ps2_ui_set_visible(1);
     } else if (std::strcmp(cmd, "touch on") == 0) {
         ps2_touch_set_enabled(1);
@@ -1830,6 +1966,8 @@ void ps2_ui_mobile_poll_hot_files(void) {
 }
 
 void ps2_ui_mobile_draw_menu(const ps2_ui_viewport *vp_ptr) {
+    g_nav_bounds_valid = false;
+    g_content_bounds_valid = false;
     if (!vp_ptr) return;
     const ps2_ui_viewport &vp = *vp_ptr;
     ImGuiIO &io = ImGui::GetIO();
@@ -1976,8 +2114,8 @@ void ps2_ui_mobile_draw_menu(const ps2_ui_viewport *vp_ptr) {
                                          hdr_p0.y + hdr_h));
         ImGui::Separator();
 
-        static const char *const NAV_LABELS[kMobileTabCount] = {
-            "Quick", "Display", "Graphics", "Touch", "Gamepad", "Gyro"
+        static const char *const NAV_LABELS[MTAB_COUNT] = {
+            "Quick", "Display", "Graphics", "Touch", "Gamepad", "Camera", "Gyro"
         };
 
         float footer_h = ImGui::GetTextLineHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y * 2.0f;
@@ -1985,15 +2123,30 @@ void ps2_ui_mobile_draw_menu(const ps2_ui_viewport *vp_ptr) {
 
         float nav_w = std::clamp(win_w * 0.21f, 108.0f * dpi, t.sidebar_w * dpi);
 
-        int vis_tabs = visible_tab_count();
+        int vis_ids[MTAB_COUNT];
+        int vis_tabs = build_visible_tabs(vis_ids);
         if (g_mobile_tab >= vis_tabs) g_mobile_tab = 0;
 
         ImGui::PushStyleColor(ImGuiCol_ChildBg, t.col_sidebar);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * dpi, 8.0f * dpi));
         if (ImGui::BeginChild("nav_rail", ImVec2(nav_w, body_h), ImGuiChildFlags_Borders)) {
+            g_nav_min = ImGui::GetWindowPos();
+            g_nav_max = g_nav_min + ImGui::GetWindowSize();
+            g_nav_bounds_valid = true;
+
+            if (g_nav_scroll_delta != 0.0f) {
+                ImGui::SetScrollY(ImGui::GetScrollY() + g_nav_scroll_delta);
+                g_nav_scroll_delta = 0.0f;
+            }
+            if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)
+                && !ImGui::IsAnyItemActive()
+                && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 6.0f * dpi)) {
+                ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
+            }
+
             float nav_btn_w = ImGui::GetContentRegionAvail().x;
-            float fit_btn_h = (ImGui::GetContentRegionAvail().y - ImGui::GetStyle().ItemSpacing.y * (float)(vis_tabs - 1)) / (float)vis_tabs;
-            float nav_btn_h = std::min(t.nav_btn_h * dpi * text_k, std::max(26.0f * dpi, fit_btn_h));
+            float min_btn_h = ImGui::GetTextLineHeight() + ImGui::GetStyle().FramePadding.y * 2.0f + 4.0f * dpi;
+            float nav_btn_h = std::max(min_btn_h, (is_compact_h ? 40.0f : t.nav_btn_h) * dpi * text_k);
             ImDrawList *ndl = ImGui::GetWindowDrawList();
             for (int i = 0; i < vis_tabs; i++) {
                 bool sel = (g_mobile_tab == i);
@@ -2006,7 +2159,7 @@ void ps2_ui_mobile_draw_menu(const ps2_ui_viewport *vp_ptr) {
                     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, t.col_card_hover);
                     ImGui::PushStyleColor(ImGuiCol_Text, t.col_text_dim);
                 }
-                if (ImGui::Button(NAV_LABELS[i], ImVec2(nav_btn_w, nav_btn_h))) {
+                if (ImGui::Button(NAV_LABELS[vis_ids[i]], ImVec2(nav_btn_w, nav_btn_h))) {
                     g_mobile_tab = i;
                 }
                 if (sel) {
@@ -2026,12 +2179,17 @@ void ps2_ui_mobile_draw_menu(const ps2_ui_viewport *vp_ptr) {
         ImGui::SameLine();
 
         if (ImGui::BeginChild("content_pane", ImVec2(0.0f, body_h), ImGuiChildFlags_Borders)) {
+            static int s_last_drawn_tab = -1;
             const ImVec2 content_pos = ImGui::GetWindowPos();
             const ImVec2 content_size = ImGui::GetWindowSize();
             g_content_min = content_pos;
             g_content_max = content_pos + content_size;
             g_content_bounds_valid = true;
 
+            if (g_mobile_tab != s_last_drawn_tab) {
+                ImGui::SetScrollY(0.0f);
+                s_last_drawn_tab = g_mobile_tab;
+            }
             if (g_touch_scroll_delta != 0.0f) {
                 ImGui::SetScrollY(ImGui::GetScrollY() + g_touch_scroll_delta);
                 g_touch_scroll_delta = 0.0f;
@@ -2041,14 +2199,15 @@ void ps2_ui_mobile_draw_menu(const ps2_ui_viewport *vp_ptr) {
                 && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 6.0f * dpi)) {
                 ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
             }
-            switch (g_mobile_tab) {
-            case 0: mobile_tab_quick(vp);    break;
-            case 1: mobile_tab_display();    break;
-            case 2: mobile_tab_graphics(vp); break;
-            case 3: mobile_tab_touch(vp);    break;
-            case 4: mobile_tab_gamepad(vp);  break;
-            case 5: mobile_tab_gyro(vp);     break;
-            default: mobile_tab_quick(vp);   break;
+            switch (vis_ids[g_mobile_tab]) {
+            case MTAB_QUICK:    mobile_tab_quick(vp);    break;
+            case MTAB_DISPLAY:  mobile_tab_display();    break;
+            case MTAB_GRAPHICS: mobile_tab_graphics(vp); break;
+            case MTAB_TOUCH:    mobile_tab_touch(vp);    break;
+            case MTAB_GAMEPAD:  mobile_tab_gamepad(vp);  break;
+            case MTAB_CAMERA:   mobile_tab_camera(vp);   break;
+            case MTAB_GYRO:     mobile_tab_gyro(vp);     break;
+            default:            mobile_tab_quick(vp);    break;
             }
         }
         ImGui::EndChild();
@@ -2066,15 +2225,30 @@ void ps2_ui_mobile_draw_menu(const ps2_ui_viewport *vp_ptr) {
 int ps2_ui_mobile_process_touch_event(const SDL_Event *e) {
     if (!e) return 0;
 
+    if (ImGui::GetCurrentContext() &&
+        ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
+        g_touch_gesture = TouchGestureState::Idle;
+        g_touch_target = TouchScrollTarget::None;
+        return 0;
+    }
+
     if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
         e->button.which == SDL_TOUCH_MOUSEID &&
         e->button.button == SDL_BUTTON_LEFT) {
         const float x = e->button.x;
         const float y = e->button.y;
         g_touch_gesture = TouchGestureState::Idle;
+        g_touch_target = TouchScrollTarget::None;
         if (g_content_bounds_valid &&
             x >= g_content_min.x && x <= g_content_max.x &&
             y >= g_content_min.y && y <= g_content_max.y) {
+            g_touch_target = TouchScrollTarget::Content;
+        } else if (g_nav_bounds_valid &&
+            x >= g_nav_min.x && x <= g_nav_max.x &&
+            y >= g_nav_min.y && y <= g_nav_max.y) {
+            g_touch_target = TouchScrollTarget::Nav;
+        }
+        if (g_touch_target != TouchScrollTarget::None) {
             g_touch_start_x = x;
             g_touch_start_y = y;
             g_touch_last_y = y;
@@ -2095,11 +2269,16 @@ int ps2_ui_mobile_process_touch_event(const SDL_Event *e) {
             const float threshold = 6.0f * ps2_ui_mobile_effective_dpi();
             if (std::fabs(dy) >= threshold && std::fabs(dy) >= std::fabs(dx)) {
                 g_touch_gesture = TouchGestureState::Scrolling;
-                g_touch_scroll_delta += -dy;
+                if (g_touch_target == TouchScrollTarget::Nav) {
+                    g_nav_scroll_delta += -dy;
+                } else {
+                    g_touch_scroll_delta += -dy;
+                }
                 g_touch_last_y = y;
                 return 1;
             }
-            if (std::fabs(dx) >= threshold && std::fabs(dx) > std::fabs(dy)) {
+            if (g_touch_target == TouchScrollTarget::Content &&
+                std::fabs(dx) >= threshold && std::fabs(dx) > std::fabs(dy)) {
                 ImGuiIO &io = ImGui::GetIO();
                 io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
                 io.AddMousePosEvent(g_touch_start_x, g_touch_start_y);
@@ -2110,7 +2289,11 @@ int ps2_ui_mobile_process_touch_event(const SDL_Event *e) {
             return 1;
         }
         if (g_touch_gesture == TouchGestureState::Scrolling) {
-            g_touch_scroll_delta += g_touch_last_y - y;
+            if (g_touch_target == TouchScrollTarget::Nav) {
+                g_nav_scroll_delta += g_touch_last_y - y;
+            } else {
+                g_touch_scroll_delta += g_touch_last_y - y;
+            }
             g_touch_last_y = y;
             return 1;
         }
@@ -2127,14 +2310,17 @@ int ps2_ui_mobile_process_touch_event(const SDL_Event *e) {
             io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
             io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
             g_touch_gesture = TouchGestureState::Idle;
+            g_touch_target = TouchScrollTarget::None;
             return 1;
         }
         if (g_touch_gesture == TouchGestureState::Scrolling) {
             g_touch_gesture = TouchGestureState::Idle;
+            g_touch_target = TouchScrollTarget::None;
             return 1;
         }
         if (g_touch_gesture == TouchGestureState::Forwarding) {
             g_touch_gesture = TouchGestureState::Idle;
+            g_touch_target = TouchScrollTarget::None;
         }
     }
 
@@ -2142,6 +2328,8 @@ int ps2_ui_mobile_process_touch_event(const SDL_Event *e) {
 }
 
 void ps2_ui_mobile_draw_library(const ps2_ui_viewport *vp_ptr) {
+    g_nav_bounds_valid = false;
+    g_nav_scroll_delta = 0.0f;
     if (!vp_ptr) return;
     const ps2_ui_viewport &vp = *vp_ptr;
     const float dpi = vp.dpi > 0.2f ? vp.dpi : 1.0f;

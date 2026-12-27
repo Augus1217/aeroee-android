@@ -19,6 +19,18 @@ extern u64 ps2_kernel_vblank_count(void);
 #define CAM_TWO_PI  6.28318530717958647692f
 #define CAM_DEG2RAD (CAM_PI / 180.0f)
 
+/* Extra downward pitch headroom in Cockpit view (~15% of 90 deg = +13.5 deg),
+ * capped cleanly so the camera stays within modeled instrument geometry. */
+#define CAM_COCKPIT_DOWN_DEFAULT_DEG 13.5f
+#define CAM_COCKPIT_DOWN_EXTRA_MAX   25.0f
+#define CAM_COCKPIT_DOWN_MAX_DEG     60.0f
+
+#define CAM_GYRO_OVERSHOOT_DEFAULT_DEG 25.0f
+#define CAM_GYRO_OVERSHOOT_MIN_DEG     10.0f
+#define CAM_GYRO_OVERSHOOT_MAX_DEG     60.0f
+#define CAM_GYRO_OVERSHOOT_CAM_MAX_DEG 90.0f
+#define CAM_TOUCH_SWIPE_SNAP_RAD     0.015f
+
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic u64 g_last_field = 0u;
 static _Atomic u64 g_last_ee_frame = 0u;
@@ -39,8 +51,12 @@ static int   g_touch_held      = 0;
 static int   g_gyro_hold       = 0;
 static int   g_returning       = 0;
 static u64   g_rstick_yield_field = 0u;
-static float g_yaw_rad         = 0.0f;
-static float g_pitch_rad       = 0.0f;
+static float g_yaw_rad           = 0.0f;
+static float g_pitch_rad         = 0.0f;
+static float g_virt_yaw_rad      = 0.0f;
+static float g_virt_pitch_rad    = 0.0f;
+static float g_touch_drag_accum  = 0.0f;
+static int   g_gyro_overshoot_ok = 0;
 
 /* Last snapshot reported by hook_cam_touch_flight (guarded by g_lock). */
 static u32   g_last_s4          = 0u;
@@ -91,8 +107,13 @@ void ps2_cam_touch_set_gyro_hold(int active) {
     pthread_mutex_lock(&g_lock);
     int prev = g_gyro_hold;
     g_gyro_hold = next;
-    if (prev && !next && !g_touch_held && g_override_active && g_auto_recenter) {
-        g_returning = 1;
+    if (prev && !next) {
+        g_virt_yaw_rad = g_yaw_rad;
+        g_virt_pitch_rad = g_pitch_rad;
+        g_gyro_overshoot_ok = 0;
+        if (!g_touch_held && g_override_active && g_auto_recenter) {
+            g_returning = 1;
+        }
     }
     pthread_mutex_unlock(&g_lock);
 }
@@ -102,7 +123,11 @@ void ps2_cam_touch_begin(void) {
     if (!g_override_active) {
         g_yaw_rad = wrap_pi(g_last_game_yaw);
         g_pitch_rad = g_last_game_pitch;
+        g_virt_yaw_rad = g_yaw_rad;
+        g_virt_pitch_rad = g_pitch_rad;
+        g_gyro_overshoot_ok = 0;
     }
+    g_touch_drag_accum = 0.0f;
     g_touch_held = 1;
     g_returning = 0;
     g_override_active = 1;
@@ -110,9 +135,26 @@ void ps2_cam_touch_begin(void) {
 }
 
 void ps2_cam_touch_add_delta(float dyaw_rad, float dpitch_rad) {
+    if (!isfinite(dyaw_rad) || !isfinite(dpitch_rad)) return;
+    float mag = fabsf(dyaw_rad) + fabsf(dpitch_rad);
+    if (mag < 1e-6f) return;
     pthread_mutex_lock(&g_lock);
-    g_yaw_rad = wrap_pi(g_yaw_rad + dyaw_rad);
-    g_pitch_rad += dpitch_rad;
+    g_touch_drag_accum += mag;
+    if (g_touch_drag_accum >= CAM_TOUCH_SWIPE_SNAP_RAD) {
+        g_virt_yaw_rad = g_yaw_rad;
+        g_virt_pitch_rad = g_pitch_rad;
+        g_gyro_overshoot_ok = 0;
+    }
+    if (g_last_view_mode == 2) {
+        g_virt_yaw_rad = clampf_cam(g_virt_yaw_rad + dyaw_rad, -CAM_TWO_PI, CAM_TWO_PI);
+    } else {
+        g_virt_yaw_rad = wrap_pi(g_virt_yaw_rad + dyaw_rad);
+    }
+    g_virt_pitch_rad = clampf_cam(g_virt_pitch_rad + dpitch_rad, -CAM_PI, CAM_PI);
+    if (!g_gyro_overshoot_ok) {
+        g_yaw_rad = (g_last_view_mode == 2) ? g_virt_yaw_rad : wrap_pi(g_virt_yaw_rad);
+        g_pitch_rad = g_virt_pitch_rad;
+    }
     g_override_active = 1;
     g_returning = 0;
     pthread_mutex_unlock(&g_lock);
@@ -133,9 +175,16 @@ void ps2_cam_touch_gyro_add_delta(float dyaw_rad, float dpitch_rad) {
     if (!g_override_active) {
         g_yaw_rad = wrap_pi(g_last_game_yaw);
         g_pitch_rad = g_last_game_pitch;
+        g_virt_yaw_rad = g_yaw_rad;
+        g_virt_pitch_rad = g_pitch_rad;
     }
-    g_yaw_rad = wrap_pi(g_yaw_rad + dyaw_rad);
-    g_pitch_rad += dpitch_rad;
+    if (g_last_view_mode == 2) {
+        g_virt_yaw_rad = clampf_cam(g_virt_yaw_rad + dyaw_rad, -CAM_TWO_PI, CAM_TWO_PI);
+    } else {
+        g_virt_yaw_rad = wrap_pi(g_virt_yaw_rad + dyaw_rad);
+    }
+    g_virt_pitch_rad = clampf_cam(g_virt_pitch_rad + dpitch_rad, -CAM_PI, CAM_PI);
+    g_gyro_overshoot_ok = 1;
     g_override_active = 1;
     pthread_mutex_unlock(&g_lock);
 }
@@ -143,7 +192,11 @@ void ps2_cam_touch_gyro_add_delta(float dyaw_rad, float dpitch_rad) {
 void ps2_cam_touch_end(void) {
     pthread_mutex_lock(&g_lock);
     g_touch_held = 0;
+    g_touch_drag_accum = 0.0f;
     if (g_auto_recenter && !g_gyro_hold && g_override_active) {
+        g_virt_yaw_rad = g_yaw_rad;
+        g_virt_pitch_rad = g_pitch_rad;
+        g_gyro_overshoot_ok = 0;
         g_returning = 1;
     }
     pthread_mutex_unlock(&g_lock);
@@ -153,6 +206,10 @@ void ps2_cam_touch_recenter(void) {
     pthread_mutex_lock(&g_lock);
     if (g_override_active) {
         g_touch_held = 0;
+        g_touch_drag_accum = 0.0f;
+        g_virt_yaw_rad = g_yaw_rad;
+        g_virt_pitch_rad = g_pitch_rad;
+        g_gyro_overshoot_ok = 0;
         g_returning = 1;
     }
     pthread_mutex_unlock(&g_lock);
@@ -166,6 +223,10 @@ void ps2_cam_touch_yield_to_rstick(void) {
         g_returning = 0;
         g_yaw_rad = 0.0f;
         g_pitch_rad = 0.0f;
+        g_virt_yaw_rad = 0.0f;
+        g_virt_pitch_rad = 0.0f;
+        g_gyro_overshoot_ok = 0;
+        g_touch_drag_accum = 0.0f;
     }
     pthread_mutex_unlock(&g_lock);
 }
@@ -174,6 +235,10 @@ void ps2_cam_touch_reset(void) {
     pthread_mutex_lock(&g_lock);
     g_yaw_rad = 0.0f;
     g_pitch_rad = 0.0f;
+    g_virt_yaw_rad = 0.0f;
+    g_virt_pitch_rad = 0.0f;
+    g_gyro_overshoot_ok = 0;
+    g_touch_drag_accum = 0.0f;
     g_touch_held = 0;
     g_returning = 0;
     g_override_active = 0;
@@ -189,7 +254,9 @@ int ps2_cam_touch_is_flight_active(void) {
 int ps2_cam_touch_is_offset(void) {
     int off = 0;
     pthread_mutex_lock(&g_lock);
-    off = (g_override_active && (fabsf(g_yaw_rad) > 0.05f || fabsf(g_pitch_rad) > 0.05f)) ? 1 : 0;
+    off = (g_override_active &&
+           (fabsf(g_yaw_rad) > 0.05f || fabsf(g_pitch_rad) > 0.05f ||
+            fabsf(g_virt_yaw_rad) > 0.05f || fabsf(g_virt_pitch_rad) > 0.05f)) ? 1 : 0;
     pthread_mutex_unlock(&g_lock);
     return off;
 }
@@ -214,6 +281,8 @@ void ps2_cam_touch_get_state(ps2_cam_touch_state *out) {
     out->cam_ptr = g_last_s4;
     out->yaw_rad = g_yaw_rad;
     out->pitch_rad = g_pitch_rad;
+    out->overshoot_yaw_rad = g_virt_yaw_rad - g_yaw_rad;
+    out->overshoot_pitch_rad = g_virt_pitch_rad - g_pitch_rad;
     out->game_yaw_rad = g_last_game_yaw;
     out->game_pitch_rad = g_last_game_pitch;
     pthread_mutex_unlock(&g_lock);
@@ -250,6 +319,10 @@ void hook_cam_touch_flight(ps2_ctx *ctx) {
     if (target_look != 0u || locked) {
         g_yaw_rad = 0.0f;
         g_pitch_rad = 0.0f;
+        g_virt_yaw_rad = 0.0f;
+        g_virt_pitch_rad = 0.0f;
+        g_gyro_overshoot_ok = 0;
+        g_touch_drag_accum = 0.0f;
         g_returning = 0;
         g_override_active = 0;
         pthread_mutex_unlock(&g_lock);
@@ -261,16 +334,35 @@ void hook_cam_touch_flight(ps2_ctx *ctx) {
         return;
     }
 
+    const int sync_on = (ps2_cfg.gyro_limit_sync != 0 && g_gyro_overshoot_ok) ? 1 : 0;
+    float cap_dev_deg = ps2_cfg.gyro_limit_sync_deg;
+    if (!isfinite(cap_dev_deg)) cap_dev_deg = CAM_GYRO_OVERSHOOT_DEFAULT_DEG;
+    cap_dev_deg = clampf_cam(cap_dev_deg, CAM_GYRO_OVERSHOOT_MIN_DEG, CAM_GYRO_OVERSHOOT_MAX_DEG);
+    float sens = ps2_cfg.gyro_sens;
+    if (!isfinite(sens)) sens = 1.0f;
+    sens = clampf_cam(sens, 0.30f, 3.00f);
+    const float cap_cam_rad = clampf_cam(cap_dev_deg * sens, 1.0f, CAM_GYRO_OVERSHOOT_CAM_MAX_DEG) * CAM_DEG2RAD;
+
     if (view_mode == 2u) {
         /* Cockpit: respect per-aircraft canopy yaw & downward sill curve (degrees in s4).
-         * Matches AC5 flight camera math at 0x00125D08..0x00125E6C:
+         * Matches flight camera math at 0x00125D08..0x00125E6C:
          *   pitch > 0 looks UP (up to +PI/2 = +90 deg),
          *   pitch < 0 looks DOWN (clamped to piecewise-linear dashboard/sill limit). */
         float raw_pos = rd_f32(s4 + 60u);
         float raw_neg = rd_f32(s4 + 100u);
         float max_pos_deg = isfinite(raw_pos) ? clampf_cam(raw_pos, 30.0f, 175.0f) : 120.0f;
         float max_neg_deg = isfinite(raw_neg) ? clampf_cam(raw_neg, 30.0f, 175.0f) : 120.0f;
-        g_yaw_rad = clampf_cam(g_yaw_rad, -max_neg_deg * CAM_DEG2RAD, max_pos_deg * CAM_DEG2RAD);
+        float yaw_lo = -max_neg_deg * CAM_DEG2RAD;
+        float yaw_hi =  max_pos_deg * CAM_DEG2RAD;
+        if (sync_on) {
+            g_virt_yaw_rad = clampf_cam(g_virt_yaw_rad,
+                                        yaw_lo - cap_cam_rad,
+                                        yaw_hi + cap_cam_rad);
+            g_yaw_rad = clampf_cam(g_virt_yaw_rad, yaw_lo, yaw_hi);
+        } else {
+            g_yaw_rad = clampf_cam(g_virt_yaw_rad, yaw_lo, yaw_hi);
+            g_virt_yaw_rad = g_yaw_rad;
+        }
 
         float yaw_deg = g_yaw_rad * (180.0f / CAM_PI);
         float raw_dc = rd_f32(s4 + 36u);
@@ -310,23 +402,54 @@ void hook_cam_touch_flight(ps2_ctx *ctx) {
                 max_down_deg = d_mid + (d_end - d_mid) * t;
             }
         }
-        g_pitch_rad = clampf_cam(g_pitch_rad, -max_down_deg * CAM_DEG2RAD, 0.5f * CAM_PI);
+        float extra_down = ps2_cfg.cockpit_down_extra_deg;
+        if (!isfinite(extra_down)) extra_down = CAM_COCKPIT_DOWN_DEFAULT_DEG;
+        extra_down = clampf_cam(extra_down, 0.0f, CAM_COCKPIT_DOWN_EXTRA_MAX);
+        max_down_deg = clampf_cam(max_down_deg + extra_down,
+                                  0.0f, CAM_COCKPIT_DOWN_MAX_DEG);
+        float pitch_lo = -max_down_deg * CAM_DEG2RAD;
+        float pitch_hi = 0.5f * CAM_PI;
+        if (sync_on) {
+            g_virt_pitch_rad = clampf_cam(g_virt_pitch_rad,
+                                          pitch_lo - cap_cam_rad,
+                                          pitch_hi + cap_cam_rad);
+            g_pitch_rad = clampf_cam(g_virt_pitch_rad, pitch_lo, pitch_hi);
+        } else {
+            g_pitch_rad = clampf_cam(g_virt_pitch_rad, pitch_lo, pitch_hi);
+            g_virt_pitch_rad = g_pitch_rad;
+        }
     } else {
         /* HUD (0) & 3rd-Person (1): unrestricted 360-degree yaw orbit. */
-        g_yaw_rad = wrap_pi(g_yaw_rad);
-        g_pitch_rad = clampf_cam(g_pitch_rad, -1.3962634f, 1.3962634f);
+        g_virt_yaw_rad = wrap_pi(g_virt_yaw_rad);
+        g_yaw_rad = g_virt_yaw_rad;
+        float pitch_lo = -1.3962634f;
+        float pitch_hi =  1.3962634f;
         if (on_ground == 1u) {
-            if (view_mode == 1u && g_pitch_rad < 0.0f) g_pitch_rad = 0.0f;
-            else if (view_mode == 0u && g_pitch_rad > 0.0f) g_pitch_rad = 0.0f;
+            if (view_mode == 1u && pitch_lo < 0.0f) pitch_lo = 0.0f;
+            else if (view_mode == 0u && pitch_hi > 0.0f) pitch_hi = 0.0f;
+        }
+        if (sync_on) {
+            g_virt_pitch_rad = clampf_cam(g_virt_pitch_rad,
+                                          pitch_lo - cap_cam_rad,
+                                          pitch_hi + cap_cam_rad);
+            g_pitch_rad = clampf_cam(g_virt_pitch_rad, pitch_lo, pitch_hi);
+        } else {
+            g_pitch_rad = clampf_cam(g_virt_pitch_rad, pitch_lo, pitch_hi);
+            g_virt_pitch_rad = g_pitch_rad;
         }
     }
 
     if ((!g_touch_held && g_returning) || (!g_touch_held && !g_gyro_hold && g_auto_recenter)) {
         g_yaw_rad = wrap_pi(g_yaw_rad) * 0.78f;
         g_pitch_rad *= 0.78f;
+        g_virt_yaw_rad = g_yaw_rad;
+        g_virt_pitch_rad = g_pitch_rad;
+        g_gyro_overshoot_ok = 0;
         if (fabsf(g_yaw_rad) < 0.002f && fabsf(g_pitch_rad) < 0.002f) {
             g_yaw_rad = 0.0f;
             g_pitch_rad = 0.0f;
+            g_virt_yaw_rad = 0.0f;
+            g_virt_pitch_rad = 0.0f;
             g_returning = 0;
             g_override_active = 0;
             wr_f32(s4 + 240u, 0.0f);

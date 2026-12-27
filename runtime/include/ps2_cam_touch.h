@@ -26,6 +26,8 @@ typedef struct {
     uint32_t cam_ptr;
     float    yaw_rad;
     float    pitch_rad;
+    float    overshoot_yaw_rad;
+    float    overshoot_pitch_rad;
     float    game_yaw_rad;
     float    game_pitch_rad;
     uint64_t last_field;

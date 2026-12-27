@@ -411,6 +411,8 @@ void ps2_gyro_get_state(ps2_gyro_state *out) {
     out->mode              = ps2_cfg.gyro_mode;
     out->display_rotation  = ps2_android_get_display_rotation();
     out->world_yaw         = ps2_cfg.gyro_world_yaw;
+    out->limit_sync        = ps2_cfg.gyro_limit_sync ? 1 : 0;
+    out->limit_sync_deg    = ps2_cfg.gyro_limit_sync_deg;
     out->view_mask         = ps2_cfg.gyro_view_mask & PS2_GYRO_VIEW_ALL;
     out->current_view_mode = cam_st.view_mode;
     out->sens              = ps2_cfg.gyro_sens;

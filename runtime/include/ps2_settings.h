@@ -64,6 +64,7 @@ typedef struct ps2_settings {
     float flight_fov_scale;
     int   flight_fov_cockpit;
     float dynamic_fov_kick;
+    float cockpit_down_extra_deg;
     int   present_mode;
     int   fps_limit;
     int   show_fps;
@@ -78,6 +79,8 @@ typedef struct ps2_settings {
     int   gyro_invert_y;
     int   gyro_world_yaw;
     int   gyro_view_mask;
+    int   gyro_limit_sync;
+    float gyro_limit_sync_deg;
     int   key[PS2_ACT_COUNT][PS2_BIND_SLOTS];
     int   pad[PS2_ACT_COUNT][PS2_BIND_SLOTS];
     float deadzone;
