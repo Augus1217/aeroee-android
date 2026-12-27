@@ -4,6 +4,7 @@
  */
 
 #include "ps2_mc_import.h"
+#include "ps2_title_profile.h"
 #include "ps2_runtime.h"
 
 #include <errno.h>
@@ -649,20 +650,25 @@ static void populate_preview_locked(void) {
         }
         pe->total_bytes = total;
 
-        if (strncmp(d->dir_name, "BASLUS-20851", 12) == 0) {
+        if (ps2_title_save_prefix_supported(d->dir_name)) {
             pe->is_ac5_ntscu = 1;
             pe->region_mismatch = 0;
-            snprintf(pe->region_tag, sizeof(pe->region_tag), "NTSC-U (AC5)");
+            snprintf(pe->region_tag, sizeof(pe->region_tag),
+                     strncmp(d->dir_name, "BASLUS-21346", 12) == 0 ? "NTSC-U (21346)" :
+                     strncmp(d->dir_name, "BASLUS-20152", 12) == 0 ? "NTSC-U (20152)" :
+                     "NTSC-U (20851)");
             if (!found_ac5) {
                 g_imp_session.preview.recommended_idx = i;
                 found_ac5 = 1;
             }
-        } else if (strncmp(d->dir_name, "BESLES-53020", 12) == 0) {
+        } else if (strncmp(d->dir_name, "BESLES-53020", 12) == 0
+                   || strncmp(d->dir_name, "BESCES-54041", 12) == 0) {
             pe->region_mismatch = 1;
-            snprintf(pe->region_tag, sizeof(pe->region_tag), "PAL AC5 (Mismatch)");
-        } else if (strncmp(d->dir_name, "BISLPS-25418", 12) == 0) {
+            snprintf(pe->region_tag, sizeof(pe->region_tag), "PAL (Mismatch)");
+        } else if (strncmp(d->dir_name, "BISLPS-25418", 12) == 0
+                   || strncmp(d->dir_name, "BISLPS-25629", 12) == 0) {
             pe->region_mismatch = 1;
-            snprintf(pe->region_tag, sizeof(pe->region_tag), "JP AC5 (Mismatch)");
+            snprintf(pe->region_tag, sizeof(pe->region_tag), "JP (Mismatch)");
         } else if (strncmp(d->dir_name, "BA", 2) == 0) {
             snprintf(pe->region_tag, sizeof(pe->region_tag), "USA (Other)");
         } else if (strncmp(d->dir_name, "BE", 2) == 0) {

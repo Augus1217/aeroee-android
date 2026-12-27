@@ -45,7 +45,14 @@ if(PS2_CLEANROOM)
   set(GENERATED_SOURCES
       runtime/src/ps2_cleanroom.c
       runtime/src/ps2_r5900_interp.c
-      runtime/src/ps2_arm64_jit.c)
+      runtime/src/ps2_arm64_jit.c
+      runtime/src/titles/title_registry.c
+      runtime/src/titles/slus_20851/hooks_20851.c
+      runtime/src/titles/slus_20851/vu1_20851.c
+      runtime/src/titles/slus_20851/profile_20851.c
+      runtime/src/titles/slus_21346/hooks_21346.c
+      runtime/src/titles/slus_21346/vu1_21346.c
+      runtime/src/titles/slus_21346/profile_21346.c)
 elseif(EXISTS "${GEN_DIR}/ps2_func_table.c")
   file(GLOB GENERATED_SOURCES CONFIGURE_DEPENDS "${GEN_DIR}/ps2_code_*.c")
   list(APPEND GENERATED_SOURCES
@@ -144,9 +151,20 @@ set_source_files_properties(${IMGUI_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
 list(APPEND RUNTIME_SOURCES ${IMGUI_SOURCES})
 
 if(PS2_CLEANROOM)
-  set_source_files_properties(runtime/src/ps2_cleanroom.c PROPERTIES COMPILE_OPTIONS "-O2")
-  set_source_files_properties(runtime/src/ps2_r5900_interp.c PROPERTIES COMPILE_OPTIONS "-O3")
-  set_source_files_properties(runtime/src/ps2_arm64_jit.c PROPERTIES COMPILE_OPTIONS "-O3")
+  set_source_files_properties(
+      runtime/src/ps2_cleanroom.c
+      runtime/src/titles/title_registry.c
+      runtime/src/titles/slus_20851/hooks_20851.c
+      runtime/src/titles/slus_20851/profile_20851.c
+      runtime/src/titles/slus_21346/hooks_21346.c
+      runtime/src/titles/slus_21346/profile_21346.c
+      PROPERTIES COMPILE_OPTIONS "-O2")
+  set_source_files_properties(
+      runtime/src/ps2_r5900_interp.c
+      runtime/src/ps2_arm64_jit.c
+      runtime/src/titles/slus_20851/vu1_20851.c
+      runtime/src/titles/slus_21346/vu1_21346.c
+      PROPERTIES COMPILE_OPTIONS "-O3")
 else()
   set(GEN_COMPILE_OPTIONS "${GEN_OPT}" "-DPS2_GENERATED_CODE=1")
   if(PS2_HOOK_ENTRIES)
@@ -435,6 +453,14 @@ add_custom_command(
           "${CMAKE_SOURCE_DIR}/runtime/shaders/gs_push.glsl"
   COMMENT "glslc gs.frag (-DNO_DUAL_SRC_BLEND -DNO_DISCARD -DAF3_ROAA_SUBPASS -DGS_FAST_LINEAR)")
 list(APPEND SPV_FILES "${SHADER_OUT}/gs_nodual_af3_roaa_fast.frag.spv")
+add_custom_command(
+  OUTPUT "${SHADER_OUT}/gs_nodual_roaa_disc.frag.spv"
+  COMMAND "${GLSLC}" -O -DNO_DUAL_SRC_BLEND -DAF3_ROAA_SUBPASS "${CMAKE_SOURCE_DIR}/runtime/shaders/gs.frag"
+          -o "${SHADER_OUT}/gs_nodual_roaa_disc.frag.spv"
+  DEPENDS "${CMAKE_SOURCE_DIR}/runtime/shaders/gs.frag"
+          "${CMAKE_SOURCE_DIR}/runtime/shaders/gs_push.glsl"
+  COMMENT "glslc gs.frag (-DNO_DUAL_SRC_BLEND -DAF3_ROAA_SUBPASS)")
+list(APPEND SPV_FILES "${SHADER_OUT}/gs_nodual_roaa_disc.frag.spv")
 add_custom_command(
   OUTPUT "${SHADER_OUT}/mesh_noclip.vert.spv"
   COMMAND "${GLSLC}" -O -DNO_CLIP_DISTANCE "${CMAKE_SOURCE_DIR}/runtime/shaders/mesh.vert"

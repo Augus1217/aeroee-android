@@ -13,6 +13,7 @@
 #include "ps2_hle.h"
 #include "ps2_vfs.h"
 #include "ps2_perf.h"
+#include "ps2_title_profile.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,14 +68,16 @@ static int lgdev_rpc(ps2_ctx *ctx, u32 fno, u32 send, int ssize,
 
 #define DBC_SID_MAIN    0x80001300u
 #define DBC_FNO_VERSION 0x80001363u
-#define DBC_VERSION     0x0300u
 
 static int dbc_rpc(ps2_ctx *ctx, u32 fno, u32 send, int ssize,
                    u32 recv, int rsize) {
     (void)ctx; (void)send; (void)ssize;
     zero_reply(recv, rsize);
-    if (fno == DBC_FNO_VERSION && rsize >= 4)
-        ps2_w32(recv, DBC_VERSION);
+    if (fno == DBC_FNO_VERSION && rsize >= 4) {
+        const ps2_title_profile_t *prof = ps2_title_get_active();
+        u32 ver = (prof && prof->dbc_version) ? prof->dbc_version : 0x0300u;
+        ps2_w32(recv, ver);
+    }
     return 0;
 }
 
@@ -85,7 +88,11 @@ static int dev_rpc(ps2_ctx *ctx, u32 fno, u32 send, int ssize,
                    u32 recv, int rsize) {
     (void)ctx; (void)ssize;
     zero_reply(recv, rsize);
-    if (fno == DEV_FNO_REPORT) ps2_dbc_report(send, recv, rsize);
+    if (fno == DEV_FNO_REPORT) {
+        const ps2_title_profile_t *prof = ps2_title_get_active();
+        if (prof && prof->id == PS2_TITLE_SLUS_20851)
+            ps2_dbc_report(send, recv, rsize);
+    }
     return 0;
 }
 
@@ -112,6 +119,8 @@ void ps2_iop_services_register(void) {
     ps2_rpc_register(DBC_SID_MAIN, dbc_rpc,  "dbcman");
     ps2_rpc_register(0x8000131Bu, dbc_rpc,   "dbcman-b");
     ps2_rpc_register(0x8000131Cu, dbc_rpc,   "dbcman-c");
+    ps2_rpc_register(0x8000131Eu, dbc_rpc,   "dbcman-e");
+    ps2_rpc_register(0x8000131Fu, dbc_rpc,   "dbcman-f");
     ps2_rpc_register(0x80000001u, ok_rpc,    "fileio");
     ps2_rpc_register(0x80000003u, ok_rpc,    "sysmem");
     ps2_rpc_register(0x80000006u, ok_rpc,    "loadfile");
@@ -266,6 +275,16 @@ static int nufile_rpc_inner(ps2_ctx *ctx, u32 fno, u32 send, int ssize,
                     fd, (unsigned long long)pos, off, whence,
                     (unsigned long long)size);
         ps2_w32(recv, (u32)pos);
+        return 0;
+    }
+    case 6: {
+        u32 fd = ps2_r32(send + 0x08);
+        if (fd >= NUFILE_MAX_FD || !nufile_fds[fd].used) {
+            ps2_log("nufile: size of bad handle %u", fd);
+            ps2_w32(recv, (u32)-1);
+            return 0;
+        }
+        ps2_w32(recv, nufile_fds[fd].f->size);
         return 0;
     }
     case 8: {
@@ -519,6 +538,8 @@ void ps2_nusound_report(void) {
 }
 
 void ps2_dump_archive(const char *when) {
+    const ps2_title_profile_t *prof = ps2_title_get_active();
+    if (!prof || prof->id != PS2_TITLE_SLUS_20851) return;
     u32 app = ps2_r32(0x004432ACu);
     u32 ar  = app ? ps2_r32(app + 19540u) : 0;
     int s;
@@ -674,6 +695,8 @@ void hook_scene(ps2_ctx *ctx) {
         if (tl < 0) { const char *e = getenv("PS2_TRACE_LOAD");
                       tl = (e && *e && *e != '0'); }
         if (tl) {
+            const ps2_title_profile_t *prof = ps2_title_get_active();
+            if (prof && prof->id == PS2_TITLE_SLUS_20851) {
             u32 base = ps2_r32(0x00448270u - 20420u);
             u32 o    = base ? ps2_r32(base + 19596u) : 0u;
             u32 sub  = o ? ps2_r32(o + 44u) : 0xFFFFFFFEu;
@@ -794,6 +817,7 @@ void hook_scene(ps2_ctx *ctx) {
                         base, o, io, flg, sobj, pch);
             }
             }
+            }
         }
     }
     u32 major = ps2_r8(obj + 8), minor = ps2_r8(obj + 9);
@@ -807,9 +831,12 @@ void hook_scene(ps2_ctx *ctx) {
         ps2_aspect_note_scene(tab, major, minor, fn);
     }
     u32 key = (major << 8) | minor;
-    if (obj && obj != ps2_r32(0x004459ACu)) {
-        ps2_perf_note_scene(key);
-        ps2_aspect_note_scene_key(key);
+    {
+        const ps2_title_profile_t *prof = ps2_title_get_active();
+        if (obj && (!prof || prof->id != PS2_TITLE_SLUS_20851 || obj != ps2_r32(0x004459ACu))) {
+            ps2_perf_note_scene(key);
+            ps2_aspect_note_scene_key(key);
+        }
     }
     unsigned scene_slot;
     for (scene_slot=0;scene_slot<16;scene_slot++)
@@ -889,7 +916,7 @@ static u64 nusndstr_census[NUSNDSTR_NCMD];
 static u64 nusndstr_lists, nusndstr_desync;
 static u32 nusndstr_seq_seen;
 static struct { u32 command, token; } nusndstr_ack[48];
-static u16 nusndstr_output_mode;
+static u16 nusndstr_output_mode = 1;
 static void nusndstr_volume_regs(u32 *left, u32 *right) {
     int l = (s16)*left, r = (s16)*right;
     l = l < -0x4000 ? -0x4000 : l > 0x3fff ? 0x3fff : l;
@@ -1109,15 +1136,17 @@ static u64 nusndstr_walk(u32 send, int ssize) {
 
 static int nusndstr_rpc(ps2_ctx *ctx, u32 fno, u32 send, int ssize,
                         u32 recv, int rsize) {
+    const ps2_title_profile_t *prof = ps2_title_get_active();
+    u32 seq_addr = (prof && prof->nusndstr_seq_addr) ? prof->nusndstr_seq_addr : NUSNDSTR_SEQ;
     (void)ctx;
     ps2_spu2_command_lock();
     memset(nusndstr_ack,0,sizeof nusndstr_ack);
     if (fno == 0) {
-        nusndstr_seq = ps2_r32(NUSNDSTR_SEQ);
+        nusndstr_seq = ps2_r32(seq_addr);
         nusndstr_seq_seen = 0;
     }
     if (fno == 1) {
-        u32 issued = ps2_r32(NUSNDSTR_SEQ);
+        u32 issued = ps2_r32(seq_addr);
         if (send && ssize >= 4)
             nusndstr_bytes += nusndstr_walk(send, ssize);
         if (issued >= nusndstr_seq && issued - nusndstr_seq < 0x100000u) {
@@ -1132,7 +1161,7 @@ static int nusndstr_rpc(ps2_ctx *ctx, u32 fno, u32 send, int ssize,
                 said = 1;
                 ps2_log("nusndstr: issued counter at %08X reads %08X, which "
                         "cannot follow %u -- ignoring it; sound banks may "
-                        "never report complete", NUSNDSTR_SEQ, issued,
+                        "never report complete", seq_addr, issued,
                         nusndstr_seq);
             }
         }

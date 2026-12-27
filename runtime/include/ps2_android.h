@@ -7,11 +7,27 @@
 #define PS2_ANDROID_H
 
 #include <stddef.h>
+#include <stdint.h>
 #include <pthread.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#define PS2_LIBRARY_MAX_DISCS 8
+
+typedef struct ps2_disc_entry {
+    char     title_id[24];
+    char     display_name[256];
+    char     local_path[512];
+    char     format[8];
+    char     region[16];
+    uint64_t size_bytes;
+    uint64_t last_played_ms;
+    int      supported;
+    int      verified;
+    int      is_local_path;
+} ps2_disc_entry;
 
 void ps2_android_init_paths(void);
 const char *ps2_android_internal_dir(void);
@@ -20,6 +36,14 @@ const char *ps2_android_external_dir(void);
 
 int  ps2_android_find_disc(char *out, size_t cap);
 void ps2_android_save_disc_path(const char *path);
+
+int  ps2_android_probe_disc_fd(int fd, const char *display_name,
+                               char *serial_out, size_t serial_cap,
+                               char *format_out, size_t format_cap);
+int  ps2_android_probe_disc_path(const char *path,
+                                 char *serial_out, size_t serial_cap,
+                                 char *format_out, size_t format_cap,
+                                 uint64_t *size_out);
 
 int  ps2_android_pthread_create(pthread_t *th, void *(*fn)(void *), void *arg);
 
@@ -40,9 +64,35 @@ const char *ps2_android_setup_msg(void);
 const char *ps2_android_setup_detail(void);
 
 void ps2_android_open_iso_picker(void);
+void ps2_android_open_folder_picker(void);
+void ps2_android_rescan_folder(void);
 int  ps2_android_open_saved_iso_fd(char *name_out, size_t cap);
 void ps2_android_clear_saved_iso(void);
 int  ps2_android_take_picked_iso_fd(char *name_out, size_t cap);
+
+void ps2_android_scan_local_discs(void);
+int  ps2_android_library_count(void);
+int  ps2_android_library_get_entries(ps2_disc_entry *out, int max_entries);
+int  ps2_android_library_scanning(void);
+const char *ps2_android_library_status_msg(void);
+void ps2_android_library_remove(const char *title_id);
+void ps2_android_library_request_boot(const char *title_id);
+int  ps2_android_take_boot_request(char *title_id_out, size_t cap);
+int  ps2_android_open_library_disc_fd(const char *title_id,
+                                      char *name_out, size_t name_cap,
+                                      char *local_path_out, size_t path_cap);
+void ps2_android_library_mark_verified(const char *title_id, const char *sha256_hex);
+
+int  ps2_android_boot_wants_library(void);
+int  ps2_android_boot_target_title(char *out, size_t cap);
+void     ps2_android_get_active_or_pending_serial(char *out, size_t cap);
+void     ps2_android_clear_pending_boot_title(void);
+uint32_t ps2_android_active_title_caps(void);
+int      ps2_android_has_title_cap(uint32_t cap_mask);
+int      ps2_android_open_direct_boot_uri_fd(char *name_out, size_t cap);
+
+void ps2_android_switch_to_library(void);
+void ps2_android_switch_to_title(const char *title_id);
 
 void ps2_android_open_save_picker(void);
 void ps2_android_open_save_exporter(const char *suggested_name);

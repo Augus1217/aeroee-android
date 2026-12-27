@@ -6,6 +6,7 @@
 
 #include "rn_vp_int.h"
 #include "ps2_perf.h"
+#include "ps2_title_profile.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -88,29 +89,38 @@ typedef struct {
     u64 declined_init;
 } vp_prog;
 
-static vp_prog progs[] = {
-    { "model 39DB10",  0x0039DB10u, 0x0039FEA0u, rn_vp_model, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { "part 3A0080",   0x003A0080u, 0x003A1100u, rn_vp_part, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { "shadow 3A1110", 0x003A1110u, 0x003A1D30u, rn_vp_shadow, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { "skinned 3A1D40", 0x003A1D40u, 0x003A40B0u, rn_vp_skin, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { "aircraft 3A40C0", 0x003A40C0u, 0x003A6600u, rn_vp_aircraft, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { "hangar 3A6610", 0x003A6610u, 0x003A91B0u, rn_vp_hangar, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { "flat 3A9350",   0x003A9350u, 0x003AA3B0u, rn_vp_flat, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { "3AA410",        0x003AA410u, 0x003ACE40u, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { "3ACFE0",        0x003ACFE0u, 0x003AE100u, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { "3AE110",        0x003AE110u, 0x003B0D50u, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { "terrain 3B4080", 0x003B4080u, 0x003B7830u, rn_vp_terrain, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { "detail 3BABD0", 0x003BABD0u, 0x003BC220u, rn_vp_detail, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { "3BC600",        0x003BC600u, 0x003BD980u, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { "loadmap 3BE3E0", 0x003BE3E0u, 0x003BEF00u, rn_vp_loadmap, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { "lit 3BEF10",    0x003BEF10u, 0x003C0650u, rn_vp_lit, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { "fx1 3C06F0",    0x003C06F0u, 0x003C2230u, rn_vp_fx1, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { "rain 3C2240",   0x003C2240u, 0x003C3D70u, rn_vp_rain, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { "fx2 3C3D80",    0x003C3D80u, 0x003C5210u, rn_vp_fx2, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { "trees 3C5220",  0x003C5220u, 0x003C6ED0u, rn_vp_trees, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-};
+#define VP_MAX_PROGS 32u
+static vp_prog progs[VP_MAX_PROGS];
+static u32 n_progs;
+static const ps2_title_profile_t *bound_profile;
 static u64 unrecognised_runs;
-#define N_PROGS (sizeof progs / sizeof progs[0])
+#define N_PROGS n_progs
+
+static void rn_vp_bind_profile(void) {
+    const ps2_title_profile_t *p = ps2_title_get_active();
+    if (!p) p = ps2_title_profile_slus_20851();
+    if (p == bound_profile && n_progs > 0u) return;
+    for (u32 i = 0; i < n_progs; i++) {
+        free(progs[i].pcs);
+        free(progs[i].words);
+    }
+    memset(progs, 0, sizeof progs);
+    bound_profile = p;
+    n_progs = 0u;
+    unrecognised_runs = 0u;
+    if (!p || !p->vu1_programs) return;
+    u32 count = p->vu1_program_count;
+    if (count > VP_MAX_PROGS) count = VP_MAX_PROGS;
+    for (u32 i = 0; i < count; i++) {
+        progs[i].name  = p->vu1_programs[i].name;
+        progs[i].start = p->vu1_programs[i].start;
+        progs[i].end   = p->vu1_programs[i].end;
+        progs[i].fn    = (vp_fn)p->vu1_programs[i].fn;
+    }
+    n_progs = count;
+    rn_vp_dirty = 1;
+    ps2_log("rn: bound %u VU1 program slots for %s", n_progs, p->serial);
+}
 
 static int resident = -1;
 
@@ -122,7 +132,7 @@ const char *rn_vp_prog_name(int slot) {
 static void parse_prog(vp_prog *p) {
     u32 pos, n = 0, cap = 4096;
     p->parsed = 1;
-    if (!ps2_ram) return;
+    if (!ps2_ram || !p->start || p->end <= p->start) return;
     p->pcs = (u16 *)malloc(cap * sizeof *p->pcs);
     p->words = (u32 *)malloc(cap * 2 * sizeof *p->words);
     if (!p->pcs || !p->words) return;
@@ -341,6 +351,7 @@ void rn_vp_kick(ps2_vu *vu, u32 addr) {
 }
 
 void rn_vp_preparse(void) {
+    rn_vp_bind_profile();
     for (u32 i = 0; i < N_PROGS; i++) {
         if (!progs[i].parsed) {
             parse_prog(&progs[i]);
@@ -349,6 +360,7 @@ void rn_vp_preparse(void) {
 }
 
 void rn_vp_init(void) {
+    rn_vp_bind_profile();
     const char *e = getenv("PS2_RN_VP");
     if (e && *e == '0') {
         ps2_log("rn: native VU1 programs off (PS2_RN_VP=0)");
@@ -449,7 +461,7 @@ int rn_vp_run(ps2_vu *vu, u32 start) {
 int rn_vp_upload(ps2_vu *vu, u32 start) {
     for (u32 i = 0; i < N_PROGS; i++) {
         vp_prog *p = &progs[i];
-        if (p->start != start) continue;
+        if (!start || p->start != start) continue;
         if (!p->parsed) parse_prog(p);
         if (!p->n) return -1;
         for (u32 k = 0; k < p->n; k++) {
@@ -468,6 +480,17 @@ void rn_vp_verify_stats(int prog, u64 out[7]) {
     out[3] = ver.elsewhere; out[4] = ver.no_kick + ver.pending;
     out[5] = prog >= 0 && (u32)prog < N_PROGS ? progs[prog].runs : 0;
     out[6] = prog >= 0 && (u32)prog < N_PROGS ? progs[prog].declined : 0;
+}
+
+void rn_vp_get_totals(u64 *native_runs, u64 *fallback_runs, u64 *unrec_runs) {
+    u64 nat = 0u, fb = 0u;
+    for (u32 i = 0; i < N_PROGS; i++) {
+        nat += progs[i].runs;
+        fb  += progs[i].declined;
+    }
+    if (native_runs)   *native_runs   = nat;
+    if (fallback_runs) *fallback_runs = fb;
+    if (unrec_runs)    *unrec_runs    = unrecognised_runs;
 }
 
 void rn_vp_report(void) {

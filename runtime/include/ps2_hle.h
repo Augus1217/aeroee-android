@@ -110,6 +110,11 @@ void ps2_state_request_dump(void);
 int  ps2_state_dump_pending(void);
 void ps2_state_dump_numbered(const char *note);
 
+/* COP0 Status at start: CU0-CU2 and IE set as on hardware. */
+#define PS2_COP0_STATUS_BOOT 0x70000001u
+
+int  ps2_kernel_defer_rpc_end(u32 fn, u32 arg, u32 gp);
+
 #ifdef __cplusplus
 }
 #endif

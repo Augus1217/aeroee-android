@@ -9,6 +9,11 @@
 #include "ps2_settings.h"
 #ifdef __ANDROID__
 #include "ps2_android.h"
+#include "ps2_capture.h"
+#include <sys/stat.h>
+#endif
+#ifdef PS2_CLEANROOM
+#include "ps2_title_profile.h"
 #endif
 
 #include <ctype.h>
@@ -81,7 +86,29 @@ static const char *hud_cfg_path(char *buf, size_t cap) {
 #ifdef __ANDROID__
     const char *dir = ps2_android_external_dir();
     if (dir && *dir) {
-        snprintf(buf, cap, "%s/hud_layout.ini", dir);
+        const char *serial = "SLUS-20851";
+#ifdef PS2_CLEANROOM
+        const ps2_title_profile_t *prof = ps2_title_get_active();
+        if (prof && prof->serial && prof->serial[0])
+            serial = prof->serial;
+#endif
+        char titles_dir[1100];
+        char tdir[1200];
+        snprintf(titles_dir, sizeof titles_dir, "%s/titles", dir);
+        snprintf(tdir, sizeof tdir, "%s/titles/%s", dir, serial);
+        ps2_mkdir_p(titles_dir);
+        ps2_mkdir_p(tdir);
+        snprintf(buf, cap, "%s/hud_layout.ini", tdir);
+        if (strcmp(serial, "SLUS-20851") == 0) {
+            char legacy[1200];
+            struct stat st_old, st_new;
+            snprintf(legacy, sizeof legacy, "%s/hud_layout.ini", dir);
+            if (stat(legacy, &st_old) == 0 && S_ISREG(st_old.st_mode) && stat(buf, &st_new) != 0) {
+                if (rename(legacy, buf) == 0) {
+                    ps2_log("hud: migrated legacy hud_layout.ini -> %s", buf);
+                }
+            }
+        }
         return buf;
     }
 #endif

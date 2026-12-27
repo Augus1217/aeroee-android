@@ -9,7 +9,7 @@ For build/ADB commands, see [ANDROID_PORT.md](ANDROID_PORT.md). For GPU/CPU benc
 ## 1. Scope & Core Architectural Invariants
 
 - **Target:** Exclusively **Android (`arm64-v8a`)**, `compileSdk 35`, `minSdk 29` (Android 10+), **Vulkan 1.3 + SDL3 + Dear ImGui + Touch Overlay**. There is no Desktop (`ac5` / `gsreplay`) target or parity roadmap in this repository.
-- **Default Execution Mode (`-DPS2_CLEANROOM=ON`):** Zero bundled game binaries or `generated/` guest C sources. Extracts and SHA-256-verifies `SLUS_208.51` (NTSC-U) from the user's ISO/CHD on-device, executes via the native **ARM64 block-chained JIT** (`ps2_arm64_jit.c`) backed by the R5900 differential oracle (`ps2_r5900_interp.c`), and compiles with **`PS2_NO_MODS=1`** (Lua/mod loaders stripped). Optional static AOT builds use `-Pps2Cleanroom=OFF`.
+- **Default Execution Mode (`-DPS2_CLEANROOM=ON`):** Zero bundled game binaries or `generated/` guest C sources. Detects and SHA-256-verifies supported NTSC-U titles (`SLUS-20851` and `SLUS-21346`) from the user's ISO/CHD on-device via data-driven `ps2_title_profile_t` descriptors ([ps2_title_profile.h](../runtime/include/ps2_title_profile.h), `runtime/src/titles/`), executes via the native **ARM64 block-chained JIT** (`ps2_arm64_jit.c`) backed by the R5900 differential oracle (`ps2_r5900_interp.c`), and compiles with **`PS2_NO_MODS=1`** (Lua/mod loaders stripped). Optional static AOT builds use `-Pps2Cleanroom=OFF`.
 - **Language & Compiler Rules (`CMakeLists.txt`):**
   - C sources compile as **C23**; C++ sources compile as **C++17** with `-fno-exceptions -fno-rtti`, `-fno-strict-aliasing`, `-fwrapv`, `-Wall -Wextra`.
   - Never use C++ exceptions, `dynamic_cast`, or `typeid`.
@@ -34,7 +34,7 @@ Configured in [android/app/build.gradle.kts](../android/app/build.gradle.kts) an
 
 ### CMake Options
 
-- `PS2_CLEANROOM` (Gradle default `ON` unless `ps2AndroidStub=ON`): builds `ps2_cleanroom.c`, `ps2_r5900_interp.c`, `ps2_arm64_jit.c`, defines `PS2_CLEANROOM=1 PS2_NO_MODS=1`, removes `ps2_lua.c`, `ps2_mod.c`, `ps2_modapi.c`, `ps2_patch.c`, `ps2_params.c`, and omits `lua54`. Removes any stale `ps2_image.bin` from APK assets.
+- `PS2_CLEANROOM` (Gradle default `ON` unless `ps2AndroidStub=ON`): builds `ps2_cleanroom.c`, `ps2_r5900_interp.c`, `ps2_arm64_jit.c`, `runtime/src/titles/title_registry.c`, `slus_20851/*`, `slus_21346/*`, defines `PS2_CLEANROOM=1 PS2_NO_MODS=1`, removes `ps2_lua.c`, `ps2_mod.c`, `ps2_modapi.c`, `ps2_patch.c`, `ps2_params.c`, and omits `lua54`. Removes any stale `ps2_image.bin` from APK assets.
 - `PS2_ANDROID_STUB` (`-Pps2AndroidStub=ON`): smoke-test stub (`ps2_stub_gen.c`) when `generated/` is absent.
 - `PS2_ENABLE_CHD=1`: auto-enabled when `third_party/libchdr/CMakeLists.txt` exists; compiles `chdr-static` (`-O3 -w`, `WITH_SYSTEM_ZLIB=ON`, bundled `chdr-lzma` & `zstd`) and `runtime/src/ps2_chd.c` (`-O3`).
 - `PS2_DIAG` (default `OFF`): compiles guest-store watch and entry histogram checks (do not enable for perf runs).
@@ -50,10 +50,10 @@ Configured in [android/app/build.gradle.kts](../android/app/build.gradle.kts) an
 
 ```mermaid
 flowchart TD
-    UI["1. Android UI / Main Thread\nAeroActivity.java, UpdateChecker (daemon),\nRecompSaveDoor, WindowInsets, DisplayListener,\nSAF ISO/Save Pickers, AGENT_CMD Receiver"]
-    RENDER["2. SDL / Vulkan Render Thread\nmain() -> ps2_video_run_inline()\npump_events -> ps2_agent_tick -> UI/Touch/Gyro\npoll_pad -> render_list -> present_frame + ImGui"]
-    BOOT["3. Clean-Room Boot Thread (transient, 8 MB stack)\nandroid_cleanroom_boot_main()\nSAF FD / scan -> ps2_vfs_open -> ps2_cleanroom_process_disc\n-> rn_vp_preparse -> spawns ee_th"]
-    EE["4. EE Guest Thread(s) & 59.94 Hz vblank_th\nandroid_guest_main() -> deferred rn_*_init()\n-> ps2_dispatch(&ps2_cpu, entry)\nps2_kernel.c (threads[256], semas[256])"]
+    UI["1. Android UI / Main Thread\nAeroActivity.java, UpdateChecker (daemon),\nRecompSaveDoor, WindowInsets, DisplayListener,\nSAF Folder/ISO/Save Pickers, AGENT_CMD Receiver"]
+    RENDER["2. SDL / Vulkan Render Thread\nmain() -> ps2_video_run_inline()\npump_events -> ps2_agent_tick -> UI/Library/Touch/Gyro\npoll_pad -> render_list -> present_frame + ImGui"]
+    BOOT["3. Clean-Room Boot Thread (transient, 8 MB stack)\nandroid_cleanroom_boot_main()\nIntent/Library/SAF FD -> ps2_vfs_open -> ps2_title_detect_from_vfs\n-> ps2_cleanroom_process_disc -> rn_vp_bind -> spawns ee_th"]
+    EE["4. EE Guest Thread(s) & 59.94 Hz vblank_th\nandroid_guest_main() -> capability-gated rn_*_init()\n-> ps2_dispatch(&ps2_cpu, entry)\nps2_kernel.c (threads[256], semas[256])"]
     GFXQ["5. gfxq Worker Thread (16 MB ring)\nDMA/VIF/GIF/GS -> ps2_vu.c / rn_vp\n-> ps2_gs.c / rn_2d + rn_hud_layout + rn_sun\n-> LIST_SLOTS = 3 display lists"]
     AUDIO["6. SDL Audio Callback Thread (48 kHz s16)\naudio_cb() -> ps2_spu2_mix() + ps2_nustream.c\n(64 KB CHD / 128 KB ISO refill)"]
 
@@ -71,9 +71,9 @@ flowchart TD
 
 1. `main()` runs `ps2_android_init_paths()`, `ps2_touch_init()`, `ps2_mem_init()`, `ps2_gs_init()`, `ps2_vu1_init()`. If `PS2_REPLAY_BENCH` is configured (`benchmark`/`debug` build), `main()` enters `ps2_android_replay_bench_run()` and exits without booting the guest.
 2. Initializes IPU, SIF, CDVD, IOP services, pad, kernel, `ps2_gfxq_init()`, `ps2_settings_load()`, `ps2_video_init_inline()`, and `ps2_audio_start()`.
-3. Spawns `android_cleanroom_boot_main()` on an **8 MB stack** (`ps2_android_pthread_create()`).
-4. Once `ps2_cleanroom_process_disc()` populates `ps2_ram`, `cleanroom_try_boot()` calls `rn_vp_preparse()`, starts `ps2_mod_start()` (no-op under `PS2_NO_MODS`), clears the setup overlay, and spawns `android_guest_main()`.
-5. **Deferred Native Renderer Init:** `rn_init()`, `rn_dump_init()`, `rn_vp_init()`, `rn_intent_init()`, `rn_fixes_init()`, `rn_hud_layout_init()`, and `ps2_aspect_install_hooks()` run **inside `android_guest_main()`** after `ps2_kernel_attach_main_thread()` and after `ps2_ram` is populated. Moving them back into `main()` breaks native VU1/aspect/sun initialization in clean-room builds.
+3. Spawns `android_cleanroom_boot_main()` on an **8 MB stack** (`ps2_android_pthread_create()`). If `>= 2` discs are registered and no `TITLE_ID`/`DISC_URI` intent is pending, the UI opens `PS2_UI_LIBRARY`; `0` discs opens `PS2_UI_SETUP`; `1` disc auto-boots.
+4. Once `ps2_title_detect_from_vfs()` identifies the title and `ps2_cleanroom_process_disc()` populates `ps2_ram` (loading per-title `cache/<title_id>/ps2_image.{bin,meta}` and `arm64_cache.bin`), `cleanroom_try_boot()` binds the title's `rn_vp` programs, calls `rn_vp_preparse()`, clears the setup overlay, and spawns `android_guest_main()`.
+5. **Capability-Gated Deferred Native Renderer Init:** `rn_init()`, `rn_dump_init()`, `rn_vp_init()`, and (when permitted by `profile->caps & PS2_TITLE_CAP_*`) `rn_intent_init()`, `rn_fixes_init()`, `rn_hud_layout_init()`, and `ps2_aspect_install_hooks()` run **inside `android_guest_main()`** after `ps2_kernel_attach_main_thread()` and after `ps2_ram` is populated. Moving them back into `main()` breaks native VU1/aspect/sun initialization in clean-room builds.
 
 ### Locks & Thread-Ownership Boundaries
 
@@ -104,10 +104,17 @@ flowchart TD
 - **Vector Units:** `VU0` `4 KB` data + `4 KB` micro; `VU1` `16 KB` data + `16 KB` micro.
 - **GS VRAM (`gs_vram`):** `4 MB` (`GS_VRAM_SIZE = 4 * 1024 * 1024`).
 
-### On-Device ELF Loader (`runtime/src/ps2_cleanroom.c`)
+### On-Device Multi-Title ELF Loader (`runtime/src/ps2_cleanroom.c`, `runtime/src/titles/`)
 
-- Locates `SLUS_208.51` inside the opened ISO/CHD, enforces exact size **`3,634,092` bytes** and **SHA-256 `C3594227605307806592416DBD723BF5771952E279EE281A40DA305426667385`** (NTSC-U only).
-- Parses `PT_LOAD` segments directly into `ps2_ram`, computes `.text` bounds excluding `.vutext`, and caches **`ps2_image.bin`** + **`ps2_image.meta`** (`AC5_META_MAGIC = "AC5M"`, v1) in Android's cache directory.
+Title-specific ELF identities, HLE tables, symbols, capabilities (`PS2_TITLE_CAP_*`), and native VU1 slots live in data-driven `ps2_title_profile_t` descriptors ([ps2_title_profile.h](../runtime/include/ps2_title_profile.h)):
+
+| Title Serial | ELF Name | Exact Size (B) | Overrides | Hooks | Native VU1 (`rn_vp`) | `jit_version_salt` | `caps` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`SLUS-20851`** | `SLUS_208.51` | `3,634,092` | `73` | `83` | `15 / 19` | `14u` | `0x7Fu` (`ALL`) |
+| **`SLUS-21346`** | `SLUS_213.46` | `3,293,064` | `46` | `0` | `14 / 19` (`18` ranges mapped; slot 3 skinned on NEON fallback) | `2u` | `0x0u` (core only) |
+
+- SHA-256 verification pins `SLUS_208.51` to `C3594227...26667385` and `SLUS_213.46` to `34EE58CA...0EA243C1`.
+- Parses `PT_LOAD` segments directly into `ps2_ram`, computes `.text` bounds excluding `.vutext`, and caches **`ps2_image.bin`** + **`ps2_image.meta`** (`AC5_META_MAGIC = "AC5M"`, v1) inside `/data/data/com.aeroee.android/cache/<title_id>/`.
 
 ### Native ARM64 Block-Chained JIT (`runtime/src/ps2_arm64_jit.c`, `ps2_arm64_emit.h`)
 
@@ -117,12 +124,11 @@ flowchart TD
   - `x19 = ps2_ctx *ctx`, `x20 = ps2_ram`, `x21 = block_tbl`, `x22 = ps2_arm64_helpers *`
   - `w23 = text_lo`, `w24 = text_span`, `w25 = preempt_budget`, `w27 = delay_target`, `x28 = &dispatch_loop`
 - **Oracle & Differential Self-Test:** `ps2_r5900_interp.c` executes CPU/MMI/COP0/COP1/COP2 fallbacks and verifies JIT output on startup (`arm64-jit selftest: PASSED`, incl. Test 11).
-- **Disk Cache:** `ac5_arm64_cache.bin` in Android cache dir (`AC5_JIT_MAGIC = "AC5J"`, **`AC5_JIT_VERSION = 14u`**, validated by `text_lo`, `text_hi`, `ctx_size`, `abi_hash`, `elf_sha256`).
+- **Disk Cache:** `/data/data/com.aeroee.android/cache/<title_id>/arm64_cache.bin` (`AC5_JIT_MAGIC = "AC5J"`, salted by `profile->jit_version_salt` — **`14u`** for `SLUS-20851`, **`2u`** for `SLUS-21346` — validated by `text_lo`, `text_hi`, `ctx_size`, `abi_hash`, and `elf_sha256`).
 
-### Clean-Room Override & Hook Registry (`runtime/src/ps2_cleanroom.c`)
+### Clean-Room Override & Hook Registry (`runtime/src/titles/slus_20851/hooks_20851.c`, `slus_21346/hooks_21346.c`)
 
-- **`k_cleanroom_overrides[73]`** (`0x0032FF68..0x0033F938`): replaces PS2 SDK functions (`write`, `sceSif*`, `sceDeci2*`, `kputs`, `scePad2*`, `sceVib*`, `sceCd*`).
-- **`k_cleanroom_hooks[83]`** (`9` gated by `#ifdef __ANDROID__`):
+- **`SLUS-20851`:** **`k_slus_20851_overrides[73]`** (`0x0032FF68..0x0033F938`) and **`k_slus_20851_hooks[83]`** (`9` gated by `#ifdef __ANDROID__`). **`SLUS-21346`:** **`k_slus_21346_overrides[46]`** and `0` hooks (`caps = 0x0u`).
 
 | Group | Count | Guest PC Range / Addresses | Owning Module(s) |
 | :--- | :---: | :--- | :--- |
@@ -138,7 +144,7 @@ flowchart TD
 
 *\*`#ifdef __ANDROID__` hooks (`3 + 6 = 9`).*
 
-> **Hard Invariant:** Both `k_cleanroom_overrides[]` and `k_cleanroom_hooks[]` **must stay strictly sorted in ascending PC order** (binary-searched). Whenever you add, remove, or change any hook PC, **bump `AC5_JIT_VERSION`** in `runtime/src/ps2_arm64_jit.c` so stale disk caches rebuild automatically.
+> **Hard Invariant:** Every title's `overrides[]` and `hooks[]` array **must stay strictly sorted in ascending PC order** (binary-searched and validated by `ps2_title_validate_all_profiles()`). Whenever you add, remove, or change any hook PC, **bump that title's `jit_version_salt`** in `runtime/src/titles/<serial>/profile_*.c` so stale per-title disk caches rebuild automatically.
 
 ---
 
@@ -167,23 +173,23 @@ flowchart LR
 
 ### Vulkan 1.3 TBDR Arenas & Pass Pipeline (`runtime/src/ps2_video.c`)
 
-- **Android Arenas:** `FRAMES_IN_FLIGHT = 2`, `LIST_SLOTS = 3`, `VK_MAX_VERTS = 262,144`, `VK_MAX_DRAWS = 16,384`, `VK_MAX_TEXTURES = 8,192` + `VK_FMV_SLOTS = 240`, `VK_TEX_BYTES = 192 MB` ceiling (`64 MB` Android soft cap, O(1) `(w,h,levels)` dimension hash index for texture recycling, `TEXMEM_BLOCK = 16 MB`, `VK_TEX_RECLAIM_TARGET = 75%`), `VK_STAGING_BYTES = 12 MB`, `VK_COLCLIP_FMT = R16G16B16A16_SFLOAT`, `PIPE_KEYS_MAGIC = "AC5PIPE3"`.
+- **Android Arenas:** `FRAMES_IN_FLIGHT = 2`, `LIST_SLOTS = 3`, `VK_MAX_VERTS = 262,144`, `VK_MAX_DRAWS = 16,384`, `VK_MAX_TEXTURES = 8,192` + `VK_FMV_SLOTS = 240`, `VK_TEX_BYTES = 192 MB` ceiling (`64 MB` Android soft cap, O(1) `(w,h,levels)` dimension hash index for texture recycling, `TEXMEM_BLOCK = 16 MB`, `VK_TEX_RECLAIM_TARGET = 75%`), `VK_STAGING_BYTES = 12 MB`, `VK_COLCLIP_FMT = R16G16B16A16_SFLOAT`, `PIPE_KEYS_MAGIC = "AC5PIPE4"`.
 - **Frame Optimization Passes (`Passes 1–5E`):**
   - `optimize_draw_list()`: Pass A stable-partitions `prog == 1` terrain runs by pass; Pass B de-interleaves opaque diffuse bases vs additive env-map overlays; Pass C compacts `opt_idx`/`opt_verts`, coalesces draws via `draws_mergeable()`, and **writes compacted indices back into `rep_mesh->idx`** so paused MENU Settings re-renders remain valid.
   - Hardware bilinear fast-path routes in-bounds `fst=1` region-repeat draws to 1-tap TMU `texture()`, hoisted with `pc.tex_size`/`pc.img_size` before `get_pipeline_ex()` so `GS_FAST_LINEAR` (`fast_flag` bit `53`) applies to `rt=1` draws.
   - Classic `VkRenderPass` swapchain presentation (`present_rp` + Dear ImGui) with per-image `swap_rendered[8]` semaphores and `VK_EXT_device_fault` logging.
 
-### 26 SPIR-V Shaders & Mobile GPU Capability Matrix
+### 27 SPIR-V Shaders & Mobile GPU Capability Matrix
 
 Compiled at build time via NDK `glslc` into `android/app/src/main/assets/shaders/` (uncompressed via `noCompress += listOf("bin", "spv")`):
 
 - **11 Base Shaders:** `gs.vert`, `gs.frag`, `gs_zcopy.frag`, `colclip.frag`, `present.vert`, `present.frag`, `rn_vis.frag`, `rn_sun.vert`, `rn_sun.frag`, `mesh.vert`, `mesh.frag`.
-- **15 Mobile / Pass Variants:** `{gs,mesh}_nodual.frag` (`-DNO_DUAL_SRC_BLEND`), `{gs,mesh}_opaque.frag` (`-DNO_DISCARD`), `{gs,mesh}_nodual_opaque.frag`, `{gs,mesh}_date.frag` (`-DDATE_SUBPASS`), `{gs,mesh}_nodual_date.frag`, `mesh_noclip.vert` (`-DNO_CLIP_DISTANCE`), `gs_fast.frag` (`-DGS_FAST_LINEAR`), `gs_nodual_fast.frag`, `gs_nodual_af3_roaa.frag` (`-DAF3_ROAA_SUBPASS`), `gs_nodual_af3_roaa_fast.frag`.
+- **16 Mobile / Pass Variants:** `{gs,mesh}_nodual.frag` (`-DNO_DUAL_SRC_BLEND`), `{gs,mesh}_opaque.frag` (`-DNO_DISCARD`), `{gs,mesh}_nodual_opaque.frag`, `{gs,mesh}_date.frag` (`-DDATE_SUBPASS`), `{gs,mesh}_nodual_date.frag`, `mesh_noclip.vert` (`-DNO_CLIP_DISTANCE`), `gs_fast.frag` (`-DGS_FAST_LINEAR`), `gs_nodual_fast.frag`, `gs_nodual_af3_roaa.frag` (`-DAF3_ROAA_SUBPASS`), `gs_nodual_af3_roaa_fast.frag`, and **`gs_nodual_roaa_disc.frag`** (`-DNO_DUAL_SRC_BLEND -DAF3_ROAA_SUBPASS`, discard-capable + early `DATE` check for `FBA + ROAA`).
 
 | GPU Family | `dualSrcBlend` | `shaderClipDistance` | `roaa` | Key Runtime Strategy |
 | :--- | :---: | :---: | :---: | :--- |
 | **Adreno 7xx** (e.g., Pad 7 / 732) | `1` | `1` | `0` | `AF3_1PASS` dual-source coalescing + `GS_FAST_LINEAR` (`gs_fast.frag.spv`); **per-pipeline `is_src1_blend_factor()` guard** forces `*_nodual*` on non-`SRC1_*` / unblended pipelines (prevents screen-recording `VK_ERROR_DEVICE_LOST`); zero-copy RP split when `date_dirty`. |
-| **ARM Mali-G615** (e.g., Xiaomi 14T) | `0` | `0` | `1` | Loads `*_nodual*` and `mesh_noclip.vert`; **`AF3_ROAA_1PASS`** single-pass `AFAIL=3` via `subpassLoad(dsttex)` + `VK_ARM_rasterization_order_attachment_access` (fallback to `af3_defer` for unsupported blend modes) + lean `GS_FAST_LINEAR` (`gs_nodual_fast`, `gs_nodual_af3_roaa_fast`); `swap_identity_fallback` for portrait-native `ROTATE_90` `preTransform`. |
+| **ARM Mali-G615** (e.g., Xiaomi 14T) | `0` | `0` | `1` | Loads `*_nodual*` and `mesh_noclip.vert`; **`AF3_ROAA_1PASS`** (bit 30 = 1) + **`FBA + ROAA`** (`fba_roaa_ok`, bit 30 = 0, using `gs_nodual_roaa_disc.frag.spv` when discard/`DATE` is active so `rt0.a = 1.0` stays intact for `DATE=1, DATM=1` passes; 2-pass RGB/Alpha fallback if `!roaa_color_ok`) via `subpassLoad(dsttex)` + `VK_ARM_rasterization_order_attachment_access`; `ov_safe()`/`ov_compose()` preserve crisp 2D promotion for pure `fba_roaa`; lean `GS_FAST_LINEAR` shaders; `swap_identity_fallback` for portrait-native `ROTATE_90` `preTransform`. |
 
 ### Deterministic `GSCAP2` Capture & Replay
 
@@ -195,11 +201,10 @@ Compiled at build time via NDK `glslc` into `android/app/src/main/assets/shaders
 
 ## 6. Subsystems & Data Flow
 
-- **Disc, VFS & CHD:** `AeroActivity.java` (SAF `REQ_PICK_ISO = 4201`) → `ps2_android.c` (persisted FD or storage scan for `ac5.iso`/`ac5.chd`/`disc/`) → `ps2_vfs.c` (2 MB `pread` cache: `32 × 64 KB`) → `ps2_chd.c` (`libchdr`, `"MComprHD"` magic probe, auto `createdvd`/`createcd` LSN 16 `"CD001"` offset, 4 MB LRU hunk cache `16–256` slots, 1 MB compressed read-ahead) → `ps2_hle_cdvd.c` / `ps2_hle_iop.c` (`NUFILE`).
+- **Disc, SAF Library, VFS & CHD:** `AeroActivity.java` (SAF `REQ_PICK_ISO = 4201`, `REQ_PICK_FOLDER = 4204`, `OPEN_LIBRARY` / `TITLE_ID` / `DISC_URI` intents, `library_discs_json` in `aeroee_prefs` auto-migrated from `ac5_prefs`, clean process relaunch for **Switch Title**) → `ps2_android.c` (merged SAF + local disc registry, `PS2_UI_LIBRARY` when `>= 2` discs) → `ps2_vfs.c` (2 MB `pread` cache: `32 × 64 KB`) → `ps2_chd.c` (`libchdr`, `"MComprHD"` magic probe, auto `createdvd`/`createcd` LSN 16 `"CD001"` offset, 4 MB LRU hunk cache `16–256` slots, 1 MB compressed read-ahead) → `ps2_hle_cdvd.c` / `ps2_hle_iop.c` (`NUFILE`).
 - **Audio & FMV:** `ps2_audio.c` (48 kHz s16 stereo SDL3 stream) → `ps2_spu2.c` + `ps2_nustream.c` (`128 KB` refill window on ISO, capped to **`64 KB`** when `ps2_vfs_is_chd() == 1`); `ps2_ipu.c` (MPEG2 IPU).
-- **Memory Cards & Save Sync:** `ps2_memcard.c` (`g_mc_lock`, refuses live import while guest handles `0..31` are open, automatic timestamped backups, atomic `.tmp` + `fsync` + `rename`) + `ps2_mc_import.c` (`.ps2`/`.mcd`/`.bin`/`.psu`, Shift-JIS `icon.sys` decoder, NTSC-U/PAL/JP warnings) + `AeroActivity.java` (`REQ_PICK_SAVE = 4202`, `REQ_EXPORT_SAVE = 4203`) + `RecompSaveDoor.java` (`{applicationId}.recompsaves` exposing `{external}/saves` to `com.recomplauncher.app`).
-- **Mobile UI, Touch, Menu, Camera & Gyro:** `ps2_ui.cpp` (state machine `GAME`/`SETUP`/`SETTINGS`/`TOUCH_EDITOR`, strict event consumption outside `GAME`) → `ps2_ui_mobile.cpp` (`COMPACT_LANDSCAPE`/`TABLET`, `ui_theme.ini`, serif font for Title prompt) → `ps2_touch.cpp` (`responsive_v4` 12 clusters / 18 controls, Dual Control Mode, idle auto-hide) → `ps2_menu_touch.c` (direct tree-menu touch, Boot/Title/FMV screen tracker, `[ TAP SCREEN TO START ]` hooks) → `ps2_cam_touch.c` (`0x00126168` 360° look + `0x00146568` 4-mode Square map zoom cycle) → `ps2_gyro.c` (lazy 60 Hz SDL3 gyro/accel, `DisplayManager.DisplayListener` `0/90/180/270°` remapping, gravity-projected World-Space Yaw, per-view mask).
-- **Aspect Ratio & Flight FOV:** `ps2_aspect.c` (strict `4:3` for Boot/Title/FMV/Menus/Hangar vs fullscreen Stage Missions, guest `16:9` lock + save-flag guard, zero-mutation register scaling for `flight_fov_scale` `0.85–1.35`, safe-capped Cockpit `max 1.18x`, and R1/L1 dynamic FOV kick) + `rn_hud_layout.c` (15 safe-area widgets, `hud_layout.ini` v2). *(Deferred Hangar fullscreen notes: [ANDROID_HANGAR_ASPECT_PLAN.md](ANDROID_HANGAR_ASPECT_PLAN.md).)*
+- **Memory Cards & Save Sync:** `ps2_memcard.c` (`g_mc_lock`, refuses live import while guest handles `0..31` are open, automatic timestamped backups, atomic `.tmp` + `fsync` + `rename`) + `ps2_mc_import.c` (`.ps2`/`.mcd`/`.bin`/`.psu`, Shift-JIS `icon.sys` decoder, accepts `BASLUS-20851*` & `BASLUS-21346*`) + `AeroActivity.java` (`REQ_PICK_SAVE = 4202`, `REQ_EXPORT_SAVE = 4203`) + `RecompSaveDoor.java` (`{applicationId}.recompsaves` exposing `{external}/saves` to `com.recomplauncher.app`).
+- **Mobile UI, Dynamic Themes, Capability Gating & Input:** `ps2_ui.cpp` (state machine `GAME`/`SETUP`/`LIBRARY`/`SETTINGS`/`TOUCH_EDITOR`, strict event consumption outside `GAME`) → `ps2_ui_mobile.cpp` (`COMPACT_LANDSCAPE`/`TABLET`, `ui_theme.ini` **v3** automatic per-title theme switching: **`green`** for `SLUS-20851`, **`yellow`** for `SLUS-21346`, **`neutral`** in Library; hides unsupported Settings sections when `!ps2_android_has_title_cap(...)`) → `ps2_touch.cpp` (`responsive_v4` 12 clusters / 18 controls, themed palette, standard full overlay on titles without `PS2_TITLE_CAP_MENU_TOUCH`, Dual Control Mode & idle auto-hide). `SLUS-20851`-only hooks (`ps2_menu_touch.c`, `ps2_cam_touch.c`, `ps2_gyro.c`, `ps2_aspect.c`, `rn_hud_layout.c`) remain strictly gated behind `PS2_TITLE_CAP_*`.
 - **Update Check:** `UpdateChecker.java` queries `api.github.com/repos/ChunMargin/aeroee-android/releases?per_page=5` on a daemon thread (24 h cooldown, strict URL prefix allowlist, never downloads/installs APKs).
 
 ---
@@ -209,9 +214,10 @@ Compiled at build time via NDK `glslc` into `android/app/src/main/assets/shaders
 | Storage Tier | Android Path | Files / Keys |
 | :--- | :--- | :--- |
 | **Internal** | `/data/data/com.aeroee.android/files/` | `ac5_settings.ini`, `disc_path.txt` |
-| **Cache** *(auto-migrated from internal)* | `/data/data/com.aeroee.android/cache/` | `ps2_image.bin`, `ps2_image.meta` (`AC5M` v1), `ac5_arm64_cache.bin` (`AC5J` v14), `ac5_pipelines.cache`, `ac5_pipelines.keys` (`AC5PIPE3`) |
-| **External** | `/sdcard/Android/data/com.aeroee.android/files/` | `ac5.iso` / `ac5.chd` / `disc/`, `saves/card0.ps2mc`, `saves/backups/card0_YYYYMMDD_HHMMSS.ps2mc`, `hud_layout.ini` (v2), `touch_layout.ini` (`responsive_v4`), `ui_theme.ini`, `mods/` *(inactive under `PS2_CLEANROOM=ON`)*, `agent_state.json`, `agent_perf.json`, `*.gscap`, `replay_bench_result.json`, `replay_pass_profile.txt` |
-| **`SharedPreferences`** | `ac5_prefs` | `iso_uri`, `iso_name`, `update_last_check_ms`, `update_cached_tag`, `update_cached_url` |
+| **Cache** *(per-title, auto-migrated from `SLUS-20851` root)* | `/data/data/com.aeroee.android/cache/<title_id>/` | `ps2_image.bin`, `ps2_image.meta` (`AC5M` v1), `arm64_cache.bin` (`AC5J`, salted by `profile->jit_version_salt`) |
+| **Cache** *(shared)* | `/data/data/com.aeroee.android/cache/` | `ac5_pipelines.cache`, `ac5_pipelines.keys` (`AC5PIPE4`) |
+| **External** | `/sdcard/Android/data/com.aeroee.android/files/` | `ac5.iso` / `ac5.chd` / `disc/`, `titles/<title_id>/hud_layout.ini` (v2, auto-migrated), `saves/card0.ps2mc` (shared: `BASLUS-20851*` & `BASLUS-21346*`), `saves/backups/card0_YYYYMMDD_HHMMSS.ps2mc`, `touch_layout.ini` (`responsive_v4`), `ui_theme.ini` (v3), `mods/` *(inactive under `PS2_CLEANROOM=ON`)*, `agent_state.json`, `agent_perf.json`, `*.gscap`, `replay_bench_result.json`, `replay_pass_profile.txt` |
+| **`SharedPreferences`** | `aeroee_prefs` *(migrated from `ac5_prefs`)* | `library_discs_json`, `library_tree_uri`, `open_library_once`, `boot_title_once`, `iso_uri`, `iso_name`, `update_last_check_ms`, `update_cached_tag`, `update_cached_url` |
 
 ---
 
@@ -221,7 +227,8 @@ Compiled at build time via NDK `glslc` into `android/app/src/main/assets/shaders
 
 | Task | Primary File(s) | Thread Context | Version / Cache Bump | Verification |
 | :--- | :--- | :--- | :--- | :--- |
-| Add/modify clean-room hook | `ps2_cleanroom.c` (sorted PC!), owning module | EE guest thread | **Bump `AC5_JIT_VERSION`** in `ps2_arm64_jit.c` | `build-deploy -Release -Launch`, check `jit` cache rebuild + `status` |
+| Add/modify clean-room title hook | `runtime/src/titles/<serial>/hooks_*.c` (sorted PC!), owning module | EE guest thread | **Bump `jit_version_salt`** in `profile_*.c` | `build-deploy -Release -Launch`, check `jit` cache rebuild + `status` |
+| Add/extend title profile | `ps2_title_profile.h`, `runtime/src/titles/<serial>/*`, `title_registry.c` | Boot + EE + `gfxq` | Per-title `jit_version_salt` | `library list`, `library boot <serial>`, `status` |
 | Add persisted setting + UI | `ps2_settings.{h,c}`, `ps2_ui_mobile.cpp` | Render thread | None | `ac5_adb.ps1 cmd "reload"` + `status` |
 | Add `AGENT_CMD` handler | `ps2_android_agent.cpp` | Render thread (`ps2_agent_tick`) | None | `ac5_adb.ps1 cmd "<new_cmd>"` |
 | Modify touch / dual control / idle hide | `ps2_touch.{h,cpp}`, `ps2_ui_mobile.cpp` | Render thread | Bump migration if `touch_layout.ini` schema changes | `ui dump` (`valid=true, overlaps=0, oob=0`) |
@@ -245,3 +252,5 @@ Compiled at build time via NDK `glslc` into `android/app/src/main/assets/shaders
 9. **Using `-PureRelease` for ADB tests:** `release` sets `AGENT_ENABLED=false` (so `AGENT_CMD` and `PS2_REPLAY_*` are disabled). Use `-Release` (`benchmark` variant) for telemetry.
 10. **Shared header edits & clean builds:** Avoid touching `ps2_runtime.h` / `ps2_mmi.h` / `ps2_vu0.h` casually, and never clean `android/app/.cxx/`.
 11. **HyperOS logcat & Windows port 5037:** On HyperOS, global `adb logcat -d -t N` drops `AC5Recomp` entries—use `--pid=<pid>` and `-b crash`. If third-party `adb.exe` hijacks port `5037`, pass `-ServerPort 5038` to `ac5_adb.ps1`.
+12. **Stripping `FBA` on `dualSrcBlend=0` GPUs (ARM Mali):** Stripping bit 21 (`FBA`) on `abe=1, alpha_c=0` draws clobbers destination alpha (`rt0.a -> 0.0`), causing downstream `DATE=1, DATM=1` passes (e.g., `SLUS-21346` Title Screen and Main Menu background) to discard every pixel. Always keep these routed through `fba_roaa_ok` (`gs_nodual_roaa_disc.frag.spv` when discard/`DATE` is active) or the 2-pass RGB/Alpha fallback.
+13. **Leaking title-specific hooks/UI across titles:** Never assume `SLUS-20851` addresses or hooks exist on other profiles. Always gate UI panels, touch screen-mode tracking, gyro, camera, menu touch, and aspect hooks on `ps2_android_has_title_cap(PS2_TITLE_CAP_*)`.

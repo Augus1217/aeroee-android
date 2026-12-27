@@ -22,6 +22,8 @@
 #include "ps2_gfxq.h"
 #ifdef PS2_CLEANROOM
 #include "ps2_arm64_jit.h"
+#include "ps2_title_profile.h"
+#include "rn.h"
 #endif
 
 #include "imgui.h"
@@ -50,6 +52,9 @@
 extern "C" {
 void ps2_log(const char *fmt, ...);
 uint64_t ps2_kernel_vblank_count(void);
+void ps2_kernel_report(void);
+void ps2_dump_trace(const char *why);
+extern uint8_t *ps2_ram;
 }
 
 namespace {
@@ -96,6 +101,7 @@ const char *mode_name(ps2_ui_mode m) {
     switch (m) {
     case PS2_UI_MODE_GAME:         return "game";
     case PS2_UI_MODE_SETUP:        return "setup";
+    case PS2_UI_MODE_LIBRARY:      return "library";
     case PS2_UI_MODE_SETTINGS:     return "settings";
     case PS2_UI_MODE_TOUCH_EDITOR: return "touch_editor";
     default:                       return "unknown";
@@ -202,7 +208,7 @@ void write_status_json(char *out, int cap, bool include_dump) {
     };
 
     app("{\"ok\":true,\"pid\":%d,\"cleanroom\":%s,\"setup_phase\":\"%s\",\"setup_progress\":%.2f,"
-        "\"ui_mode\":\"%s\",\"tab\":%d,\"waiting_for_disc\":%s,"
+        "\"ui_mode\":\"%s\",\"ui_theme\":\"%s\",\"tab\":%d,\"waiting_for_disc\":%s,\"library_count\":%d,"
         "\"vblank_fields\":%llu,\"host_fps\":%.1f,\"internal_scale\":%u,"
         "\"guest_w\":%u,\"guest_h\":%u,\"aspect_mode\":%d,\"hud_anchor\":%d,"
         "\"touch_enabled\":%s,\"touch_visible\":%s,\"touch_opacity\":%.3f,"
@@ -230,8 +236,10 @@ void write_status_json(char *out, int cap, bool include_dump) {
         setup_phase_name(ps2_android_setup_phase()),
         (double)ps2_android_setup_progress(),
         mode_name(ps2_ui_get_mode()),
+        ps2_ui_mobile_active_theme_name(),
         ps2_ui_mobile_get_tab(),
         ps2_android_waiting_for_disc() ? "true" : "false",
+        ps2_android_library_count(),
         (unsigned long long)ps2_kernel_vblank_count(),
         (double)host_fps,
         ri.scale, ri.guest_w, ri.guest_h,
@@ -294,9 +302,16 @@ void write_status_json(char *out, int cap, bool include_dump) {
         int jit_on = 0, jit_hit = 0;
         u32 jit_blks = 0, jit_kb = 0;
         u64 slerp_clamps = 0, acosf_clamps = 0;
+        u64 vp_nat = 0, vp_fb = 0, vp_unrec = 0;
+        const ps2_title_profile_t *prof = ps2_title_get_active();
         ps2_arm64_jit_stats(&jit_on, &jit_blks, &jit_kb, &jit_hit);
         ps2_cleanroom_slerp_stats(&slerp_clamps, &acosf_clamps);
-        app(",\"jit\":{\"active\":%s,\"blocks\":%u,\"code_kb\":%u,\"cache_hit\":%s,\"slerp_clamps\":%llu,\"acosf_clamps\":%llu}",
+        rn_vp_get_totals(&vp_nat, &vp_fb, &vp_unrec);
+        app(",\"title_serial\":\"%s\",\"title_caps\":%u,\"rn_vp_native\":%llu,\"rn_vp_fallback\":%llu,\"rn_vp_unrec\":%llu"
+            ",\"jit\":{\"active\":%s,\"blocks\":%u,\"code_kb\":%u,\"cache_hit\":%s,\"slerp_clamps\":%llu,\"acosf_clamps\":%llu}",
+            prof && prof->serial ? prof->serial : "none",
+            prof ? prof->caps : 0u,
+            (unsigned long long)vp_nat, (unsigned long long)vp_fb, (unsigned long long)vp_unrec,
             jit_on ? "true" : "false", jit_blks, jit_kb, jit_hit ? "true" : "false",
             (unsigned long long)slerp_clamps, (unsigned long long)acosf_clamps);
     }
@@ -995,6 +1010,11 @@ int ps2_agent_exec_command(const char *raw_cmd, char *out_json, int out_cap) {
     if (std::strcmp(cmd, "rescan") == 0) {
         ps2_android_request_rescan();
         write_status_json(out_json, out_cap, false);
+        return 1;
+    }
+    if (std::strcmp(cmd, "iso clear") == 0) {
+        ps2_android_clear_saved_iso();
+        std::snprintf(out_json, (size_t)out_cap, "{\"ok\":true,\"iso_cleared\":true}");
         return 1;
     }
     if (std::strcmp(cmd, "touch save") == 0) {
@@ -1993,6 +2013,125 @@ int ps2_agent_exec_command(const char *raw_cmd, char *out_json, int out_cap) {
 #endif
         }
         write_error_json(out_json, out_cap, "touchmenu_bad_arg");
+        return 0;
+    }
+
+    if (SDL_strncasecmp(cmd, "mem", 3) == 0 && cmd[3] == ' ') {
+        char *p = trim_inplace(cmd + 3);
+        char *end = nullptr;
+        unsigned long addr = std::strtoul(p, &end, 0);
+        if (end == p) {
+            write_error_json(out_json, out_cap, "mem_bad_addr");
+            return 0;
+        }
+        unsigned long count = 16;
+        char *q = trim_inplace(end);
+        if (*q) {
+            char *end2 = nullptr;
+            unsigned long c = std::strtoul(q, &end2, 0);
+            if (end2 != q) count = c;
+        }
+        if (count < 1) count = 1;
+        if (count > 64) count = 64;
+        uint32_t off = (uint32_t)(addr & 0x1FFFFFFCu);
+        if (!ps2_ram || (uint64_t)off + (uint64_t)count * 4ull > (32ull * 1024ull * 1024ull)) {
+            write_error_json(out_json, out_cap, "mem_out_of_range");
+            return 0;
+        }
+        size_t pos = 0;
+        auto app = [&](const char *fmt, ...) -> void {
+            if (pos >= (size_t)out_cap) return;
+            va_list ap;
+            va_start(ap, fmt);
+            int n = std::vsnprintf(out_json + pos, (size_t)out_cap - pos, fmt, ap);
+            va_end(ap);
+            if (n > 0) {
+                size_t add = (size_t)n;
+                pos = (pos + add < (size_t)out_cap) ? (pos + add) : (size_t)(out_cap - 1);
+            }
+        };
+        app("{\"ok\":true,\"addr\":\"0x%08X\",\"words\":[", (unsigned)off);
+        for (unsigned long i = 0; i < count; i++) {
+            uint32_t w = 0;
+            std::memcpy(&w, ps2_ram + off + i * 4u, 4u);
+            app("%s\"%08X\"", i ? "," : "", (unsigned)w);
+        }
+        app("]}");
+        return 1;
+    }
+
+    if (SDL_strncasecmp(cmd, "library", 7) == 0 && (cmd[7] == 0 || cmd[7] == ' ')) {
+        const char *arg = trim_inplace(cmd + 7);
+        if (!*arg || SDL_strcasecmp(arg, "list") == 0) {
+            ps2_disc_entry entries[PS2_LIBRARY_MAX_DISCS];
+            int n = ps2_android_library_get_entries(entries, PS2_LIBRARY_MAX_DISCS);
+            size_t pos = 0;
+            auto app = [&](const char *fmt, ...) -> void {
+                if (pos >= (size_t)out_cap) return;
+                va_list ap;
+                va_start(ap, fmt);
+                int w = std::vsnprintf(out_json + pos, (size_t)out_cap - pos, fmt, ap);
+                va_end(ap);
+                if (w > 0) pos = std::min(pos + (size_t)w, (size_t)out_cap - 1);
+            };
+            app("{\"ok\":true,\"count\":%d,\"scanning\":%s,\"status\":\"",
+                n, ps2_android_library_scanning() ? "true" : "false");
+            json_append_escaped(out_json, (size_t)out_cap, &pos, ps2_android_library_status_msg());
+            app("\",\"discs\":[");
+            for (int i = 0; i < n; i++) {
+                const ps2_disc_entry &en = entries[i];
+                app("%s{\"title_id\":\"%s\",\"display_name\":\"", i ? "," : "", en.title_id);
+                json_append_escaped(out_json, (size_t)out_cap, &pos, en.display_name);
+                app("\",\"format\":\"%s\",\"region\":\"%s\",\"size_bytes\":%llu,"
+                    "\"supported\":%s,\"verified\":%s,\"local\":%s}",
+                    en.format, en.region, (unsigned long long)en.size_bytes,
+                    en.supported ? "true" : "false",
+                    en.verified ? "true" : "false",
+                    en.is_local_path ? "true" : "false");
+            }
+            app("]}");
+            return 1;
+        }
+        if (SDL_strcasecmp(arg, "open") == 0) {
+            if (ps2_android_waiting_for_disc()) {
+                ps2_ui_set_visible(0);
+                std::snprintf(out_json, (size_t)out_cap, "{\"ok\":true,\"relaunching\":false,\"ui_mode\":\"library\"}");
+            } else {
+                ps2_android_switch_to_library();
+                std::snprintf(out_json, (size_t)out_cap, "{\"ok\":true,\"relaunching\":true}");
+            }
+            return 1;
+        }
+        if (SDL_strncasecmp(arg, "boot ", 5) == 0) {
+            const char *tid = trim_inplace(const_cast<char *>(arg + 5));
+            if (!*tid) {
+                write_error_json(out_json, out_cap, "library_boot_missing_serial");
+                return 0;
+            }
+            if (ps2_android_waiting_for_disc()) {
+                ps2_android_library_request_boot(tid);
+                std::snprintf(out_json, (size_t)out_cap,
+                    "{\"ok\":true,\"relaunching\":false,\"booting\":\"%s\"}", tid);
+            } else {
+                ps2_android_switch_to_title(tid);
+                std::snprintf(out_json, (size_t)out_cap,
+                    "{\"ok\":true,\"relaunching\":true,\"booting\":\"%s\"}", tid);
+            }
+            return 1;
+        }
+        write_error_json(out_json, out_cap, "library_bad_arg");
+        return 0;
+    }
+
+    if (SDL_strncasecmp(cmd, "kernel", 6) == 0 && (cmd[6] == 0 || cmd[6] == ' ')) {
+        const char *arg = trim_inplace(cmd + 6);
+        if (SDL_strcasecmp(arg, "dump") == 0) {
+            ps2_kernel_report();
+            ps2_dump_trace("agent");
+            std::snprintf(out_json, (size_t)out_cap, "{\"ok\":true,\"dumped\":true}");
+            return 1;
+        }
+        write_error_json(out_json, out_cap, "kernel_bad_arg");
         return 0;
     }
 

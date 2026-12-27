@@ -10,6 +10,9 @@
 #include "ps2_modapi.h"
 #include "ps2_settings.h"
 #include "ps2_android.h"
+#ifdef PS2_CLEANROOM
+#include "ps2_cleanroom.h"
+#endif
 
 int ps2_gs_present(void);
 void ps2_gs_stats(u64 *prims, u64 *pixels, u64 *regs);
@@ -142,7 +145,7 @@ static void run_dmac_pass(u32 pend) {
     int c;
     memset(&intr_ctx.r[0], 0, sizeof(intr_ctx.r));
     intr_ctx.r[29].ud[0] = intr_stack_top;
-    intr_ctx.cop0[12] = 0x70000000u;
+    intr_ctx.cop0[12] = PS2_COP0_STATUS_BOOT;
     for (c = 0; c < 10; c++) {
         if (!(pend & (1u << c))) continue;
         if (!(said & (1u << c))) {
@@ -398,15 +401,16 @@ static int sys_create_thread(ps2_ctx *ctx) {
     threads[i].option     = g32(p + 32);
     pthread_cond_init(&threads[i].cv, NULL);
     ps2_log("kernel: CreateThread(param=%08X) -> id %d "
-            "entry=%08X stack=%08X size=%u gp=%08X prio=%d",
+            "entry=%08X stack=%08X size=%u gp=%08X prio=%d ra=%08X",
             p, i, threads[i].entry, threads[i].stack, threads[i].stack_size,
-            threads[i].gp, threads[i].init_prio);
+            threads[i].gp, threads[i].init_prio, (u32)ctx->r[31].ud[0]);
     pthread_mutex_unlock(&ee_lock);
     return i;
 }
 
 static void sys_start_thread(ps2_ctx *ctx) {
     int id = (int)A0;
+    ps2_log("kernel: StartThread(id=%d arg=%08X ra=%08X)", id, A1, (u32)ctx->r[31].ud[0]);
     pthread_mutex_lock(&ee_lock);
     if (id <= 0 || id >= PS2_MAX_THREADS || !threads[id].used ||
         threads[id].status != THS_DORMANT || (threads[id].started && !threads[id].exited)) {
@@ -416,6 +420,7 @@ static void sys_start_thread(ps2_ctx *ctx) {
     threads[id].started = threads[id].exited = 0;
     __atomic_store_n(&threads[id].terminate_requested, 0, __ATOMIC_RELAXED);
     memset(&threads[id].ctx, 0, sizeof(threads[id].ctx));
+    threads[id].ctx.cop0[12] = PS2_COP0_STATUS_BOOT;
     threads[id].ctx.vu0.mem = ps2_cpu.vu0.mem;
     threads[id].ctx.vu0.micro = ps2_cpu.vu0.micro;
     threads[id].ctx.vu0.mem_size = ps2_cpu.vu0.mem_size;
@@ -798,7 +803,8 @@ void ps2_syscall(ps2_ctx *ctx) {
     case 41: {
         int id = (int)A0 ? (int)A0 : self_tid;
         int old;
-        if (id <= 0 || id >= PS2_MAX_THREADS || !threads[id].used) {
+        /* Main thread lives in slot 0 and must be allowed to change its own priority. */
+        if (id < 0 || id >= PS2_MAX_THREADS || !threads[id].used) {
             RET(-1); return;
         }
         pthread_mutex_lock(&ee_lock);
@@ -981,7 +987,13 @@ void ps2_syscall(ps2_ctx *ctx) {
         for (u32 i = 0; i < len; i++) ps2_w8(dst + i, ps2_r8(src + i));
         RET(0); return;
     }
-    case 91: RET(ps2_entry_point); return;
+    case 91:
+#ifdef PS2_CLEANROOM
+        RET(ps2_cleanroom_entry_point());
+#else
+        RET(ps2_entry_point);
+#endif
+        return;
 
     case 74: osd_param = A0; RET(0); return;
     case 75: s32w(A0, osd_param); RET(0); return;
@@ -1080,10 +1092,41 @@ void ps2_syscall(ps2_ctx *ctx) {
     }
 }
 
+/* Defer RPC end callbacks until the next field vblank to preserve hardware latency. */
+#define MAX_DEFERRED_RPC 32
+static struct { u32 fn, arg, gp; } deferred_rpc[MAX_DEFERRED_RPC];
+static unsigned ndeferred_rpc;
+
+int ps2_kernel_defer_rpc_end(u32 fn, u32 arg, u32 gp) {
+    if (in_intr || self_tid < 0 || ndeferred_rpc >= MAX_DEFERRED_RPC) return 0;
+    deferred_rpc[ndeferred_rpc].fn = fn;
+    deferred_rpc[ndeferred_rpc].arg = arg;
+    deferred_rpc[ndeferred_rpc].gp = gp;
+    ndeferred_rpc++;
+    return 1;
+}
+
+static void run_deferred_rpc(void) {
+    unsigned n = ndeferred_rpc;
+    for (unsigned i = 0; i < n; i++) {
+        memset(&intr_ctx.r[0], 0, sizeof(intr_ctx.r));
+        intr_ctx.r[29].ud[0] = intr_stack_top;
+        intr_ctx.r[28].ud[0] = deferred_rpc[i].gp;
+        intr_ctx.r[4].ud[0] = deferred_rpc[i].arg;
+        intr_ctx.cop0[12] = PS2_COP0_STATUS_BOOT;
+        ps2_dispatch(&intr_ctx, deferred_rpc[i].fn);
+    }
+    if (n > 0 && n < ndeferred_rpc) {
+        memmove(deferred_rpc, deferred_rpc + n,
+                (ndeferred_rpc - n) * sizeof(deferred_rpc[0]));
+    }
+    ndeferred_rpc -= n;
+}
+
 static void deliver_vblank(void) {
     memset(&intr_ctx.r[0], 0, sizeof(intr_ctx.r));
     intr_ctx.r[29].ud[0] = intr_stack_top;
-    intr_ctx.cop0[12] = 0x70000000u;
+    intr_ctx.cop0[12] = PS2_COP0_STATUS_BOOT;
     ps2_gs_vblank();
     ps2_timers_tick();
     ps2_pad_latch();
@@ -1101,6 +1144,7 @@ static void deliver_vblank(void) {
         }
     }
     run_dmac_completions();
+    run_deferred_rpc();
     vblank_delivered++;
     {
         static int checked, want;
@@ -1522,14 +1566,27 @@ void ps2_kernel_report(void) {
                 : 0ull);
     for (int i = 0; i < PS2_MAX_THREADS; i++) {
         if (!threads[i].used) continue;
-        ps2_log("thread %-3d status=%02X prio=%-3d entry=%08X waiting_sema=%d%s",
+        u32 tpc = (u32)(i == 0 ? ps2_cpu.pc : threads[i].ctx.pc);
+        u32 tra = (u32)(i == 0 ? ps2_cpu.r[31].ud[0] : threads[i].ctx.r[31].ud[0]);
+        ps2_log("thread %-3d status=%02X prio=%-3d entry=%08X waiting_sema=%d started=%d exited=%d pc=%08X ra=%08X%s",
                 i, threads[i].status, threads[i].cur_prio, threads[i].entry,
-                threads[i].waiting_sema, i == current_tid ? "  <-- current" : "");
+                threads[i].waiting_sema, threads[i].started, threads[i].exited,
+                tpc, tra, i == current_tid ? "  <-- current" : "");
     }
     for (int i = 0; i < PS2_MAX_SEMA; i++)
         if (semas[i].used)
             ps2_log("sema   %-3d count=%-4d max=%-4d waiters=%d",
                     i, semas[i].count, semas[i].max_count, semas[i].wait_threads);
+    for (int i = 0; i < PS2_MAX_HANDLER; i++)
+        if (intc_h[i].used)
+            ps2_log("intc_h[%d] cause=%d handler=%08X arg=%08X enabled=%d",
+                    i, intc_h[i].cause, intc_h[i].handler, intc_h[i].arg,
+                    (intc_enabled >> (intc_h[i].cause & 31)) & 1);
+    for (int i = 0; i < PS2_MAX_HANDLER; i++)
+        if (dmac_h[i].used)
+            ps2_log("dmac_h[%d] cause=%d handler=%08X arg=%08X enabled=%d",
+                    i, dmac_h[i].cause, dmac_h[i].handler, dmac_h[i].arg,
+                    (dmac_enabled >> (dmac_h[i].cause & 31)) & 1);
     ps2_log("---- unhandled syscall usage ----");
     for (int i = 0; i < 300; i++)
         if (unhandled_syscalls[i]) ps2_log("   unimplemented syscall %d x%llu", i,

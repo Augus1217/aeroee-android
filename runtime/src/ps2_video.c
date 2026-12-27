@@ -618,7 +618,7 @@ static VkDescriptorSetLayout input_deslayout;
 static VkPipelineLayout gs_layout, present_layout;
 static VkShaderModule gs_vs, gs_fs, gs_fs_opaque, gs_fs_date, present_vs, present_fs;
 static VkShaderModule gs_fs_nd, gs_fs_opaque_nd, gs_fs_date_nd;
-static VkShaderModule gs_fs_fast, gs_fs_fast_nd, gs_fs_af3_roaa, gs_fs_af3_roaa_fast;
+static VkShaderModule gs_fs_fast, gs_fs_fast_nd, gs_fs_af3_roaa, gs_fs_af3_roaa_fast, gs_fs_roaa_disc;
 static VkShaderModule mesh_vs, mesh_fs, mesh_fs_opaque, mesh_fs_date;
 static VkShaderModule mesh_fs_nd, mesh_fs_opaque_nd, mesh_fs_date_nd;
 static VkDescriptorSetLayout mesh_slayout;
@@ -1352,9 +1352,10 @@ static inline u32 draw_no_discard(const vk_draw *d, u32 dkey) {
             && !d->date
             && !((d->frag_flags >> 22) & 1u)
             && (((d->frag_flags >> 30) & 1u)
-                || ((d->blend & 0x400u) != 0u)
                 || !((d->frag_flags >> 3) & 1u)
-                || (((d->frag_flags >> 4) & 7u) == 1u))) ? 1u : 0u;
+                || (((d->frag_flags >> 4) & 7u) == 1u)
+                || (!((d->frag_flags >> 18) & 1u)
+                    && !((d->frag_flags >> 20) & 1u)))) ? 1u : 0u;
 }
 static inline int is_src1_blend_factor(VkBlendFactor f) {
     return f == VK_BLEND_FACTOR_SRC1_COLOR
@@ -1558,8 +1559,11 @@ static VkPipeline get_pipeline_ex(u32 topology, u32 blend, u32 depth, u32 mesh,
                 stages[1].module = (date_flag && mesh_fs_date_nd) ? mesh_fs_date_nd
                                  : (no_discard && mesh_fs_opaque_nd) ? mesh_fs_opaque_nd : mesh_fs_nd;
         } else if (blend & 0x400u) {
-            stages[1].module = (fast_flag && gs_fs_af3_roaa_fast)
-                             ? gs_fs_af3_roaa_fast : gs_fs_af3_roaa;
+            if (!no_discard || date_flag)
+                stages[1].module = gs_fs_roaa_disc;
+            else
+                stages[1].module = (fast_flag && gs_fs_af3_roaa_fast)
+                                 ? gs_fs_af3_roaa_fast : gs_fs_af3_roaa;
             if (!stages[1].module) return VK_NULL_HANDLE;
         } else {
             if (uses_dual)
@@ -1681,7 +1685,7 @@ static void pipe_write_file(const char *path, const void *a, size_t na,
     rename(tmp, path);
 }
 
-#define PIPE_KEYS_MAGIC "AC5PIPE3"
+#define PIPE_KEYS_MAGIC "AC5PIPE4"
 
 static void pipe_cache_open(void) {
     VkPipelineCacheCreateInfo ci;
@@ -2865,10 +2869,13 @@ static int vk_init(void) {
         gs_fs_af3_roaa = load_spv(spv);
         snprintf(spv, sizeof(spv), "%s/gs_nodual_af3_roaa_fast.frag.spv", base);
         gs_fs_af3_roaa_fast = load_spv(spv);
+        snprintf(spv, sizeof(spv), "%s/gs_nodual_roaa_disc.frag.spv", base);
+        gs_fs_roaa_disc = load_spv(spv);
     }
-    ps2_log("vk: optA shaders: fast=%d fast_nd=%d af3_roaa=%d af3_roaa_fast=%d",
+    ps2_log("vk: optA shaders: fast=%d fast_nd=%d af3_roaa=%d af3_roaa_fast=%d roaa_disc=%d",
             gs_fs_fast != VK_NULL_HANDLE, gs_fs_fast_nd != VK_NULL_HANDLE,
-            gs_fs_af3_roaa != VK_NULL_HANDLE, gs_fs_af3_roaa_fast != VK_NULL_HANDLE);
+            gs_fs_af3_roaa != VK_NULL_HANDLE, gs_fs_af3_roaa_fast != VK_NULL_HANDLE,
+            gs_fs_roaa_disc != VK_NULL_HANDLE);
     snprintf(spv, sizeof(spv), "%s/present.vert.spv", base);
     present_vs = load_spv(spv);
     snprintf(spv, sizeof(spv), "%s/present.frag.spv", base);
@@ -4512,7 +4519,7 @@ static int ov_hit(s32 x0, s32 y0, s32 x1, s32 y1, int additive) {
 static int ov_safe(const vk_draw *d) {
     u32 dk = d->depth;
     if (d->native && d->native != PS2_VK_NATIVE_2D && !screen_mesh_rec(d, 0)) return 0;
-    if (d->tex_self || d->tex_rt == 1u || d->date || (d->blend & 0x400u)) return 0;
+    if (d->tex_self || d->tex_rt == 1u || d->date || ((d->blend & 0x400u) && ((d->frag_flags >> 30) & 1u))) return 0;
     if ((d->blend & 0x100u) && ((d->blend >> 4) & 3u) == 1u) return 0;
     if ((dk >> 9) & 3u) return 0;
     if ((dk & 3u) != 1u) return 0;
@@ -4898,7 +4905,7 @@ static void ov_compose(VkCommandBuffer cmd, vk_frame *fr) {
 
     for (u32 i = 0; i < r->nd; i++) {
         const vk_draw *d = &r->d[i];
-        VkPipeline pipe = get_pipeline_ex(d->topology, d->blend, d->depth,
+        VkPipeline pipe = get_pipeline_ex(d->topology, d->blend & ~0x400u, d->depth,
                                           0, 0, draw_no_discard(d, d->depth), 0u, 0u);
         VkDescriptorSet sets[2];
         VkRect2D sc;
@@ -7895,6 +7902,15 @@ static void ps2_vk_draw_inner(int topology, const ps2_vk_state *st,
                   | (st->zcopy && zcopy_ok ? 1u << 10 : 0u);
     depth_key |= extra_key;
 
+    int fba_need = !dual_src_blend_ok && st->fba && st->abe && st->alpha_c == 0u
+                && st->fb_psm != 1u && !lock
+                && ((st->fb_mask >> 24) & 0xFFu) != 0xFFu
+                && !st->zcopy && !st->colclip && !st->shuffle_rg;
+    int fba_roaa_ok = fba_need && roaa_color_ok
+                   && rec_native_mark != PS2_VK_NATIVE_MESH
+                   && gs_fs_af3_roaa != VK_NULL_HANDLE
+                   && gs_fs_roaa_disc != VK_NULL_HANDLE
+                   && af3_roaa_blend_mode(st_b9) > 0;
     if (af3_rgb_only) {
         u32 rgb_flags = flags & ~((1u << 3) | (1u << 18));
         u32 rgb_depth = ((st->zte ? st->ztst : 1u) & 3u)
@@ -7904,7 +7920,7 @@ static void ps2_vk_draw_inner(int topology, const ps2_vk_state *st,
         u32 pass_flags = (flags & ~(1u << 18)) | (1u << 30);
         rec_one(topology, st, v, n, pass_flags, depth_key, 1, 0x200u);
     } else if (af3_roaa_1pass) {
-        u32 pass_flags = flags & ~(1u << 18);
+        u32 pass_flags = (flags & ~(1u << 18)) | (1u << 30);
         rec_one(topology, st, v, n, pass_flags, depth_key, 1, 0x400u);
     } else if (af3_defer) {
         u32 rgb_flags = flags & ~((1u << 3) | (1u << 18));
@@ -7916,12 +7932,36 @@ static void ps2_vk_draw_inner(int topology, const ps2_vk_state *st,
         rec_one(topology, st, v, n, rgb_flags, rgb_depth, 0, 0u);
         af3_defer_push(topology, st, v, n, flags, a_depth);
     } else {
-        rec_one(topology, st, v, n, flags, depth_key, !emit_fail, 0u);
+        if (fba_roaa_ok && write_a) {
+            rec_one(topology, st, v, n, flags, depth_key, !emit_fail, 0x400u);
+        } else if (fba_need && !fba_roaa_ok && rec_native_mark != PS2_VK_NATIVE_MESH && write_a
+                   && rec_nverts + (u32)(n * 2) <= VK_MAX_VERTS && rec_ndraws + 2u <= VK_MAX_DRAWS) {
+            ps2_vk_state st_a = *st;
+            u32 a_dk = (depth_key & ~((1u << 2) | (1u << 3))) | (1u << 4);
+            if (write_z && (a_dk & 3u) == 3u) a_dk = (a_dk & ~3u) | 2u;
+            st_a.abe = 0;
+            rec_one(topology, st, v, n, flags & ~(1u << 21), depth_key & ~(1u << 4), 0, 0u);
+            rec_one(topology, &st_a, v, n, flags, a_dk, 0, 0u);
+        } else {
+            rec_one(topology, st, v, n, flags, depth_key, !emit_fail, 0u);
+        }
         if (emit_fail) {
-            rec_one(topology, st, v, n,
-                    (flags & ~(1u << 18)) | (1u << 20),
-                    ((st->zte ? st->ztst : 1u) & 3u) | ((u32)f_z << 2)
-                        | ((u32)f_rgb << 3) | ((u32)f_a << 4) | extra_key, 0, 0u);
+            u32 ff = (flags & ~(1u << 18)) | (1u << 20);
+            u32 fdk = ((st->zte ? st->ztst : 1u) & 3u) | ((u32)f_z << 2)
+                    | ((u32)f_rgb << 3) | ((u32)f_a << 4) | extra_key;
+            if (fba_roaa_ok && f_a) {
+                rec_one(topology, st, v, n, ff, fdk, 0, 0x400u);
+            } else if (fba_need && !fba_roaa_ok && rec_native_mark != PS2_VK_NATIVE_MESH && f_a
+                       && rec_nverts + (u32)(n * 2) <= VK_MAX_VERTS && rec_ndraws + 2u <= VK_MAX_DRAWS) {
+                ps2_vk_state st_a = *st;
+                u32 a_fdk = (fdk & ~((1u << 2) | (1u << 3))) | (1u << 4);
+                if (f_z && (a_fdk & 3u) == 3u) a_fdk = (a_fdk & ~3u) | 2u;
+                st_a.abe = 0;
+                rec_one(topology, st, v, n, ff & ~(1u << 21), fdk & ~(1u << 4), 0, 0u);
+                rec_one(topology, &st_a, v, n, ff, a_fdk, 0, 0u);
+            } else {
+                rec_one(topology, st, v, n, ff, fdk, 0, 0u);
+            }
         }
     }
 }

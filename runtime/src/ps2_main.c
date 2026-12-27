@@ -20,6 +20,7 @@
 #include "ps2_aspect.h"
 #ifdef PS2_CLEANROOM
 #include "ps2_cleanroom.h"
+#include "ps2_title_profile.h"
 #include "ps2_arm64_jit.h"
 #endif
 #include <stdio.h>
@@ -512,14 +513,18 @@ static void *android_guest_main(void *arg) {
     {
         static int rn_inited = 0;
         if (!rn_inited) {
+            const ps2_title_profile_t *prof = ps2_title_get_active();
+            u32 caps = prof ? prof->caps : 0u;
             rn_inited = 1;
             rn_init();
             rn_dump_init();
             rn_vp_init();
-            rn_intent_init();
-            rn_fixes_init();
-            rn_hud_layout_init();
-            ps2_aspect_install_hooks();
+            if (caps & PS2_TITLE_CAP_RN_INTENT)     rn_intent_init();
+            if (caps & PS2_TITLE_CAP_RN_FIXES)      rn_fixes_init();
+            if (caps & PS2_TITLE_CAP_RN_HUD_LAYOUT) rn_hud_layout_init();
+            if (caps & PS2_TITLE_CAP_ASPECT_HOOKS)  ps2_aspect_install_hooks();
+            ps2_log("title: initialized subsystems for %s (caps=0x%X)",
+                    prof ? prof->serial : "unknown", caps);
         }
     }
 #endif
@@ -529,7 +534,7 @@ static void *android_guest_main(void *arg) {
     ps2_cpu.r[4].ud[0] = 0;
     ps2_cpu.r[5].ud[0] = 0;
     ps2_cpu.r[31].ud[0] = 0;
-    ps2_cpu.cop0[12] = 0x70000000u;
+    ps2_cpu.cop0[12] = PS2_COP0_STATUS_BOOT;
 
     if (watchdog_seconds > 0) {
         pthread_t wd;
@@ -586,81 +591,182 @@ static void *android_cleanroom_boot_main(void *arg) {
     char disc_buf[1024];
     char iso_name[256];
     char err_buf[512];
+    char req_title[24];
+    ps2_disc_entry entries[PS2_LIBRARY_MAX_DISCS];
 
-    /* 1. Try persisted SAF ISO URI or fallback folder scan automatically */
-    int saved_fd = ps2_android_open_saved_iso_fd(iso_name, sizeof iso_name);
-    if (saved_fd >= 0) {
+    /* Refresh local external-storage disc list alongside SAF library */
+    ps2_android_scan_local_discs();
+
+    /* 1. Direct external frontend DISC_URI intent override */
+    int direct_fd = ps2_android_open_direct_boot_uri_fd(iso_name, sizeof iso_name);
+    if (direct_fd >= 0) {
         ps2_android_set_setup_phase(PS2_SETUP_PROCESSING, 0.02f,
                                     "Preparing guest executable from your disc image...",
                                     iso_name);
-        if (ps2_vfs_open_fd(saved_fd, iso_name) == 0
+        if (ps2_vfs_open_fd(direct_fd, iso_name) == 0
             && cleanroom_try_boot(ga, err_buf, sizeof err_buf) == 0) {
             return NULL;
         }
         ps2_vfs_close();
-        ps2_android_clear_saved_iso();
         ps2_android_set_setup_phase(PS2_SETUP_ERROR, 0.0f, err_buf, NULL);
-    } else if (ps2_android_find_disc(disc_buf, sizeof disc_buf)) {
-        ps2_android_set_setup_phase(PS2_SETUP_PROCESSING, 0.02f,
-                                    "Preparing guest executable from your disc image...",
-                                    disc_buf);
-        if (ps2_vfs_open(disc_buf) == 0) {
-            ps2_android_save_disc_path(disc_buf);
-            if (cleanroom_try_boot(ga, err_buf, sizeof err_buf) == 0) {
+    }
+
+    /* 2. Direct TITLE_ID intent override */
+    if (ps2_android_boot_target_title(req_title, sizeof req_title)) {
+        disc_buf[0] = 0;
+        iso_name[0] = 0;
+        int tfd = ps2_android_open_library_disc_fd(req_title, iso_name, sizeof iso_name,
+                                                   disc_buf, sizeof disc_buf);
+        if (tfd >= 0 || disc_buf[0]) {
+            const char *label = iso_name[0] ? iso_name : (disc_buf[0] ? disc_buf : req_title);
+            ps2_android_set_setup_phase(PS2_SETUP_PROCESSING, 0.02f,
+                                        "Preparing guest executable from your disc image...",
+                                        label);
+            int open_rc = (tfd >= 0) ? ps2_vfs_open_fd(tfd, label) : ps2_vfs_open(disc_buf);
+            if (open_rc == 0 && cleanroom_try_boot(ga, err_buf, sizeof err_buf) == 0) {
                 return NULL;
             }
             ps2_vfs_close();
             ps2_android_set_setup_phase(PS2_SETUP_ERROR, 0.0f, err_buf, NULL);
         } else {
-            ps2_vfs_close();
             ps2_android_set_setup_phase(
                 PS2_SETUP_ERROR, 0.0f,
-                "Found a disc path but failed to read ISO9660 or CHD disc image.", NULL);
+                "Requested title was not found in the Disc Library.", req_title);
         }
-    }
-
-    /* 2. Wait for user SAF ISO/CHD import or storage rescan */
-    while (!ps2_exit_pending() && !ps2_vk_closed()) {
-        int picked_fd = ps2_android_take_picked_iso_fd(iso_name, sizeof iso_name);
-        if (picked_fd >= 0) {
-            ps2_android_set_setup_phase(PS2_SETUP_PROCESSING, 0.02f,
-                                        "Preparing guest executable from your disc image...",
-                                        iso_name);
-            ps2_vfs_close();
-            if (ps2_vfs_open_fd(picked_fd, iso_name) == 0) {
-                if (cleanroom_try_boot(ga, err_buf, sizeof err_buf) == 0) {
+    } else if (!ps2_android_boot_wants_library()) {
+        /* 3. Fast single-disc auto-boot (preserves single-title UX) */
+        int n = ps2_android_library_get_entries(entries, PS2_LIBRARY_MAX_DISCS);
+        if (n == 1 && entries[0].supported) {
+            disc_buf[0] = 0;
+            iso_name[0] = 0;
+            int fd = ps2_android_open_library_disc_fd(entries[0].title_id, iso_name, sizeof iso_name,
+                                                      disc_buf, sizeof disc_buf);
+            const char *label = iso_name[0] ? iso_name : entries[0].display_name;
+            if (fd >= 0 || disc_buf[0]) {
+                ps2_android_set_setup_phase(PS2_SETUP_PROCESSING, 0.02f,
+                                            "Preparing guest executable from your disc image...",
+                                            label);
+                int open_rc = (fd >= 0) ? ps2_vfs_open_fd(fd, label) : ps2_vfs_open(disc_buf);
+                if (open_rc == 0 && cleanroom_try_boot(ga, err_buf, sizeof err_buf) == 0) {
+                    return NULL;
+                }
+                ps2_vfs_close();
+                ps2_android_set_setup_phase(PS2_SETUP_ERROR, 0.0f, err_buf, NULL);
+            }
+        } else if (n == 0) {
+            int saved_fd = ps2_android_open_saved_iso_fd(iso_name, sizeof iso_name);
+            if (saved_fd >= 0) {
+                ps2_android_set_setup_phase(PS2_SETUP_PROCESSING, 0.02f,
+                                            "Preparing guest executable from your disc image...",
+                                            iso_name);
+                if (ps2_vfs_open_fd(saved_fd, iso_name) == 0
+                    && cleanroom_try_boot(ga, err_buf, sizeof err_buf) == 0) {
                     return NULL;
                 }
                 ps2_vfs_close();
                 ps2_android_clear_saved_iso();
                 ps2_android_set_setup_phase(PS2_SETUP_ERROR, 0.0f, err_buf, NULL);
-            } else {
+            } else if (ps2_android_find_disc(disc_buf, sizeof disc_buf)) {
+                ps2_android_set_setup_phase(PS2_SETUP_PROCESSING, 0.02f,
+                                            "Preparing guest executable from your disc image...",
+                                            disc_buf);
+                if (ps2_vfs_open(disc_buf) == 0) {
+                    ps2_android_save_disc_path(disc_buf);
+                    if (cleanroom_try_boot(ga, err_buf, sizeof err_buf) == 0) {
+                        return NULL;
+                    }
+                    ps2_vfs_close();
+                    ps2_android_set_setup_phase(PS2_SETUP_ERROR, 0.0f, err_buf, NULL);
+                } else {
+                    ps2_vfs_close();
+                    ps2_android_set_setup_phase(
+                        PS2_SETUP_ERROR, 0.0f,
+                        "Found a disc path but failed to read ISO9660 or CHD disc image.", NULL);
+                }
+            }
+        }
+    }
+
+    /* 4. Wait for Library Launch, SAF Import, or Storage Rescan */
+    while (!ps2_exit_pending() && !ps2_vk_closed()) {
+        if (ps2_android_take_boot_request(req_title, sizeof req_title)) {
+            disc_buf[0] = 0;
+            iso_name[0] = 0;
+            int fd = ps2_android_open_library_disc_fd(req_title, iso_name, sizeof iso_name,
+                                                      disc_buf, sizeof disc_buf);
+            const char *label = iso_name[0] ? iso_name : (disc_buf[0] ? disc_buf : req_title);
+            if (fd >= 0 || disc_buf[0]) {
+                ps2_android_set_setup_phase(PS2_SETUP_PROCESSING, 0.02f,
+                                            "Preparing guest executable from your disc image...",
+                                            label);
                 ps2_vfs_close();
-                ps2_android_clear_saved_iso();
+                int open_rc = (fd >= 0) ? ps2_vfs_open_fd(fd, label) : ps2_vfs_open(disc_buf);
+                if (open_rc == 0 && cleanroom_try_boot(ga, err_buf, sizeof err_buf) == 0) {
+                    return NULL;
+                }
+                ps2_vfs_close();
+                ps2_android_clear_pending_boot_title();
+                ps2_android_set_setup_phase(PS2_SETUP_ERROR, 0.0f, err_buf, NULL);
+            } else {
+                ps2_android_clear_pending_boot_title();
                 ps2_android_set_setup_phase(
                     PS2_SETUP_ERROR, 0.0f,
-                    "Selected file is not a valid PS2 ISO9660 or CHD disc image.", NULL);
+                    "Could not open selected disc image. Re-scan folder or re-add the file.",
+                    req_title);
+            }
+        }
+
+        int picked_fd = ps2_android_take_picked_iso_fd(iso_name, sizeof iso_name);
+        if (picked_fd >= 0) {
+            if (ps2_android_library_count() <= 1 && !ps2_android_boot_wants_library()) {
+                ps2_android_set_setup_phase(PS2_SETUP_PROCESSING, 0.02f,
+                                            "Preparing guest executable from your disc image...",
+                                            iso_name);
+                ps2_vfs_close();
+                if (ps2_vfs_open_fd(picked_fd, iso_name) == 0) {
+                    if (cleanroom_try_boot(ga, err_buf, sizeof err_buf) == 0) {
+                        return NULL;
+                    }
+                    ps2_vfs_close();
+                    ps2_android_clear_saved_iso();
+                    ps2_android_set_setup_phase(PS2_SETUP_ERROR, 0.0f, err_buf, NULL);
+                } else {
+                    ps2_vfs_close();
+                    ps2_android_clear_saved_iso();
+                    ps2_android_set_setup_phase(
+                        PS2_SETUP_ERROR, 0.0f,
+                        "Selected file is not a valid PS2 ISO9660 or CHD disc image.", NULL);
+                }
+            } else {
+                /* Already in Library view: let user see the newly added disc card and press LAUNCH. */
+                close(picked_fd);
             }
         }
 
         if (ps2_android_take_rescan()) {
-            if (ps2_android_find_disc(disc_buf, sizeof disc_buf)
-                && ps2_vfs_open(disc_buf) == 0) {
-                ps2_android_save_disc_path(disc_buf);
-                ps2_android_set_setup_phase(PS2_SETUP_PROCESSING, 0.02f,
-                                            "Preparing guest executable from your disc image...",
-                                            disc_buf);
-                if (cleanroom_try_boot(ga, err_buf, sizeof err_buf) == 0) {
-                    return NULL;
+            ps2_android_rescan_folder();
+            ps2_android_scan_local_discs();
+            if (ps2_android_library_count() == 0) {
+                if (ps2_android_find_disc(disc_buf, sizeof disc_buf)
+                    && ps2_vfs_open(disc_buf) == 0) {
+                    ps2_android_save_disc_path(disc_buf);
+                    ps2_android_set_setup_phase(PS2_SETUP_PROCESSING, 0.02f,
+                                                "Preparing guest executable from your disc image...",
+                                                disc_buf);
+                    if (cleanroom_try_boot(ga, err_buf, sizeof err_buf) == 0) {
+                        return NULL;
+                    }
+                    ps2_vfs_close();
+                    ps2_android_set_setup_phase(PS2_SETUP_ERROR, 0.0f, err_buf, NULL);
+                } else {
+                    ps2_vfs_close();
+                    ps2_android_set_setup_phase(
+                        PS2_SETUP_ERROR, 0.0f,
+                        "No compatible USA NTSC-U (SLUS-20851 / SLUS-21346) ISO, CHD, or extracted disc found in storage.",
+                        NULL);
                 }
-                ps2_vfs_close();
-                ps2_android_set_setup_phase(PS2_SETUP_ERROR, 0.0f, err_buf, NULL);
             } else {
-                ps2_vfs_close();
-                ps2_android_set_setup_phase(
-                    PS2_SETUP_ERROR, 0.0f,
-                    "No compatible USA NTSC-U (SLUS-20851) ISO, CHD, or extracted disc found in storage.",
-                    NULL);
+                ps2_android_set_setup_phase(PS2_SETUP_IDLE, 0.0f, NULL, NULL);
             }
         }
         usleep(80000);
@@ -941,7 +1047,7 @@ int main(int argc, char **argv) {
         ga.budget = budget;
         ps2_android_set_setup_phase(
             PS2_SETUP_IDLE, 0.0f,
-            "Select your personal USA NTSC-U (SLUS-20851) PS2 ISO or CHD to begin.",
+            "Select your personal USA NTSC-U (SLUS-20851 / SLUS-21346) PS2 ISO or CHD to begin.",
             NULL);
         {
             pthread_t boot_th;
@@ -1049,7 +1155,7 @@ int main(int argc, char **argv) {
     ps2_cpu.r[4].ud[0] = 0;
     ps2_cpu.r[5].ud[0] = 0;
     ps2_cpu.r[31].ud[0] = 0;
-    ps2_cpu.cop0[12] = 0x70000000u;
+    ps2_cpu.cop0[12] = PS2_COP0_STATUS_BOOT;
 
     {
         pthread_t wd;

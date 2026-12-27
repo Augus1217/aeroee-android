@@ -20,6 +20,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.system.Os;
 import android.util.Log;
@@ -31,8 +32,12 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.File;
 import java.io.IOException;
+import java.util.Locale;
 
 import org.libsdl.app.SDLActivity;
 
@@ -42,9 +47,15 @@ public class AeroActivity extends SDLActivity {
     private static final int REQ_PICK_ISO = 4201;
     private static final int REQ_PICK_SAVE = 4202;
     private static final int REQ_EXPORT_SAVE = 4203;
+    private static final int REQ_PICK_FOLDER = 4204;
     private static final String PREFS_NAME = "aeroee_prefs";
+    private static final String LEGACY_PREFS_NAME = "ac5_prefs";
     private static final String KEY_ISO_URI = "iso_uri";
     private static final String KEY_ISO_NAME = "iso_name";
+    private static final String KEY_LIBRARY_JSON = "library_discs_json";
+    private static final String KEY_TREE_URI = "library_tree_uri";
+    private static final String KEY_OPEN_LIBRARY_ONCE = "open_library_once";
+    private static final String KEY_BOOT_TITLE_ONCE = "boot_title_once";
 
     private static volatile AeroActivity sInstance;
     private static volatile boolean sLaunchedByRecompLauncher = false;
@@ -58,6 +69,32 @@ public class AeroActivity extends SDLActivity {
     private static native void nativeOnSavePicked(int fd, String displayName);
     private static native void nativeOnSaveExportPicked(int fd, String displayName);
     private static native void nativeSetUpdateInfo(int status, String currentVersion, String latestTag, String releaseUrl);
+    private static native String nativeProbeDiscFd(int fd, String displayName);
+    private static native void nativeOnLibraryUpdated(String libraryJson, boolean scanning, String statusMsg);
+    private static native void nativeSetBootIntent(boolean openLibrary, String titleId, String discUri);
+
+    private static String safeProbeDiscFd(int fd, String displayName) {
+        try {
+            String rsp = nativeProbeDiscFd(fd, displayName);
+            return rsp != null ? rsp : "-1||";
+        } catch (UnsatisfiedLinkError e) {
+            return "-1||";
+        }
+    }
+
+    private static void safeOnLibraryUpdated(String json, boolean scanning, String statusMsg) {
+        try {
+            nativeOnLibraryUpdated(json != null ? json : "[]", scanning, statusMsg != null ? statusMsg : "");
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private static void safeSetBootIntent(boolean openLibrary, String titleId, String discUri) {
+        try {
+            nativeSetBootIntent(openLibrary, titleId != null ? titleId : "", discUri != null ? discUri : "");
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
 
     private static void safeSetUpdateInfo(int status, String currentVersion, String latestTag, String releaseUrl) {
         try {
@@ -213,6 +250,26 @@ public class AeroActivity extends SDLActivity {
             }
         }
         super.onCreate(savedInstanceState);
+        ensureLibraryMigrated();
+        SharedPreferences bootPrefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        boolean openLibOnce = bootPrefs.getBoolean(KEY_OPEN_LIBRARY_ONCE, false);
+        String bootTitleOnce = bootPrefs.getString(KEY_BOOT_TITLE_ONCE, "");
+        if (openLibOnce || (bootTitleOnce != null && !bootTitleOnce.isEmpty())) {
+            bootPrefs.edit()
+                     .remove(KEY_OPEN_LIBRARY_ONCE)
+                     .remove(KEY_BOOT_TITLE_ONCE)
+                     .apply();
+        }
+        boolean openLib = openLibOnce || (launchIntent != null && (
+            "1".equals(launchIntent.getStringExtra("OPEN_LIBRARY"))
+            || launchIntent.getBooleanExtra("OPEN_LIBRARY", false)));
+        String bootTitle = (bootTitleOnce != null && !bootTitleOnce.isEmpty())
+            ? bootTitleOnce
+            : (launchIntent != null ? launchIntent.getStringExtra("TITLE_ID") : null);
+        String discUri = launchIntent != null ? launchIntent.getStringExtra("DISC_URI") : null;
+        safeOnLibraryUpdated(getLibraryJson(), false, "");
+        safeSetBootIntent(openLib, bootTitle, discUri);
+
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             WindowManager.LayoutParams lp = getWindow().getAttributes();
@@ -376,7 +433,7 @@ public class AeroActivity extends SDLActivity {
     }
 
     private String queryDisplayName(Uri uri) {
-        if (uri == null) return "ac5.iso";
+        if (uri == null) return "disc.iso";
         try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
             if (c != null && c.moveToFirst()) {
                 int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
@@ -388,7 +445,372 @@ public class AeroActivity extends SDLActivity {
         } catch (Exception ignored) {
         }
         String last = uri.getLastPathSegment();
-        return (last != null && !last.isEmpty()) ? last : "ac5.iso";
+        return (last != null && !last.isEmpty()) ? last : "disc.iso";
+    }
+
+    private long queryFileSize(Uri uri) {
+        if (uri == null) return 0L;
+        try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.SIZE);
+                if (idx >= 0 && !c.isNull(idx)) {
+                    return Math.max(0L, c.getLong(idx));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return 0L;
+    }
+
+    private static boolean isDiscFileName(String name) {
+        if (name == null) return false;
+        String lower = name.toLowerCase(Locale.US);
+        return lower.endsWith(".iso") || lower.endsWith(".chd");
+    }
+
+    private JSONArray loadLibraryArray() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String raw = prefs.getString(KEY_LIBRARY_JSON, null);
+        if (raw == null || raw.isEmpty()) return new JSONArray();
+        try {
+            return new JSONArray(raw);
+        } catch (Exception e) {
+            return new JSONArray();
+        }
+    }
+
+    private void saveLibraryArray(JSONArray arr) {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        prefs.edit().putString(KEY_LIBRARY_JSON, arr.toString()).apply();
+    }
+
+    private void upsertLibraryEntry(String titleId, String uriStr, String displayName,
+                                    String format, long sizeBytes, boolean supported) {
+        synchronized (AeroActivity.class) {
+            JSONArray arr = loadLibraryArray();
+            JSONObject existing = null;
+            int existIdx = -1;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject obj = arr.optJSONObject(i);
+                if (obj != null && titleId.equals(obj.optString("title_id"))) {
+                    existing = obj;
+                    existIdx = i;
+                    break;
+                }
+            }
+            try {
+                long lastPlayed = 0L;
+                String verifiedSha = "";
+                if (existing != null) {
+                    lastPlayed = existing.optLong("last_played_ms", 0L);
+                    if (uriStr.equals(existing.optString("uri")) &&
+                        sizeBytes == existing.optLong("size_bytes", -1L)) {
+                        verifiedSha = existing.optString("verified_sha256", "");
+                    }
+                }
+                JSONObject rec = new JSONObject();
+                rec.put("title_id", titleId);
+                rec.put("uri", uriStr);
+                rec.put("display_name", displayName);
+                rec.put("format", format);
+                rec.put("size_bytes", sizeBytes);
+                rec.put("last_played_ms", lastPlayed);
+                rec.put("verified_sha256", verifiedSha);
+                rec.put("supported", supported);
+                if (existIdx >= 0) {
+                    arr.put(existIdx, rec);
+                } else {
+                    arr.put(rec);
+                }
+                saveLibraryArray(arr);
+            } catch (Exception e) {
+                Log.w(TAG, "Failed updating library entry: " + titleId, e);
+            }
+        }
+    }
+
+    private void ensureLibraryMigrated() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        if (prefs.contains(KEY_LIBRARY_JSON)) {
+            JSONArray cur = loadLibraryArray();
+            if (cur.length() > 0) return;
+        }
+        String uriStr = prefs.getString(KEY_ISO_URI, null);
+        String name = prefs.getString(KEY_ISO_NAME, null);
+        if (uriStr == null || uriStr.isEmpty()) {
+            SharedPreferences legacy = getSharedPreferences(LEGACY_PREFS_NAME, MODE_PRIVATE);
+            uriStr = legacy.getString(KEY_ISO_URI, null);
+            name = legacy.getString(KEY_ISO_NAME, null);
+            if (uriStr != null && !uriStr.isEmpty()) {
+                prefs.edit()
+                     .putString(KEY_ISO_URI, uriStr)
+                     .putString(KEY_ISO_NAME, name != null ? name : "disc.iso")
+                     .apply();
+            }
+        }
+        if (uriStr == null || uriStr.isEmpty()) return;
+        try {
+            Uri uri = Uri.parse(uriStr);
+            String disp = (name != null && !name.isEmpty()) ? name : queryDisplayName(uri);
+            long fsz = queryFileSize(uri);
+            ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r");
+            if (pfd != null) {
+                String probe = safeProbeDiscFd(pfd.detachFd(), disp);
+                String[] parts = probe.split("\\|", -1);
+                if (parts.length >= 3) {
+                    int rc = Integer.parseInt(parts[0]);
+                    String serial = parts[1];
+                    String fmt = parts[2].isEmpty() ? (disp.toLowerCase(Locale.US).endsWith(".chd") ? "CHD" : "ISO") : parts[2];
+                    if ((rc == 1 || rc == 2) && !serial.isEmpty()) {
+                        upsertLibraryEntry(serial, uriStr, disp, fmt, fsz, rc == 1);
+                        Log.i(TAG, "Migrated legacy disc URI -> library: " + serial + " (" + disp + ")");
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Legacy disc migration probe failed: " + uriStr, e);
+        }
+    }
+
+    private int scanDocumentDir(Uri treeUri, String parentDocId, int depth) {
+        if (depth > 1) return 0;
+        int added = 0;
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        String[] proj = new String[] {
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE
+        };
+        try (Cursor c = getContentResolver().query(childrenUri, proj, null, null, null)) {
+            if (c == null) return 0;
+            while (c.moveToNext()) {
+                String docId = c.getString(0);
+                String disp = c.getString(1);
+                String mime = c.getString(2);
+                long sz = c.isNull(3) ? 0L : Math.max(0L, c.getLong(3));
+                if (docId == null || disp == null) continue;
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    if (depth < 1) {
+                        added += scanDocumentDir(treeUri, docId, depth + 1);
+                    }
+                } else if (isDiscFileName(disp)) {
+                    Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                    try {
+                        ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(docUri, "r");
+                        if (pfd != null) {
+                            String probe = safeProbeDiscFd(pfd.detachFd(), disp);
+                            String[] parts = probe.split("\\|", -1);
+                            if (parts.length >= 3) {
+                                int rc = Integer.parseInt(parts[0]);
+                                String serial = parts[1];
+                                String fmt = parts[2].isEmpty()
+                                    ? (disp.toLowerCase(Locale.US).endsWith(".chd") ? "CHD" : "ISO")
+                                    : parts[2];
+                                if ((rc == 1 || rc == 2) && !serial.isEmpty()) {
+                                    upsertLibraryEntry(serial, docUri.toString(), disp, fmt, sz, rc == 1);
+                                    added++;
+                                }
+                            }
+                        }
+                    } catch (Exception e) {
+                        Log.w(TAG, "Failed probing folder disc: " + disp, e);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Folder scan failed for docId=" + parentDocId, e);
+        }
+        return added;
+    }
+
+    private void scanTreeUriAsync(final Uri treeUri) {
+        if (treeUri == null) return;
+        safeOnLibraryUpdated(getLibraryJson(), true, "Scanning selected folder for PS2 disc images...");
+        Thread worker = new Thread(() -> {
+            int found = 0;
+            try {
+                String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                found = scanDocumentDir(treeUri, rootDocId, 0);
+            } catch (Exception e) {
+                Log.w(TAG, "scanTreeUriAsync failed", e);
+            }
+            String msg = found > 0
+                ? ("Scan complete: registered " + found + " disc image" + (found == 1 ? "." : "s."))
+                : "No supported NTSC-U (SLUS-20851 / SLUS-21346 / SLUS-20152) ISO or CHD files found.";
+            safeOnLibraryUpdated(getLibraryJson(), false, msg);
+        }, "aeroee_saf_scan");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    @SuppressWarnings("deprecation")
+    public static void openFolderPicker() {
+        final AeroActivity act = sInstance;
+        if (act == null) return;
+        act.runOnUiThread(() -> {
+            try {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                act.startActivityForResult(intent, REQ_PICK_FOLDER);
+            } catch (Exception e) {
+                Log.e(TAG, "openFolderPicker failed", e);
+            }
+        });
+    }
+
+    public static void rescanSavedFolder() {
+        final AeroActivity act = sInstance;
+        if (act == null) return;
+        SharedPreferences prefs = act.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String treeStr = prefs.getString(KEY_TREE_URI, null);
+        if (treeStr != null && !treeStr.isEmpty()) {
+            act.scanTreeUriAsync(Uri.parse(treeStr));
+        }
+    }
+
+    public static String getLibraryJson() {
+        final AeroActivity act = sInstance;
+        if (act == null) return "[]";
+        SharedPreferences prefs = act.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String raw = prefs.getString(KEY_LIBRARY_JSON, "[]");
+        return raw != null ? raw : "[]";
+    }
+
+    public static int openLibraryDiscFd(String titleId) {
+        final AeroActivity act = sInstance;
+        if (act == null || titleId == null || titleId.isEmpty()) return -1;
+        synchronized (AeroActivity.class) {
+            JSONArray arr = act.loadLibraryArray();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject obj = arr.optJSONObject(i);
+                if (obj != null && titleId.equals(obj.optString("title_id"))) {
+                    String uriStr = obj.optString("uri", "");
+                    String disp = obj.optString("display_name", "disc.iso");
+                    if (uriStr.isEmpty()) return -1;
+                    try {
+                        Uri uri = Uri.parse(uriStr);
+                        ParcelFileDescriptor pfd = act.getContentResolver().openFileDescriptor(uri, "r");
+                        if (pfd != null) {
+                            obj.put("last_played_ms", System.currentTimeMillis());
+                            arr.put(i, obj);
+                            act.saveLibraryArray(arr);
+                            SharedPreferences prefs = act.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+                            prefs.edit()
+                                 .putString(KEY_ISO_URI, uriStr)
+                                 .putString(KEY_ISO_NAME, disp)
+                                 .apply();
+                            return pfd.detachFd();
+                        }
+                    } catch (Exception e) {
+                        Log.w(TAG, "Failed opening library disc URI for " + titleId, e);
+                    }
+                    break;
+                }
+            }
+        }
+        return -1;
+    }
+
+    public static String getLibraryDiscName(String titleId) {
+        final AeroActivity act = sInstance;
+        if (act == null || titleId == null || titleId.isEmpty()) return "disc.iso";
+        synchronized (AeroActivity.class) {
+            JSONArray arr = act.loadLibraryArray();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject obj = arr.optJSONObject(i);
+                if (obj != null && titleId.equals(obj.optString("title_id"))) {
+                    return obj.optString("display_name", "disc.iso");
+                }
+            }
+        }
+        return "disc.iso";
+    }
+
+    public static int openDirectUriFd(String uriStr) {
+        final AeroActivity act = sInstance;
+        if (act == null || uriStr == null || uriStr.isEmpty()) return -1;
+        try {
+            Uri uri = Uri.parse(uriStr);
+            ParcelFileDescriptor pfd = act.getContentResolver().openFileDescriptor(uri, "r");
+            if (pfd != null) return pfd.detachFd();
+        } catch (Exception e) {
+            Log.w(TAG, "Failed opening direct DISC_URI: " + uriStr, e);
+        }
+        return -1;
+    }
+
+    public static void removeLibraryDisc(String titleId) {
+        final AeroActivity act = sInstance;
+        if (act == null || titleId == null || titleId.isEmpty()) return;
+        synchronized (AeroActivity.class) {
+            JSONArray arr = act.loadLibraryArray();
+            JSONArray next = new JSONArray();
+            String removedUri = "";
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject obj = arr.optJSONObject(i);
+                if (obj == null) continue;
+                if (titleId.equals(obj.optString("title_id"))) {
+                    removedUri = obj.optString("uri", "");
+                } else {
+                    next.put(obj);
+                }
+            }
+            act.saveLibraryArray(next);
+            SharedPreferences prefs = act.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            if (!removedUri.isEmpty() && removedUri.equals(prefs.getString(KEY_ISO_URI, ""))) {
+                prefs.edit().remove(KEY_ISO_URI).remove(KEY_ISO_NAME).apply();
+            }
+            safeOnLibraryUpdated(next.toString(), false, "Removed " + titleId + " from library.");
+        }
+    }
+
+    public static void markDiscVerified(String titleId, String sha256Hex) {
+        final AeroActivity act = sInstance;
+        if (act == null || titleId == null || titleId.isEmpty() || sha256Hex == null || sha256Hex.isEmpty()) return;
+        synchronized (AeroActivity.class) {
+            JSONArray arr = act.loadLibraryArray();
+            boolean changed = false;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject obj = arr.optJSONObject(i);
+                if (obj != null && titleId.equals(obj.optString("title_id"))) {
+                    if (!sha256Hex.equals(obj.optString("verified_sha256", ""))) {
+                        try {
+                            obj.put("verified_sha256", sha256Hex);
+                            arr.put(i, obj);
+                            changed = true;
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    break;
+                }
+            }
+            if (changed) {
+                act.saveLibraryArray(arr);
+                safeOnLibraryUpdated(arr.toString(), false, "");
+            }
+        }
+    }
+
+    public static void relaunchApp(final boolean openLibrary, final String titleId) {
+        final AeroActivity act = sInstance;
+        if (act == null) return;
+        SharedPreferences prefs = act.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        prefs.edit()
+             .putBoolean(KEY_OPEN_LIBRARY_ONCE, openLibrary)
+             .putString(KEY_BOOT_TITLE_ONCE, titleId != null ? titleId : "")
+             .commit();
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            Intent restart = new Intent(act, AeroActivity.class);
+            restart.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+            if (openLibrary) restart.putExtra("OPEN_LIBRARY", "1");
+            if (titleId != null && !titleId.isEmpty()) restart.putExtra("TITLE_ID", titleId);
+            if (sLaunchedByRecompLauncher) restart.putExtra("RECOMPLAUNCHER", "1");
+            act.startActivity(restart);
+            act.finish();
+            Runtime.getRuntime().exit(0);
+        }, 150);
     }
 
     @SuppressWarnings("deprecation")
@@ -489,6 +911,18 @@ public class AeroActivity extends SDLActivity {
             return;
         }
 
+        if (requestCode == REQ_PICK_FOLDER) {
+            try {
+                getContentResolver().takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (SecurityException ignored) {
+            }
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            prefs.edit().putString(KEY_TREE_URI, uri.toString()).apply();
+            scanTreeUriAsync(uri);
+            return;
+        }
+
         if (requestCode != REQ_PICK_ISO) {
             return;
         }
@@ -498,19 +932,46 @@ public class AeroActivity extends SDLActivity {
         } catch (SecurityException ignored) {
         }
         String name = queryDisplayName(uri);
-        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        prefs.edit()
-             .putString(KEY_ISO_URI, uri.toString())
-             .putString(KEY_ISO_NAME, name)
-             .apply();
+        long fsz = queryFileSize(uri);
         try {
-            ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r");
-            if (pfd != null) {
-                int fd = pfd.detachFd();
-                nativeOnIsoPicked(fd, name);
+            ParcelFileDescriptor probePfd = getContentResolver().openFileDescriptor(uri, "r");
+            if (probePfd == null) {
+                safeOnLibraryUpdated(getLibraryJson(), false, "Could not open selected file.");
+                return;
+            }
+            String probe = safeProbeDiscFd(probePfd.detachFd(), name);
+            String[] parts = probe.split("\\|", -1);
+            int rc = parts.length >= 1 ? Integer.parseInt(parts[0]) : -1;
+            String serial = parts.length >= 2 ? parts[1] : "";
+            String fmt = (parts.length >= 3 && !parts[2].isEmpty())
+                ? parts[2]
+                : (name.toLowerCase(Locale.US).endsWith(".chd") ? "CHD" : "ISO");
+            if (rc == 1 || rc == 2) {
+                upsertLibraryEntry(serial, uri.toString(), name, fmt, fsz, rc == 1);
+                if (rc == 1) {
+                    SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+                    prefs.edit()
+                         .putString(KEY_ISO_URI, uri.toString())
+                         .putString(KEY_ISO_NAME, name)
+                         .apply();
+                }
+                safeOnLibraryUpdated(getLibraryJson(), false, "Added " + serial + " (" + name + ")");
+                if (rc == 1) {
+                    ParcelFileDescriptor bootPfd = getContentResolver().openFileDescriptor(uri, "r");
+                    if (bootPfd != null) {
+                        nativeOnIsoPicked(bootPfd.detachFd(), name);
+                    }
+                }
+            } else if (rc == 0) {
+                safeOnLibraryUpdated(getLibraryJson(), false,
+                    "Unsupported disc (" + serial + "). Only USA NTSC-U SLUS-20851 / SLUS-21346 are playable.");
+            } else {
+                safeOnLibraryUpdated(getLibraryJson(), false,
+                    "Selected file is not a valid PS2 ISO9660 or CHD disc image.");
             }
         } catch (Exception e) {
             Log.e(TAG, "Failed opening picked ISO URI: " + uri, e);
+            safeOnLibraryUpdated(getLibraryJson(), false, "Failed reading selected disc image.");
         }
     }
 

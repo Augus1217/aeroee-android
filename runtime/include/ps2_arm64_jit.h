@@ -46,7 +46,7 @@ typedef struct ps2_jit_prof_t {
 } ps2_jit_prof_t;
 
 int  ps2_arm64_jit_init(const char *cache_dir, u32 text_lo, u32 text_hi,
-                        const u8 elf_sha256[32],
+                        const u8 elf_sha256[32], u32 version_salt,
                         const ps2_cleanroom_binding *overrides, unsigned n_overrides,
                         const ps2_cleanroom_binding *hooks, unsigned n_hooks);
 int  ps2_arm64_jit_is_active(void);

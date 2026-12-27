@@ -27,6 +27,9 @@
 #ifdef __ANDROID__
 #include "ps2_cam_touch.h"
 #include "ps2_gyro.h"
+#ifdef PS2_CLEANROOM
+#include "ps2_title_profile.h"
+#endif
 #include <sys/stat.h>
 #endif
 
@@ -58,19 +61,66 @@ struct MobileTheme {
     float border_size    = 1.5f;
     float bg_alpha       = 0.95f;
     float backdrop_alpha = 0.58f;
+    bool  custom_colors  = false;
 
-    ImVec4 col_bg         = ImVec4(0.043f, 0.071f, 0.086f, 0.95f); /* #0B1216F2 */
-    ImVec4 col_sidebar    = ImVec4(0.027f, 0.047f, 0.063f, 0.98f); /* #070C10FA */
-    ImVec4 col_card       = ImVec4(0.075f, 0.122f, 0.145f, 1.00f); /* #131F25FF */
-    ImVec4 col_card_hover = ImVec4(0.110f, 0.180f, 0.212f, 1.00f); /* #1C2E36FF */
-    ImVec4 col_accent     = ImVec4(0.243f, 0.910f, 0.565f, 1.00f); /* #3EE890FF */
-    ImVec4 col_accent_dim = ImVec4(0.102f, 0.353f, 0.224f, 1.00f); /* #1A5A39FF */
-    ImVec4 col_border     = ImVec4(0.169f, 0.400f, 0.282f, 0.66f); /* #2B6648A8 */
-    ImVec4 col_text       = ImVec4(0.925f, 0.969f, 0.945f, 1.00f); /* #ECF7F1FF */
-    ImVec4 col_text_dim   = ImVec4(0.545f, 0.659f, 0.612f, 1.00f); /* #8BA89CFF */
-    ImVec4 col_warn       = ImVec4(1.000f, 0.722f, 0.302f, 1.00f); /* #FFB84DFF */
+    /* Default initialized to neutral slate; auto-switched per active disc title unless custom_colors = 1. */
+    ImVec4 col_bg         = ImVec4(0.051f, 0.063f, 0.078f, 0.95f); /* #0D1014F2 */
+    ImVec4 col_sidebar    = ImVec4(0.031f, 0.039f, 0.051f, 0.98f); /* #080A0DFA */
+    ImVec4 col_card       = ImVec4(0.082f, 0.102f, 0.125f, 1.00f); /* #151A20FF */
+    ImVec4 col_card_hover = ImVec4(0.118f, 0.149f, 0.180f, 1.00f); /* #1E262EFF */
+    ImVec4 col_accent     = ImVec4(0.957f, 0.784f, 0.200f, 1.00f); /* #F4C833FF */
+    ImVec4 col_accent_dim = ImVec4(0.165f, 0.204f, 0.259f, 1.00f); /* #2A3442FF */
+    ImVec4 col_border     = ImVec4(0.290f, 0.353f, 0.431f, 0.66f); /* #4A5A6EA8 */
+    ImVec4 col_text       = ImVec4(0.949f, 0.961f, 0.973f, 1.00f); /* #F2F5F8FF */
+    ImVec4 col_text_dim   = ImVec4(0.561f, 0.612f, 0.667f, 1.00f); /* #8F9CAAFF */
+    ImVec4 col_warn       = ImVec4(1.000f, 0.600f, 0.200f, 1.00f); /* #FF9933FF */
     ImVec4 col_danger     = ImVec4(0.788f, 0.267f, 0.267f, 1.00f); /* #C94444FF */
 };
+
+void apply_palette_for_theme(MobileTheme &t, int theme_id) {
+    if (theme_id == PS2_UI_THEME_GREEN) {
+        /* SLUS-20851: Tactical Emerald Green */
+        t.col_bg         = ImVec4(0.043f, 0.071f, 0.086f, 0.95f); /* #0B1216F2 */
+        t.col_sidebar    = ImVec4(0.027f, 0.047f, 0.063f, 0.98f); /* #070C10FA */
+        t.col_card       = ImVec4(0.075f, 0.122f, 0.145f, 1.00f); /* #131F25FF */
+        t.col_card_hover = ImVec4(0.110f, 0.180f, 0.212f, 1.00f); /* #1C2E36FF */
+        t.col_accent     = ImVec4(0.243f, 0.910f, 0.565f, 1.00f); /* #3EE890FF */
+        t.col_accent_dim = ImVec4(0.102f, 0.353f, 0.224f, 1.00f); /* #1A5A39FF */
+        t.col_border     = ImVec4(0.169f, 0.400f, 0.282f, 0.66f); /* #2B6648A8 */
+        t.col_text       = ImVec4(0.925f, 0.969f, 0.945f, 1.00f); /* #ECF7F1FF */
+        t.col_text_dim   = ImVec4(0.545f, 0.659f, 0.612f, 1.00f); /* #8BA89CFF */
+        t.col_warn       = ImVec4(1.000f, 0.722f, 0.302f, 1.00f); /* #FFB84DFF */
+        t.col_danger     = ImVec4(0.788f, 0.267f, 0.267f, 1.00f); /* #C94444FF */
+    } else if (theme_id == PS2_UI_THEME_YELLOW) {
+        /* SLUS-21346: Tactical Yellow / Amber */
+        t.col_bg         = ImVec4(0.055f, 0.047f, 0.031f, 0.95f); /* #0E0C08F2 */
+        t.col_sidebar    = ImVec4(0.035f, 0.031f, 0.020f, 0.98f); /* #090805FA */
+        t.col_card       = ImVec4(0.106f, 0.090f, 0.055f, 1.00f); /* #1B170EFF */
+        t.col_card_hover = ImVec4(0.165f, 0.141f, 0.078f, 1.00f); /* #2A2414FF */
+        t.col_accent     = ImVec4(0.957f, 0.784f, 0.200f, 1.00f); /* #F4C833FF */
+        t.col_accent_dim = ImVec4(0.314f, 0.247f, 0.059f, 1.00f); /* #503F0FFF */
+        t.col_border     = ImVec4(0.478f, 0.380f, 0.114f, 0.68f); /* #7A611DAE */
+        t.col_text       = ImVec4(0.973f, 0.953f, 0.894f, 1.00f); /* #F8F3E4FF */
+        t.col_text_dim   = ImVec4(0.667f, 0.627f, 0.514f, 1.00f); /* #AAA083FF */
+        t.col_warn       = ImVec4(1.000f, 0.600f, 0.200f, 1.00f); /* #FF9933FF */
+        t.col_danger     = ImVec4(0.788f, 0.267f, 0.267f, 1.00f); /* #C94444FF */
+    } else {
+        /* Neutral dark slate (Disc Library / Setup when no title is selected) */
+        t.col_bg         = ImVec4(0.051f, 0.063f, 0.078f, 0.95f); /* #0D1014F2 */
+        t.col_sidebar    = ImVec4(0.031f, 0.039f, 0.051f, 0.98f); /* #080A0DFA */
+        t.col_card       = ImVec4(0.082f, 0.102f, 0.125f, 1.00f); /* #151A20FF */
+        t.col_card_hover = ImVec4(0.118f, 0.149f, 0.180f, 1.00f); /* #1E262EFF */
+        t.col_accent     = ImVec4(0.902f, 0.929f, 0.961f, 1.00f); /* #E6EDF5FF */
+        t.col_accent_dim = ImVec4(0.165f, 0.204f, 0.259f, 1.00f); /* #2A3442FF */
+        t.col_border     = ImVec4(0.290f, 0.353f, 0.431f, 0.66f); /* #4A5A6EA8 */
+        t.col_text       = ImVec4(0.949f, 0.961f, 0.973f, 1.00f); /* #F2F5F8FF */
+        t.col_text_dim   = ImVec4(0.561f, 0.612f, 0.667f, 1.00f); /* #8F9CAAFF */
+        t.col_warn       = ImVec4(1.000f, 0.600f, 0.200f, 1.00f); /* #FF9933FF */
+        t.col_danger     = ImVec4(0.788f, 0.267f, 0.267f, 1.00f); /* #C94444FF */
+    }
+}
+
+int g_style_last_theme_id = -1;
 
 struct UiFileStamp {
     time_t sec = 0;
@@ -86,6 +136,42 @@ struct SimViewport {
 MobileTheme g_theme;
 constexpr int kMobileTabCount = 6;
 int g_mobile_tab = 0;
+
+bool has_cap_hud() {
+#ifdef PS2_CLEANROOM
+    return ps2_android_has_title_cap(PS2_TITLE_CAP_RN_HUD_LAYOUT) != 0;
+#else
+    return true;
+#endif
+}
+
+bool has_cap_aspect() {
+#ifdef PS2_CLEANROOM
+    return ps2_android_has_title_cap(PS2_TITLE_CAP_ASPECT_HOOKS) != 0;
+#else
+    return true;
+#endif
+}
+
+bool has_cap_cam_touch() {
+#ifdef PS2_CLEANROOM
+    return ps2_android_has_title_cap(PS2_TITLE_CAP_CAM_TOUCH) != 0;
+#else
+    return true;
+#endif
+}
+
+bool has_cap_menu_touch() {
+#ifdef PS2_CLEANROOM
+    return ps2_android_has_title_cap(PS2_TITLE_CAP_MENU_TOUCH) != 0;
+#else
+    return true;
+#endif
+}
+
+int visible_tab_count() {
+    return has_cap_cam_touch() ? kMobileTabCount : (kMobileTabCount - 1);
+}
 int g_theme_reload_count = 0;
 UiFileStamp g_theme_stamp;
 UiFileStamp g_settings_stamp;
@@ -178,8 +264,11 @@ void write_default_theme_file(const char *path) {
     format_hex_rgba(t.col_danger,     c_dng,  sizeof(c_dng));
 
     std::fprintf(f,
-        "# AC5 Android Port - Live UI Theme & Layout Config\n"
+        "# AeroEE - Live UI Theme & Layout Config\n"
+        "# Set custom_colors = 1 to override automatic per-title themes (SLUS-20851 Green / SLUS-21346 Yellow).\n"
         "# Edit and adb push to reload immediately while Settings menu is open.\n\n"
+        "theme_version  = 3\n"
+        "custom_colors  = %d\n"
         "window_w_pct   = %.3f\n"
         "window_h_pct   = %.3f\n"
         "sidebar_w      = %.1f\n"
@@ -212,6 +301,7 @@ void write_default_theme_file(const char *path) {
         "col_text_dim   = %s\n"
         "col_warn       = %s\n"
         "col_danger     = %s\n",
+        t.custom_colors ? 1 : 0,
         (double)t.window_w_pct, (double)t.window_h_pct,
         (double)t.sidebar_w, (double)t.header_h, (double)t.nav_btn_h, (double)t.ctrl_h,
         (double)t.font_scale, (double)t.ui_density,
@@ -229,6 +319,7 @@ bool load_theme_file(const char *path) {
     FILE *f = std::fopen(path, "r");
     if (!f) return false;
     MobileTheme t;
+    int theme_ver = 1;
     char line[256];
     while (std::fgets(line, sizeof(line), f)) {
         char *semi = std::strchr(line, ';');
@@ -248,7 +339,9 @@ bool load_theme_file(const char *path) {
             }
         }
         auto fv = [&]() { return std::strtof(val, nullptr); };
-        if      (std::strcmp(key, "window_w_pct") == 0)   t.window_w_pct   = std::clamp(fv(), 0.45f, 0.99f);
+        if      (std::strcmp(key, "theme_version") == 0)  theme_ver        = std::atoi(val);
+        else if (std::strcmp(key, "custom_colors") == 0)  t.custom_colors  = (std::atoi(val) != 0);
+        else if (std::strcmp(key, "window_w_pct") == 0)   t.window_w_pct   = std::clamp(fv(), 0.45f, 0.99f);
         else if (std::strcmp(key, "window_h_pct") == 0)   t.window_h_pct   = std::clamp(fv(), 0.45f, 0.99f);
         else if (std::strcmp(key, "sidebar_w") == 0)      t.sidebar_w      = std::clamp(fv(), 90.0f, 360.0f);
         else if (std::strcmp(key, "header_h") == 0)       t.header_h       = std::clamp(fv(), 32.0f, 110.0f);
@@ -282,7 +375,19 @@ bool load_theme_file(const char *path) {
         else if (std::strcmp(key, "col_danger") == 0)     parse_hex_rgba(val, &t.col_danger);
     }
     std::fclose(f);
+    bool migrated = false;
+    if (theme_ver < 3) {
+        t.custom_colors = false;
+        migrated = true;
+    }
+    if (!t.custom_colors) {
+        apply_palette_for_theme(t, ps2_ui_mobile_active_theme_id());
+    }
     g_theme = t;
+    if (migrated) {
+        write_default_theme_file(path);
+        ps2_log("ui: migrated ui_theme.ini to theme_version 3 (per-title auto theme)");
+    }
     return true;
 }
 
@@ -344,10 +449,12 @@ void mobile_tab_quick(const ps2_ui_viewport &vp) {
     ps2_ui_shared_internal_res_control();
     ImGui::Spacing();
 
-    bool dyn_aspect = ps2_cfg.aspect == PS2_ASPECT_DYNAMIC;
-    if (ImGui::Checkbox("Dynamic Aspect [Experimental]", &dyn_aspect)) {
-        ps2_cfg.aspect = dyn_aspect ? PS2_ASPECT_DYNAMIC : PS2_ASPECT_4_3;
-        ps2_ui_shared_changed(0);
+    if (has_cap_aspect()) {
+        bool dyn_aspect = ps2_cfg.aspect == PS2_ASPECT_DYNAMIC;
+        if (ImGui::Checkbox("Dynamic Aspect [Experimental]", &dyn_aspect)) {
+            ps2_cfg.aspect = dyn_aspect ? PS2_ASPECT_DYNAMIC : PS2_ASPECT_4_3;
+            ps2_ui_shared_changed(0);
+        }
     }
     bool fps = ps2_cfg.show_fps != 0;
     if (ImGui::Checkbox("Show FPS Counter", &fps)) {
@@ -435,7 +542,7 @@ void mobile_tab_quick(const ps2_ui_viewport &vp) {
                         char lbl[160];
                         std::snprintf(lbl, sizeof(lbl), "%s%s",
                                       g_slot_dirs[i].dir_name,
-                                      g_slot_dirs[i].is_ac5_ntscu ? " [AC5 NTSC-U]" : "");
+                                      g_slot_dirs[i].is_ac5_ntscu ? " [NTSC-U]" : "");
                         if (ImGui::Selectable(lbl, sel)) g_export_sel = i;
                         if (sel) ImGui::SetItemDefaultFocus();
                     }
@@ -571,7 +678,7 @@ void mobile_tab_quick(const ps2_ui_viewport &vp) {
                 if (chosen.region_mismatch) {
                     ImGui::Spacing();
                     ImGui::TextColored(g_theme.col_warn,
-                        "Region mismatch: this runtime expects USA NTSC-U (BASLUS-20851). Importing a PAL/JP save will not be detected.");
+                        "Region mismatch: this runtime expects USA NTSC-U (BASLUS-20851 / BASLUS-21346). Importing a PAL/JP save will not be detected.");
                 }
                 if (chosen.will_overwrite) {
                     ImGui::Spacing();
@@ -691,6 +798,38 @@ void mobile_tab_quick(const ps2_ui_viewport &vp) {
     }
 
     ImGui::Spacing();
+    if (!ps2_android_waiting_for_disc()) {
+        float sw_w = std::min(ImGui::GetContentRegionAvail().x, 280.0f * dpi);
+        ImGui::PushStyleColor(ImGuiCol_Button, g_theme.col_accent_dim);
+        ImGui::PushStyleColor(ImGuiCol_Border, g_theme.col_accent);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.5f * dpi);
+        if (ImGui::Button("Switch Title (Disc Library)", ImVec2(sw_w, btn_h))) {
+            ImGui::OpenPopup("Switch Title?");
+        }
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor(2);
+        ImGui::Spacing();
+    }
+
+    ImGui::SetNextWindowPos(vp_ctr, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Switch Title?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted("Save Memory Card Slot 1 (card0.ps2mc) and return to the Disc Library?");
+        ImGui::Spacing();
+        float mbw = std::min(160.0f * dpi, vp.w * 0.38f);
+        ImGui::PushStyleColor(ImGuiCol_Button, g_theme.col_accent);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.06f, 0.05f, 0.02f, 1.0f));
+        if (ImGui::Button("Switch Title", ImVec2(mbw, btn_h))) {
+            ImGui::CloseCurrentPopup();
+            ps2_android_switch_to_library();
+        }
+        ImGui::PopStyleColor(2);
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(mbw * 0.78f, btn_h))) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
     float quit_w = std::min(ImGui::GetContentRegionAvail().x, 280.0f * dpi);
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(g_theme.col_danger.x * 0.72f,
                                                   g_theme.col_danger.y * 0.72f,
@@ -722,11 +861,12 @@ void mobile_tab_quick(const ps2_ui_viewport &vp) {
 }
 
 void mobile_tab_display() {
-    mobile_section("SCREEN & ASPECT [EXPERIMENTAL]");
-    ps2_ui_shared_aspect_controls();
+    if (has_cap_aspect()) {
+        mobile_section("SCREEN & ASPECT [EXPERIMENTAL]");
+        ps2_ui_shared_aspect_controls();
 
-    /* Live HUD Element Positioner */
-    if (ps2_cfg.aspect != PS2_ASPECT_4_3) {
+        /* Live HUD Element Positioner */
+        if (has_cap_hud() && ps2_cfg.aspect != PS2_ASPECT_4_3) {
         static bool g_hud_panel_open = false;
         static int  g_hud_sel = 0;
         const float dpi = ps2_ui_g_dpi > 0.5f ? ps2_ui_g_dpi : 1.0f;
@@ -857,6 +997,9 @@ void mobile_tab_display() {
         } else {
             mobile_hint("Applies only in active flight (3D HUD markers stay aligned). Menus, Hangar, and cutscenes remain original framing.");
         }
+    }
+    } else {
+        mobile_section("SCREEN SCALING");
     }
 
     bool is = ps2_cfg.integer_scale != 0;
@@ -1033,29 +1176,33 @@ void mobile_tab_touch(const ps2_ui_viewport &vp) {
     }
 
     mobile_section("CAMERA LOOK (RIGHT STICK)");
-    bool dual_ctrl = ps2_touch_dual_control_mode() != 0;
-    if (ImGui::Checkbox("Dual Control Mode [Experimental]", &dual_ctrl)) {
-        ps2_touch_set_dual_control_mode(dual_ctrl ? 1 : 0);
+    bool cam_touch_ok = has_cap_cam_touch();
+    bool dual_ctrl = false;
+    if (cam_touch_ok) {
+        dual_ctrl = ps2_touch_dual_control_mode() != 0;
+        if (ImGui::Checkbox("Dual Control Mode [Experimental]", &dual_ctrl)) {
+            ps2_touch_set_dual_control_mode(dual_ctrl ? 1 : 0);
+        }
+        mobile_hint("Keeps Native 360° Touch Look active in flight while a physical or telescopic gamepad hides virtual touch buttons. Switch freely between thumb swipe and physical Right Analog Stick.");
     }
-    mobile_hint("Keeps Native 360° Touch Look active in flight while a physical or telescopic gamepad hides virtual touch buttons. Switch freely between thumb swipe and physical Right Analog Stick.");
 
-    static const char *const RSTICK_MODES[] = {
+    const char *const rstick_modes[2] = {
         "Virtual Analog Stick",
-        "Native Touch Look (Swipe Screen)"
+        cam_touch_ok ? "Native Touch Look (Swipe Screen)" : "Touch Drag (Virtual Right Stick)"
     };
 #ifdef __ANDROID__
-    bool gyro_on = (ps2_cfg.gyro_mode != PS2_GYRO_MODE_OFF);
+    bool gyro_on = cam_touch_ok && (ps2_cfg.gyro_mode != PS2_GYRO_MODE_OFF);
 #else
     bool gyro_on = false;
 #endif
     int rs_mode = gyro_on ? PS2_TRSTICK_TOUCH_DRAG : ps2_touch_rstick_mode();
     ImGui::TextUnformatted("Right Stick Mode");
     ImGui::SetNextItemWidth(-FLT_MIN);
-    if (ImGui::BeginCombo("##rstick_mode", RSTICK_MODES[rs_mode])) {
+    if (ImGui::BeginCombo("##rstick_mode", rstick_modes[rs_mode])) {
         for (int i = 0; i < 2; i++) {
             bool dis = (gyro_on && i == PS2_TRSTICK_VIRTUAL);
             if (dis) ImGui::BeginDisabled(true);
-            const char *lbl = dis ? "Virtual Analog Stick (Disabled while Gyro is On)" : RSTICK_MODES[i];
+            const char *lbl = dis ? "Virtual Analog Stick (Disabled while Gyro is On)" : rstick_modes[i];
             if (ImGui::Selectable(lbl, rs_mode == i)) {
                 ps2_touch_set_rstick_mode(i);
                 rs_mode = ps2_touch_rstick_mode();
@@ -1069,7 +1216,9 @@ void mobile_tab_touch(const ps2_ui_viewport &vp) {
     }
     if (rs_mode == PS2_TRSTICK_TOUCH_DRAG || dual_ctrl) {
         if (rs_mode == PS2_TRSTICK_TOUCH_DRAG) {
-            mobile_hint("Direct 360° native camera look with zero analog deadzone. Swipe on the open screen to look around; switch to Virtual Analog Stick if preferred.");
+            mobile_hint(cam_touch_ok
+                ? "Direct 360° native camera look with zero analog deadzone. Swipe on the open screen to look around; switch to Virtual Analog Stick if preferred."
+                : "Swipe on the open screen to deflect the virtual Right Stick; switch to Virtual Analog Stick if preferred.");
             static const char *const CAM_ZONES[] = {
                 "Right Side (55%, Recommended)",
                 "Full Open Screen"
@@ -1087,9 +1236,11 @@ void mobile_tab_touch(const ps2_ui_viewport &vp) {
         if (ImGui::SliderFloat("##cam_sens", &cam_sens, 0.30f, 2.50f, "%.2fx")) {
             ps2_touch_set_cam_sensitivity(cam_sens);
         }
-        bool auto_rec = ps2_touch_cam_auto_recenter() != 0;
-        if (ImGui::Checkbox("Auto-Recenter Camera on Release", &auto_rec)) {
-            ps2_touch_set_cam_auto_recenter(auto_rec ? 1 : 0);
+        if (cam_touch_ok) {
+            bool auto_rec = ps2_touch_cam_auto_recenter() != 0;
+            if (ImGui::Checkbox("Auto-Recenter Camera on Release", &auto_rec)) {
+                ps2_touch_set_cam_auto_recenter(auto_rec ? 1 : 0);
+            }
         }
         bool inv_x = ps2_touch_cam_invert_x() != 0;
         if (ImGui::Checkbox("Invert Horizontal Look", &inv_x)) {
@@ -1105,12 +1256,14 @@ void mobile_tab_touch(const ps2_ui_viewport &vp) {
         }
     }
 
-    mobile_section("TITLE SCREEN & FMV");
-    bool title_tap = ps2_touch_title_prompt_tap() != 0;
-    if (ImGui::Checkbox("Replace Title Prompt (TAP SCREEN TO START)", &title_tap)) {
-        ps2_touch_set_title_prompt_tap(title_tap ? 1 : 0);
+    if (has_cap_menu_touch()) {
+        mobile_section("TITLE SCREEN & FMV");
+        bool title_tap = ps2_touch_title_prompt_tap() != 0;
+        if (ImGui::Checkbox("Replace Title Prompt (TAP SCREEN TO START)", &title_tap)) {
+            ps2_touch_set_title_prompt_tap(title_tap ? 1 : 0);
+        }
+        mobile_hint("Matches classic serif styling in touch mode. Uncheck to show the original [ PRESS START BUTTON ] graphic; tapping the screen still starts the game and skips FMVs.");
     }
-    mobile_hint("Matches AC5 serif styling in touch mode. Uncheck to show the original [ PRESS START BUTTON ] graphic; tapping the screen still starts the game and skips FMVs.");
 
     mobile_section("LAYOUT STATUS & HOT-PATCH");
     ps2_touch_validation val;
@@ -1180,12 +1333,14 @@ void mobile_tab_gamepad(const ps2_ui_viewport &vp) {
         ps2_ui_shared_changed(0);
     }
 
-    bool sq_cycle = ps2_cfg.square_map_cycle != 0;
-    if (ImGui::Checkbox("4-Mode Map Cycle on Square (0% / 33% / 66% / 100%)", &sq_cycle)) {
-        ps2_cfg.square_map_cycle = sq_cycle ? 1 : 0;
-        ps2_ui_shared_changed(0);
+    if (has_cap_cam_touch()) {
+        bool sq_cycle = ps2_cfg.square_map_cycle != 0;
+        if (ImGui::Checkbox("4-Mode Map Cycle on Square (0% / 33% / 66% / 100%)", &sq_cycle)) {
+            ps2_cfg.square_map_cycle = sq_cycle ? 1 : 0;
+            ps2_ui_shared_changed(0);
+        }
+        mobile_hint("Replaces PS2 analog pressure-sensitive Square hold with 4 native tap-to-cycle radar/map modes for modern controllers and touch controls.");
     }
-    mobile_hint("Replaces PS2 analog pressure-sensitive Square hold with 4 native tap-to-cycle radar/map modes for modern controllers and touch controls.");
 
     mobile_section("ANALOG STICKS & TRIGGERS");
     static const char *const INVERT[] = {
@@ -1588,11 +1743,19 @@ void ps2_ui_mobile_apply_style(const ps2_ui_viewport *vp_in) {
     g_style_last_w = vp.w;
     g_style_last_h = vp.h;
     g_style_last_dpi = dpi;
+    g_style_last_theme_id = ps2_ui_mobile_active_theme_id();
 }
 
 void ps2_ui_mobile_sync_style(const ps2_ui_viewport *vp) {
     if (!vp) return;
-    if (std::fabs(vp->w - g_style_last_w) > 1.0f ||
+    int tid = ps2_ui_mobile_active_theme_id();
+    bool theme_changed = (!g_theme.custom_colors && tid != g_style_last_theme_id);
+    if (theme_changed) {
+        apply_palette_for_theme(g_theme, tid);
+        ps2_log("ui: switched theme -> %s", ps2_ui_mobile_active_theme_name());
+    }
+    if (theme_changed ||
+        std::fabs(vp->w - g_style_last_w) > 1.0f ||
         std::fabs(vp->h - g_style_last_h) > 1.0f ||
         std::fabs(vp->dpi - g_style_last_dpi) > 0.02f) {
         ps2_ui_mobile_apply_style(vp);
@@ -1622,7 +1785,7 @@ int ps2_ui_mobile_exec_command(const char *raw_line) {
         ps2_ui_set_visible(!ps2_ui_visible());
     } else if (std::strncmp(cmd, "menu tab ", 9) == 0) {
         int tab = std::atoi(cmd + 9);
-        g_mobile_tab = std::clamp(tab, 0, kMobileTabCount - 1);
+        g_mobile_tab = std::clamp(tab, 0, visible_tab_count() - 1);
         ps2_ui_set_visible(1);
     } else if (std::strcmp(cmd, "touch on") == 0) {
         ps2_touch_set_enabled(1);
@@ -1724,29 +1887,57 @@ void ps2_ui_mobile_draw_menu(const ps2_ui_viewport *vp_ptr) {
         ImGui::TextColored(t.col_text, "AEROEE");
         ImGui::SameLine();
         ImGui::TextColored(t.col_accent, "SETTINGS");
+        char active_ser[24] = "";
+        ps2_android_get_active_or_pending_serial(active_ser, sizeof(active_ser));
         if (vp.dp_w >= 430.0f) {
-            ImGui::TextDisabled("%.0f FPS  |  %ux (%ux%u)",
-                                (double)io.Framerate, ri.scale,
-                                ri.guest_w * ri.scale, ri.guest_h * ri.scale);
+            if (active_ser[0]) {
+                ImGui::TextDisabled("%s  |  %.0f FPS  |  %ux (%ux%u)",
+                                    active_ser, (double)io.Framerate, ri.scale,
+                                    ri.guest_w * ri.scale, ri.guest_h * ri.scale);
+            } else {
+                ImGui::TextDisabled("%.0f FPS  |  %ux (%ux%u)",
+                                    (double)io.Framerate, ri.scale,
+                                    ri.guest_w * ri.scale, ri.guest_h * ri.scale);
+            }
         } else {
-            ImGui::TextDisabled("%.0f FPS  |  %ux", (double)io.Framerate, ri.scale);
+            if (active_ser[0]) {
+                ImGui::TextDisabled("%s  |  %.0f FPS  |  %ux", active_ser, (double)io.Framerate, ri.scale);
+            } else {
+                ImGui::TextDisabled("%.0f FPS  |  %ux", (double)io.Framerate, ri.scale);
+            }
         }
         ImGui::EndGroup();
 
         ps2_update_info hdr_uinfo;
         ps2_android_get_update_info(&hdr_uinfo);
         bool show_hdr_upd = !ps2_android_is_recomp_launcher() && (hdr_uinfo.status == PS2_UPDATE_AVAILABLE);
+        bool show_hdr_lib = !ps2_android_waiting_for_disc() && (vp.dp_w >= 520.0f);
         float close_x = ImGui::GetContentRegionMax().x - close_w;
+        float next_x = close_x;
         if (show_hdr_upd) {
             float upd_w = std::min(116.0f * dpi, win_w * 0.25f);
-            float upd_x = close_x - upd_w - ImGui::GetStyle().ItemSpacing.x;
-            ImGui::SameLine(upd_x);
+            next_x = next_x - upd_w - ImGui::GetStyle().ItemSpacing.x;
+            ImGui::SameLine(next_x);
             ImGui::PushStyleColor(ImGuiCol_Button, t.col_accent_dim);
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, t.col_card_hover);
             ImGui::PushStyleColor(ImGuiCol_Border, t.col_accent);
             ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.5f * dpi);
             if (ImGui::Button("UPDATE", ImVec2(upd_w, btn_h))) {
                 ps2_android_open_update_url();
+            }
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor(3);
+        }
+        if (show_hdr_lib) {
+            float lib_w = std::min(144.0f * dpi, win_w * 0.28f);
+            next_x = next_x - lib_w - ImGui::GetStyle().ItemSpacing.x;
+            ImGui::SameLine(next_x);
+            ImGui::PushStyleColor(ImGuiCol_Button, t.col_accent_dim);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, t.col_card_hover);
+            ImGui::PushStyleColor(ImGuiCol_Border, t.col_accent);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.5f * dpi);
+            if (ImGui::Button("DISC LIBRARY", ImVec2(lib_w, btn_h))) {
+                ImGui::OpenPopup("Switch Title?##hdr");
             }
             ImGui::PopStyleVar();
             ImGui::PopStyleColor(3);
@@ -1761,6 +1952,26 @@ void ps2_ui_mobile_draw_menu(const ps2_ui_viewport *vp_ptr) {
         }
         ImGui::PopStyleColor(2);
 
+        ImVec2 hdr_modal_ctr(safe_x0 + safe_w * 0.5f, safe_y0 + safe_h * 0.5f);
+        ImGui::SetNextWindowPos(hdr_modal_ctr, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        if (ImGui::BeginPopupModal("Switch Title?##hdr", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("Save Memory Card Slot 1 (card0.ps2mc) and return to the Disc Library?");
+            ImGui::Spacing();
+            float mbw = std::min(160.0f * dpi, vp.w * 0.38f);
+            ImGui::PushStyleColor(ImGuiCol_Button, t.col_accent);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.06f, 0.05f, 0.02f, 1.0f));
+            if (ImGui::Button("Switch Title", ImVec2(mbw, btn_h))) {
+                ImGui::CloseCurrentPopup();
+                ps2_android_switch_to_library();
+            }
+            ImGui::PopStyleColor(2);
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel", ImVec2(mbw * 0.78f, btn_h))) {
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+
         ImGui::SetCursorScreenPos(ImVec2(wp.x + ImGui::GetStyle().WindowPadding.x,
                                          hdr_p0.y + hdr_h));
         ImGui::Separator();
@@ -1774,14 +1985,17 @@ void ps2_ui_mobile_draw_menu(const ps2_ui_viewport *vp_ptr) {
 
         float nav_w = std::clamp(win_w * 0.21f, 108.0f * dpi, t.sidebar_w * dpi);
 
+        int vis_tabs = visible_tab_count();
+        if (g_mobile_tab >= vis_tabs) g_mobile_tab = 0;
+
         ImGui::PushStyleColor(ImGuiCol_ChildBg, t.col_sidebar);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * dpi, 8.0f * dpi));
         if (ImGui::BeginChild("nav_rail", ImVec2(nav_w, body_h), ImGuiChildFlags_Borders)) {
             float nav_btn_w = ImGui::GetContentRegionAvail().x;
-            float fit_btn_h = (ImGui::GetContentRegionAvail().y - ImGui::GetStyle().ItemSpacing.y * (float)(kMobileTabCount - 1)) / (float)kMobileTabCount;
+            float fit_btn_h = (ImGui::GetContentRegionAvail().y - ImGui::GetStyle().ItemSpacing.y * (float)(vis_tabs - 1)) / (float)vis_tabs;
             float nav_btn_h = std::min(t.nav_btn_h * dpi * text_k, std::max(26.0f * dpi, fit_btn_h));
             ImDrawList *ndl = ImGui::GetWindowDrawList();
-            for (int i = 0; i < kMobileTabCount; i++) {
+            for (int i = 0; i < vis_tabs; i++) {
                 bool sel = (g_mobile_tab == i);
                 if (sel) {
                     ImGui::PushStyleColor(ImGuiCol_Button, t.col_accent_dim);
@@ -1927,6 +2141,266 @@ int ps2_ui_mobile_process_touch_event(const SDL_Event *e) {
     return 0;
 }
 
+void ps2_ui_mobile_draw_library(const ps2_ui_viewport *vp_ptr) {
+    if (!vp_ptr) return;
+    const ps2_ui_viewport &vp = *vp_ptr;
+    const float dpi = vp.dpi > 0.2f ? vp.dpi : 1.0f;
+    const MobileTheme &t = g_theme;
+    const bool is_compact_h = (vp.breakpoint == PS2_UI_BP_COMPACT_LANDSCAPE);
+    const float text_k = control_text_scale();
+
+    if (ImDrawList *bg = ImGui::GetBackgroundDrawList()) {
+        ImVec4 bd = t.col_bg;
+        bd.w = std::max(0.88f, t.backdrop_alpha);
+        bg->AddRectFilled(ImVec2(vp.x, vp.y), ImVec2(vp.x + vp.w, vp.y + vp.h),
+                          ImGui::ColorConvertFloat4ToU32(bd));
+    }
+
+    float safe_x0 = vp.x + vp.safe_l;
+    float safe_y0 = vp.y + vp.safe_t;
+    float safe_w = std::max(260.0f * dpi, vp.w - vp.safe_l - vp.safe_r);
+    float safe_h = std::max(220.0f * dpi, vp.h - vp.safe_t - vp.safe_b);
+
+    float win_w = is_compact_h ? safe_w * 0.96f : std::min(safe_w * 0.92f, 1180.0f * dpi);
+    float win_h = is_compact_h ? safe_h * 0.94f : std::min(safe_h * 0.88f, 780.0f * dpi);
+
+    ImGui::SetNextWindowSize(ImVec2(win_w, win_h), ImGuiCond_Always);
+    ImGui::SetNextWindowPos(ImVec2(safe_x0 + safe_w * 0.5f, safe_y0 + safe_h * 0.5f),
+                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+
+    const ImGuiWindowFlags win_flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse
+                                     | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove
+                                     | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar
+                                     | ImGuiWindowFlags_NoScrollWithMouse;
+
+    ps2_disc_entry entries[PS2_LIBRARY_MAX_DISCS];
+    int count = ps2_android_library_get_entries(entries, PS2_LIBRARY_MAX_DISCS);
+    int scanning = ps2_android_library_scanning();
+    const char *lib_msg = ps2_android_library_status_msg();
+    ps2_setup_phase phase = ps2_android_setup_phase();
+    const char *err_msg = (phase == PS2_SETUP_ERROR) ? ps2_android_setup_msg() : "";
+
+    if (ImGui::Begin("##mobile_disc_library", nullptr, win_flags)) {
+        ImDrawList *wdl = ImGui::GetWindowDrawList();
+        ImVec2 wp = ImGui::GetWindowPos();
+        float hdr_h = (is_compact_h ? 44.0f : t.header_h) * dpi * std::max(1.0f, text_k * 0.92f);
+        float btn_h = std::min(hdr_h - 6.0f * dpi, t.ctrl_h * dpi * text_k);
+        float sp_x = ImGui::GetStyle().ItemSpacing.x;
+
+        ImVec2 hdr_p0 = ImGui::GetCursorScreenPos();
+        wdl->AddRectFilled(hdr_p0, hdr_p0 + ImVec2(5.0f * dpi, hdr_h * 0.72f),
+                           ImGui::ColorConvertFloat4ToU32(t.col_accent), 2.5f * dpi);
+
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 13.0f * dpi);
+        ImGui::BeginGroup();
+        ImGui::TextColored(t.col_text, "AEROEE");
+        ImGui::SameLine();
+        ImGui::TextColored(t.col_accent, "DISC LIBRARY");
+        ImGui::TextDisabled("%d Disc%s Registered  |  Shared Slot 1 (card0.ps2mc)",
+                            count, count == 1 ? "" : "s");
+        ImGui::EndGroup();
+
+        float set_w = std::min(116.0f * dpi, win_w * 0.20f);
+        float add_w = std::min(120.0f * dpi, win_w * 0.22f);
+        float scn_w = std::min(138.0f * dpi, win_w * 0.24f);
+        float rx = ImGui::GetContentRegionMax().x - set_w;
+        ImGui::SameLine(rx);
+        if (ImGui::Button("SETTINGS", ImVec2(set_w, btn_h))) {
+            ps2_ui_set_visible(1);
+        }
+        if (vp.dp_w >= 540.0f) {
+            rx -= (add_w + sp_x);
+            ImGui::SameLine(rx);
+            if (ImGui::Button("ADD DISC", ImVec2(add_w, btn_h))) {
+                ps2_android_open_iso_picker();
+            }
+            rx -= (scn_w + sp_x);
+            ImGui::SameLine(rx);
+            ImGui::PushStyleColor(ImGuiCol_Button, t.col_accent_dim);
+            ImGui::PushStyleColor(ImGuiCol_Border, t.col_accent);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.5f * dpi);
+            if (ImGui::Button("SCAN FOLDER", ImVec2(scn_w, btn_h))) {
+                ps2_android_open_folder_picker();
+            }
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor(2);
+        }
+
+        ImGui::SetCursorScreenPos(ImVec2(wp.x + ImGui::GetStyle().WindowPadding.x,
+                                         hdr_p0.y + hdr_h));
+        ImGui::Separator();
+
+        if (vp.dp_w < 540.0f) {
+            float half_w = (ImGui::GetContentRegionAvail().x - sp_x) * 0.5f;
+            ImGui::PushStyleColor(ImGuiCol_Button, t.col_accent_dim);
+            ImGui::PushStyleColor(ImGuiCol_Border, t.col_accent);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.5f * dpi);
+            if (ImGui::Button("SCAN FOLDER", ImVec2(half_w, btn_h))) {
+                ps2_android_open_folder_picker();
+            }
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor(2);
+            ImGui::SameLine();
+            if (ImGui::Button("ADD DISC", ImVec2(half_w, btn_h))) {
+                ps2_android_open_iso_picker();
+            }
+        }
+
+        if (scanning) {
+            ImGui::Spacing();
+            ImGui::TextColored(t.col_accent, "Scanning folder for PS2 ISO / CHD images...");
+        } else if (err_msg && *err_msg) {
+            ImGui::Spacing();
+            ImGui::TextColored(t.col_danger, "%s", err_msg);
+        } else if (lib_msg && *lib_msg) {
+            ImGui::Spacing();
+            ImGui::TextColored(t.col_accent, "%s", lib_msg);
+        }
+
+        ImGui::Spacing();
+        float footer_h = ImGui::GetTextLineHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y * 2.0f;
+        float body_h = std::max(120.0f * dpi, ImGui::GetContentRegionAvail().y - footer_h);
+
+        if (ImGui::BeginChild("library_grid", ImVec2(0.0f, body_h), ImGuiChildFlags_None)) {
+            g_content_min = ImGui::GetWindowPos();
+            g_content_max = g_content_min + ImGui::GetWindowSize();
+            g_content_bounds_valid = true;
+
+            if (g_touch_scroll_delta != 0.0f) {
+                ImGui::SetScrollY(ImGui::GetScrollY() + g_touch_scroll_delta);
+                g_touch_scroll_delta = 0.0f;
+            }
+
+            float avail_w = ImGui::GetContentRegionAvail().x;
+            float avail_dp = avail_w / std::max(0.4f, dpi);
+            int cols = 1;
+            if (avail_dp >= 860.0f && count >= 3) cols = 3;
+            else if (avail_dp >= 500.0f && count >= 2) cols = 2;
+
+            float card_gap = 14.0f * dpi;
+            float card_w = (avail_w - card_gap * (float)(cols - 1)) / (float)cols;
+            float action_h = std::max(38.0f * dpi, t.ctrl_h * dpi * text_k * 1.05f);
+            float card_h = std::max(148.0f * dpi, action_h + 112.0f * dpi);
+
+            for (int i = 0; i < count; i++) {
+                const ps2_disc_entry &en = entries[i];
+                if ((i % cols) != 0) ImGui::SameLine(0.0f, card_gap);
+
+                ImVec4 c_card_bg  = t.col_card;
+                ImVec4 c_border   = t.col_border;
+                ImVec4 c_accent   = t.col_accent;
+                ImVec4 c_acc_dim  = t.col_accent_dim;
+                ImVec4 c_btn_txt  = ImVec4(0.06f, 0.05f, 0.02f, 1.0f);
+                if (std::strcmp(en.title_id, "SLUS-20851") == 0) {
+                    c_card_bg = ImVec4(0.075f, 0.122f, 0.145f, 1.00f);
+                    c_border  = ImVec4(0.169f, 0.400f, 0.282f, 0.85f);
+                    c_accent  = ImVec4(0.243f, 0.910f, 0.565f, 1.00f);
+                    c_acc_dim = ImVec4(0.102f, 0.353f, 0.224f, 1.00f);
+                    c_btn_txt = ImVec4(0.03f, 0.08f, 0.05f, 1.0f);
+                } else if (std::strcmp(en.title_id, "SLUS-21346") == 0) {
+                    c_card_bg = ImVec4(0.106f, 0.090f, 0.055f, 1.00f);
+                    c_border  = ImVec4(0.478f, 0.380f, 0.114f, 0.85f);
+                    c_accent  = ImVec4(0.957f, 0.784f, 0.200f, 1.00f);
+                    c_acc_dim = ImVec4(0.314f, 0.247f, 0.059f, 1.00f);
+                    c_btn_txt = ImVec4(0.06f, 0.05f, 0.02f, 1.0f);
+                } else if (!en.supported) {
+                    c_card_bg = ImVec4(0.067f, 0.098f, 0.133f, 1.00f);
+                    c_border  = ImVec4(0.240f, 0.480f, 0.680f, 0.65f);
+                    c_accent  = ImVec4(0.345f, 0.722f, 0.941f, 1.00f);
+                    c_acc_dim = ImVec4(0.110f, 0.240f, 0.360f, 1.00f);
+                }
+
+                ImGui::PushID(en.title_id);
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, c_card_bg);
+                ImGui::PushStyleColor(ImGuiCol_Border, c_border);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * dpi, 12.0f * dpi));
+                ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.5f * dpi);
+
+                if (ImGui::BeginChild("disc_card", ImVec2(card_w, card_h),
+                                      ImGuiChildFlags_Borders,
+                                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+                    ImDrawList *cdl = ImGui::GetWindowDrawList();
+                    ImVec2 cp0 = ImGui::GetWindowPos();
+                    ImVec2 cp1 = cp0 + ImGui::GetWindowSize();
+                    ImU32 acc_u = ImGui::ColorConvertFloat4ToU32(c_accent);
+                    /* Procedural tactical top-left corner bracket */
+                    cdl->AddRectFilled(cp0, cp0 + ImVec2(card_w * 0.28f, 3.5f * dpi), acc_u, 1.0f);
+                    cdl->AddRectFilled(cp0, cp0 + ImVec2(3.5f * dpi, 32.0f * dpi), acc_u, 1.0f);
+
+                    ImGui::TextColored(t.col_text, "%s", en.title_id);
+                    const char *badge = !en.supported ? "COMING SOON"
+                                      : (en.verified ? "VERIFIED" : "READY");
+                    ImVec2 bsz = ImGui::CalcTextSize(badge);
+                    ImGui::SameLine(std::max(10.0f, ImGui::GetContentRegionMax().x - bsz.x));
+                    ImGui::TextColored(c_accent, "%s", badge);
+
+                    ImGui::Spacing();
+                    char meta[96];
+                    if (en.size_bytes > 0) {
+                        double gb = (double)en.size_bytes / (1024.0 * 1024.0 * 1024.0);
+                        std::snprintf(meta, sizeof meta, "%s  |  %s  |  %.2f GB",
+                                      en.region[0] ? en.region : "NTSC-U",
+                                      en.format[0] ? en.format : "ISO", gb);
+                    } else {
+                        std::snprintf(meta, sizeof meta, "%s  |  %s",
+                                      en.region[0] ? en.region : "NTSC-U",
+                                      en.format[0] ? en.format : "ISO");
+                    }
+                    ImGui::TextColored(c_accent, "%s", meta);
+
+                    ImGui::PushStyleColor(ImGuiCol_Text, t.col_text_dim);
+                    ImGui::TextWrapped("%s", en.display_name[0] ? en.display_name : en.title_id);
+                    ImGui::PopStyleColor();
+
+                    float bot_y = ImGui::GetWindowHeight() - ImGui::GetStyle().WindowPadding.y - action_h;
+                    if (ImGui::GetCursorPosY() < bot_y) ImGui::SetCursorPosY(bot_y);
+
+                    float c_avail = ImGui::GetContentRegionAvail().x;
+                    float rem_w = std::min(92.0f * dpi, c_avail * 0.34f);
+                    float launch_w = std::max(80.0f * dpi, c_avail - rem_w - sp_x);
+                    if (en.supported) {
+                        ImVec4 acc_hi(std::min(1.0f, c_accent.x + 0.08f),
+                                      std::min(1.0f, c_accent.y + 0.08f),
+                                      std::min(1.0f, c_accent.z + 0.14f), 1.0f);
+                        ImGui::PushStyleColor(ImGuiCol_Button, c_accent);
+                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, acc_hi);
+                        ImGui::PushStyleColor(ImGuiCol_ButtonActive, c_acc_dim);
+                        ImGui::PushStyleColor(ImGuiCol_Text, c_btn_txt);
+                        if (ImGui::Button("LAUNCH", ImVec2(launch_w, action_h))) {
+                            ps2_android_library_request_boot(en.title_id);
+                        }
+                        ImGui::PopStyleColor(4);
+                    } else {
+                        ImGui::BeginDisabled(true);
+                        ImGui::Button("PHASE 3", ImVec2(launch_w, action_h));
+                        ImGui::EndDisabled();
+                    }
+                    ImGui::SameLine();
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(t.col_danger.x * 0.40f,
+                                                                  t.col_danger.y * 0.40f,
+                                                                  t.col_danger.z * 0.40f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, t.col_danger);
+                    if (ImGui::Button("Remove", ImVec2(rem_w, action_h))) {
+                        ps2_android_library_remove(en.title_id);
+                    }
+                    ImGui::PopStyleColor(2);
+
+                    (void)cp1;
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleVar(2);
+                ImGui::PopStyleColor(2);
+                ImGui::PopID();
+            }
+        }
+        ImGui::EndChild();
+
+        ImGui::Separator();
+        ImGui::TextDisabled("Zero bundled assets  |  Clean-room runtime  |  Supported: SLUS-20851, SLUS-21346");
+    }
+    ImGui::End();
+}
+
 void ps2_ui_mobile_draw_simulated_frame(const ps2_ui_viewport *vp_ptr) {
     if (!vp_ptr || !vp_ptr->simulated) return;
     const ps2_ui_viewport &vp = *vp_ptr;
@@ -1943,18 +2417,36 @@ void ps2_ui_mobile_draw_simulated_frame(const ps2_ui_viewport *vp_ptr) {
     if (vp.x + vp.w < ds.x)
         fg->AddRectFilled(ImVec2(vp.x + vp.w, vp.y), ImVec2(ds.x, vp.y + vp.h), matte);
 
+    ImU32 sim_col = ImGui::ColorConvertFloat4ToU32(
+        ImVec4(g_theme.col_accent.x, g_theme.col_accent.y, g_theme.col_accent.z, 0.85f));
     fg->AddRect(ImVec2(vp.x, vp.y), ImVec2(vp.x + vp.w, vp.y + vp.h),
-                IM_COL32(62, 232, 144, 210), 4.0f, 0, 2.5f);
+                sim_col, 4.0f, 0, 2.5f);
 
     char banner[96];
     std::snprintf(banner, sizeof(banner), "SIMULATED VIEWPORT: %s", vp.label);
     float ty = vp.y > 28.0f ? (vp.y - 26.0f) : (vp.y + 6.0f);
-    fg->AddText(nullptr, 20.0f, ImVec2(vp.x + 8.0f, ty), IM_COL32(130, 255, 190, 240), banner);
+    fg->AddText(nullptr, 20.0f, ImVec2(vp.x + 8.0f, ty), sim_col, banner);
+}
+
+int ps2_ui_mobile_active_theme_id(void) {
+    char serial[24] = "";
+    ps2_android_get_active_or_pending_serial(serial, sizeof(serial));
+    if (std::strcmp(serial, "SLUS-20851") == 0) return PS2_UI_THEME_GREEN;
+    if (std::strcmp(serial, "SLUS-21346") == 0) return PS2_UI_THEME_YELLOW;
+    return PS2_UI_THEME_NEUTRAL;
+}
+
+const char *ps2_ui_mobile_active_theme_name(void) {
+    switch (ps2_ui_mobile_active_theme_id()) {
+    case PS2_UI_THEME_GREEN:  return "green";
+    case PS2_UI_THEME_YELLOW: return "yellow";
+    default:                  return "neutral";
+    }
 }
 
 int ps2_ui_mobile_get_tab(void) { return g_mobile_tab; }
 
-void ps2_ui_mobile_set_tab(int tab) { g_mobile_tab = std::clamp(tab, 0, kMobileTabCount - 1); }
+void ps2_ui_mobile_set_tab(int tab) { g_mobile_tab = std::clamp(tab, 0, visible_tab_count() - 1); }
 
 int ps2_ui_mobile_theme_reload_count(void) { return g_theme_reload_count; }
 
@@ -1994,6 +2486,7 @@ void ps2_ui_mobile_compute_viewport(ps2_ui_viewport *out) { (void)out; }
 void ps2_ui_mobile_apply_style(const ps2_ui_viewport *vp_in) { (void)vp_in; }
 void ps2_ui_mobile_sync_style(const ps2_ui_viewport *vp) { (void)vp; }
 void ps2_ui_mobile_draw_menu(const ps2_ui_viewport *vp) { (void)vp; }
+void ps2_ui_mobile_draw_library(const ps2_ui_viewport *vp) { (void)vp; }
 void ps2_ui_mobile_draw_simulated_frame(const ps2_ui_viewport *vp) { (void)vp; }
 void *ps2_ui_mobile_serif_font(void) { return nullptr; }
 
@@ -2003,6 +2496,8 @@ void ps2_ui_mobile_poll_hot_files(void) {}
 int ps2_ui_mobile_exec_command(const char *raw_line) { (void)raw_line; return 0; }
 int ps2_ui_mobile_get_tab(void) { return 0; }
 void ps2_ui_mobile_set_tab(int tab) { (void)tab; }
+int ps2_ui_mobile_active_theme_id(void) { return PS2_UI_THEME_NEUTRAL; }
+const char *ps2_ui_mobile_active_theme_name(void) { return "neutral"; }
 int ps2_ui_mobile_theme_reload_count(void) { return 0; }
 void ps2_ui_mobile_force_reload(void) {}
 int ps2_ui_mobile_set_sim_viewport(float w, float h, float dpi) { (void)w; (void)h; (void)dpi; return 0; }

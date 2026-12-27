@@ -52,8 +52,16 @@ Sint16 g_cap_base[SDL_GAMEPAD_AXIS_COUNT];
 enum { TAB_NONE = -1, TAB_KEYBOARD = 4, TAB_CONTROLLER = 5, TAB_ANALOG = 6 };
 int g_want_tab = TAB_NONE;
 
-const ImVec4 ACCENT(0.40f, 0.86f, 0.50f, 1.0f);
-const ImVec4 WARN(1.00f, 0.76f, 0.32f, 1.0f);
+const ImVec4 WARN(1.000f, 0.600f, 0.200f, 1.0f);
+
+inline ImVec4 ui_accent() {
+#ifdef __ANDROID__
+    return ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
+#else
+    return ImVec4(0.243f, 0.910f, 0.565f, 1.0f);
+#endif
+}
+#define ACCENT (ui_accent())
 
 void check_vk(VkResult r) {
     if (r < 0) ps2_log("ui: Vulkan call failed (%d)", (int)r);
@@ -99,31 +107,31 @@ void apply_style() {
     s.WindowBorderSize = 1.0f;
     s.SeparatorTextBorderSize = 2.0f;
     ImVec4 *c = s.Colors;
-    c[ImGuiCol_WindowBg]         = ImVec4(0.07f, 0.09f, 0.10f, 0.96f);
+    c[ImGuiCol_WindowBg]         = ImVec4(0.055f, 0.047f, 0.031f, 0.96f);
     c[ImGuiCol_ChildBg]          = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
-    c[ImGuiCol_PopupBg]          = ImVec4(0.08f, 0.10f, 0.11f, 0.98f);
-    c[ImGuiCol_Border]           = ImVec4(0.30f, 0.55f, 0.36f, 0.45f);
-    c[ImGuiCol_FrameBg]          = ImVec4(0.13f, 0.17f, 0.16f, 1.00f);
-    c[ImGuiCol_FrameBgHovered]   = ImVec4(0.19f, 0.27f, 0.22f, 1.00f);
-    c[ImGuiCol_FrameBgActive]    = ImVec4(0.22f, 0.34f, 0.26f, 1.00f);
-    c[ImGuiCol_TitleBg]          = ImVec4(0.07f, 0.12f, 0.09f, 1.00f);
-    c[ImGuiCol_TitleBgActive]    = ImVec4(0.10f, 0.22f, 0.14f, 1.00f);
-    c[ImGuiCol_Button]           = ImVec4(0.16f, 0.26f, 0.19f, 1.00f);
-    c[ImGuiCol_ButtonHovered]    = ImVec4(0.24f, 0.42f, 0.29f, 1.00f);
-    c[ImGuiCol_ButtonActive]     = ImVec4(0.30f, 0.55f, 0.36f, 1.00f);
-    c[ImGuiCol_Header]           = ImVec4(0.16f, 0.30f, 0.20f, 1.00f);
-    c[ImGuiCol_HeaderHovered]    = ImVec4(0.22f, 0.40f, 0.27f, 1.00f);
-    c[ImGuiCol_HeaderActive]     = ImVec4(0.28f, 0.50f, 0.33f, 1.00f);
-    c[ImGuiCol_Tab]              = ImVec4(0.11f, 0.18f, 0.13f, 1.00f);
-    c[ImGuiCol_TabHovered]       = ImVec4(0.24f, 0.44f, 0.30f, 1.00f);
-    c[ImGuiCol_TabSelected]      = ImVec4(0.19f, 0.36f, 0.24f, 1.00f);
+    c[ImGuiCol_PopupBg]          = ImVec4(0.07f, 0.06f, 0.04f, 0.98f);
+    c[ImGuiCol_Border]           = ImVec4(0.48f, 0.38f, 0.11f, 0.68f);
+    c[ImGuiCol_FrameBg]          = ImVec4(0.11f, 0.09f, 0.055f, 1.00f);
+    c[ImGuiCol_FrameBgHovered]   = ImVec4(0.17f, 0.14f, 0.08f, 1.00f);
+    c[ImGuiCol_FrameBgActive]    = ImVec4(0.31f, 0.25f, 0.06f, 1.00f);
+    c[ImGuiCol_TitleBg]          = ImVec4(0.035f, 0.031f, 0.020f, 1.00f);
+    c[ImGuiCol_TitleBgActive]    = ImVec4(0.31f, 0.25f, 0.06f, 1.00f);
+    c[ImGuiCol_Button]           = ImVec4(0.11f, 0.09f, 0.055f, 1.00f);
+    c[ImGuiCol_ButtonHovered]    = ImVec4(0.17f, 0.14f, 0.08f, 1.00f);
+    c[ImGuiCol_ButtonActive]     = ImVec4(0.31f, 0.25f, 0.06f, 1.00f);
+    c[ImGuiCol_Header]           = ImVec4(0.31f, 0.25f, 0.06f, 1.00f);
+    c[ImGuiCol_HeaderHovered]    = ImVec4(0.17f, 0.14f, 0.08f, 1.00f);
+    c[ImGuiCol_HeaderActive]     = ImVec4(0.24f, 0.19f, 0.09f, 1.00f);
+    c[ImGuiCol_Tab]              = ImVec4(0.11f, 0.09f, 0.055f, 1.00f);
+    c[ImGuiCol_TabHovered]       = ImVec4(0.24f, 0.19f, 0.09f, 1.00f);
+    c[ImGuiCol_TabSelected]      = ImVec4(0.31f, 0.25f, 0.06f, 1.00f);
     c[ImGuiCol_CheckMark]        = ACCENT;
-    c[ImGuiCol_SliderGrab]       = ImVec4(0.36f, 0.70f, 0.44f, 1.00f);
-    c[ImGuiCol_SliderGrabActive] = ACCENT;
+    c[ImGuiCol_SliderGrab]       = ACCENT;
+    c[ImGuiCol_SliderGrabActive] = ImVec4(1.00f, 0.87f, 0.36f, 1.0f);
     c[ImGuiCol_SeparatorHovered] = ACCENT;
-    c[ImGuiCol_TextSelectedBg]   = ImVec4(0.30f, 0.55f, 0.36f, 0.45f);
+    c[ImGuiCol_TextSelectedBg]   = ImVec4(0.957f, 0.784f, 0.200f, 0.30f);
     c[ImGuiCol_NavCursor]        = ACCENT;
-    c[ImGuiCol_PlotHistogram]    = ImVec4(0.36f, 0.70f, 0.44f, 1.00f);
+    c[ImGuiCol_PlotHistogram]    = ACCENT;
 #endif
 }
 
@@ -345,8 +353,8 @@ void tab_quick() {
     for (int i = PS2_PRESET_ULTRA; i >= PS2_PRESET_LOW; i--) {
         bool sel = ps2_cfg.preset == i;
         if (sel) {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.25f, 0.52f, 0.32f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.30f, 0.60f, 0.38f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.314f, 0.247f, 0.059f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.42f, 0.33f, 0.08f, 1.0f));
         }
         if (ImGui::Button(ps2_ui_presets[i].name, ImVec2(w, h))) {
             ps2_settings_apply_preset(&ps2_cfg, i);
@@ -741,7 +749,7 @@ void draw_setup_overlay(const ps2_ui_viewport &vp) {
 
         ImGui::SeparatorText("Game Files");
         ImGui::TextWrapped("No game binaries or disc assets are bundled in this APK.");
-        ImGui::TextWrapped("Import your personal USA NTSC-U (SLUS-20851) PS2 ISO or CHD, or place 'ac5.iso' / 'ac5.chd' in: %s",
+        ImGui::TextWrapped("Import your personal USA NTSC-U (SLUS-20851 / SLUS-21346) PS2 ISO or CHD, or place a disc image in: %s",
                            ps2_android_external_dir());
         ImGui::Spacing();
         ImGui::Separator();
@@ -750,11 +758,16 @@ void draw_setup_overlay(const ps2_ui_viewport &vp) {
         float btn_h = std::max(ImGui::GetFrameHeight() * 1.6f, 38.0f * dpi);
         float avail = ImGui::GetContentRegionAvail().x;
         float spacing = ImGui::GetStyle().ItemSpacing.x;
-        if (ImGui::Button("Import ISO / CHD", ImVec2(-FLT_MIN, btn_h))) {
-            ps2_android_open_iso_picker();
-        }
-        ImGui::Spacing();
         if (vp.dp_w < 460.0f) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ACCENT);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.06f, 0.05f, 0.02f, 1.0f));
+            if (ImGui::Button("Scan Disc Folder", ImVec2(-FLT_MIN, btn_h))) {
+                ps2_android_open_folder_picker();
+            }
+            ImGui::PopStyleColor(2);
+            if (ImGui::Button("Add Disc (.iso / .chd)", ImVec2(-FLT_MIN, btn_h))) {
+                ps2_android_open_iso_picker();
+            }
             if (ImGui::Button("Re-scan Storage", ImVec2(-FLT_MIN, btn_h))) {
                 ps2_android_request_rescan();
             }
@@ -762,7 +775,18 @@ void draw_setup_overlay(const ps2_ui_viewport &vp) {
                 ps2_ui_set_visible(1);
             }
         } else {
-            float bw = std::min((avail - spacing) * 0.5f, 240.0f * s);
+            float bw = (avail - spacing) * 0.5f;
+            ImGui::PushStyleColor(ImGuiCol_Button, ACCENT);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.06f, 0.05f, 0.02f, 1.0f));
+            if (ImGui::Button("Scan Disc Folder", ImVec2(bw, btn_h))) {
+                ps2_android_open_folder_picker();
+            }
+            ImGui::PopStyleColor(2);
+            ImGui::SameLine();
+            if (ImGui::Button("Add Disc (.iso / .chd)", ImVec2(bw, btn_h))) {
+                ps2_android_open_iso_picker();
+            }
+            ImGui::Spacing();
             if (ImGui::Button("Re-scan Storage", ImVec2(bw, btn_h))) {
                 ps2_android_request_rescan();
             }
@@ -973,17 +997,27 @@ void ps2_ui_shared_stick_view(int s, float size) {
     ImDrawList *dl = ImGui::GetWindowDrawList();
     float r = size * 0.5f - 4.0f;
     ImVec2 ctr = p + ImVec2(size * 0.5f, size * 0.5f);
-    dl->AddRectFilled(p, p + ImVec2(size, size), IM_COL32(18, 24, 22, 255), 6.0f);
+#ifdef __ANDROID__
+    bool is_yellow = (ps2_ui_mobile_active_theme_id() == PS2_UI_THEME_YELLOW);
+#else
+    bool is_yellow = false;
+#endif
+    dl->AddRectFilled(p, p + ImVec2(size, size),
+                      is_yellow ? IM_COL32(22, 19, 13, 255) : IM_COL32(18, 24, 22, 255), 6.0f);
     float scale = ps2_cfg.axis_scale > 0.01f ? ps2_cfg.axis_scale : 0.01f;
     float dzr = ps2_cfg.deadzone / scale;
     if (dzr > 0.0f)
         dl->AddCircleFilled(ctr, r * (dzr < 1.0f ? dzr : 1.0f), IM_COL32(190, 70, 70, 80), 48);
-    dl->AddLine(ctr - ImVec2(r, 0.0f), ctr + ImVec2(r, 0.0f), IM_COL32(60, 72, 66, 255));
-    dl->AddLine(ctr - ImVec2(0.0f, r), ctr + ImVec2(0.0f, r), IM_COL32(60, 72, 66, 255));
-    dl->AddCircle(ctr, r, IM_COL32(130, 150, 140, 255), 64, 1.5f);
-    if (scale > 1.0f) dl->AddCircle(ctr, r / scale, IM_COL32(100, 120, 110, 200), 64, 1.0f);
+    ImU32 line_c  = is_yellow ? IM_COL32(78, 68, 42, 255)    : IM_COL32(60, 72, 66, 255);
+    ImU32 ring_c  = is_yellow ? IM_COL32(165, 148, 102, 255) : IM_COL32(130, 150, 140, 255);
+    ImU32 sc_c    = is_yellow ? IM_COL32(130, 115, 75, 200)  : IM_COL32(100, 120, 110, 200);
+    ImU32 out_dot = is_yellow ? IM_COL32(244, 200, 51, 255)  : IM_COL32(100, 235, 130, 255);
+    dl->AddLine(ctr - ImVec2(r, 0.0f), ctr + ImVec2(r, 0.0f), line_c);
+    dl->AddLine(ctr - ImVec2(0.0f, r), ctr + ImVec2(0.0f, r), line_c);
+    dl->AddCircle(ctr, r, ring_c, 64, 1.5f);
+    if (scale > 1.0f) dl->AddCircle(ctr, r / scale, sc_c, 64, 1.0f);
     dl->AddCircleFilled(ctr + ImVec2(rx * r, ry * r), 4.0f, IM_COL32(210, 210, 210, 220));
-    dl->AddCircleFilled(ctr + ImVec2(ox * r, oy * r), 5.5f, IM_COL32(100, 235, 130, 255));
+    dl->AddCircleFilled(ctr + ImVec2(ox * r, oy * r), 5.5f, out_dot);
     ImGui::Text("X %3u  Y %3u", (unsigned)bx, (unsigned)by);
 }
 
@@ -1060,7 +1094,11 @@ ps2_ui_mode ps2_ui_get_mode(void) {
     if (!g_init) return PS2_UI_MODE_GAME;
     if (ps2_touch_editor_active()) return PS2_UI_MODE_TOUCH_EDITOR;
     if (g_visible) return PS2_UI_MODE_SETTINGS;
-    if (ps2_android_waiting_for_disc()) return PS2_UI_MODE_SETUP;
+    if (ps2_android_waiting_for_disc()) {
+        if (ps2_android_setup_phase() != PS2_SETUP_PROCESSING && ps2_android_library_count() > 0)
+            return PS2_UI_MODE_LIBRARY;
+        return PS2_UI_MODE_SETUP;
+    }
     return PS2_UI_MODE_GAME;
 }
 
@@ -1200,7 +1238,8 @@ void ps2_ui_set_visible(int on) {
 int ps2_ui_blocks_game_input(void) {
     if (!g_init) return 0;
     ps2_ui_mode mode = ps2_ui_get_mode();
-    if (mode == PS2_UI_MODE_TOUCH_EDITOR || mode == PS2_UI_MODE_SETUP) return 1;
+    if (mode == PS2_UI_MODE_TOUCH_EDITOR || mode == PS2_UI_MODE_SETUP || mode == PS2_UI_MODE_LIBRARY)
+        return 1;
     return (mode == PS2_UI_MODE_SETTINGS && ps2_cfg.block_input_in_menu) ? 1 : 0;
 }
 
@@ -1277,7 +1316,7 @@ int ps2_ui_event(const SDL_Event *e) {
     }
 
 #ifdef __ANDROID__
-    if (mode == PS2_UI_MODE_SETTINGS && ps2_ui_mobile_process_touch_event(e))
+    if ((mode == PS2_UI_MODE_SETTINGS || mode == PS2_UI_MODE_LIBRARY) && ps2_ui_mobile_process_touch_event(e))
         return 1;
 #endif
     ImGui_ImplSDL3_ProcessEvent(e);
@@ -1316,7 +1355,7 @@ void ps2_ui_draw(VkCommandBuffer cmd) {
     if (g_cap == CAP_PAD) io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
     else io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
 #ifdef __ANDROID__
-    if (mode == PS2_UI_MODE_SETUP || (mode == PS2_UI_MODE_SETTINGS && g_cap == CAP_NONE))
+    if (mode == PS2_UI_MODE_SETUP || mode == PS2_UI_MODE_LIBRARY || (mode == PS2_UI_MODE_SETTINGS && g_cap == CAP_NONE))
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     else
         io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableKeyboard;
@@ -1341,6 +1380,12 @@ void ps2_ui_draw(VkCommandBuffer cmd) {
         draw_menu();
 #endif
         draw_capture_popup();
+    } else if (mode == PS2_UI_MODE_LIBRARY) {
+#ifdef __ANDROID__
+        ps2_ui_mobile_draw_library(&vp);
+#else
+        draw_setup_overlay(vp);
+#endif
     } else if (mode == PS2_UI_MODE_SETUP) {
         draw_setup_overlay(vp);
     } else {

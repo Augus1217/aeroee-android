@@ -17,6 +17,7 @@ extern "C" {
 typedef enum {
     PS2_UI_MODE_GAME = 0,
     PS2_UI_MODE_SETUP,
+    PS2_UI_MODE_LIBRARY,
     PS2_UI_MODE_SETTINGS,
     PS2_UI_MODE_TOUCH_EDITOR
 } ps2_ui_mode;

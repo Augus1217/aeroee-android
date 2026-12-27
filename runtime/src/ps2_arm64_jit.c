@@ -595,7 +595,7 @@ static void h_do_trap(ps2_ctx *ctx, u32 pc, u32 insn) {
 }
 
 static void h_preempt(ps2_ctx *ctx, u32 pc) {
-    (void)ctx;
+    ctx->pc = pc;
     JIT_PROF_INC(preempt_calls);
 #if PS2_TRACE_CALLS
     ps2_trace_ring[ps2_trace_pos++ & (PS2_TRACE_RING - 1u)] = pc;
@@ -3314,6 +3314,12 @@ static void record_block_locked(u32 pc, u32 offset) {
     g_unsaved_blocks++;
 }
 
+static u32        g_version_salt = 0u;
+
+static inline u32 jit_effective_cache_version(void) {
+    return (AC5_JIT_VERSION << 16) | (g_version_salt & 0xFFFFu);
+}
+
 static void save_cache_locked(void) {
     if (!g_cache_path[0] || !g_arena || g_code_used <= g_page_size || g_record_count == 0u)
         return;
@@ -3328,7 +3334,7 @@ static void save_cache_locked(void) {
     ac5_jit_cache_hdr hdr;
     memset(&hdr, 0, sizeof hdr);
     hdr.magic = AC5_JIT_MAGIC;
-    hdr.version = AC5_JIT_VERSION;
+    hdr.version = jit_effective_cache_version();
     hdr.text_lo = g_text_lo;
     hdr.text_hi = g_text_hi;
     hdr.ctx_size = (u32)sizeof(ps2_ctx);
@@ -3380,7 +3386,7 @@ static int try_load_cache_locked(void) {
         fclose(fp);
         return -1;
     }
-    if (hdr.magic != AC5_JIT_MAGIC || hdr.version != AC5_JIT_VERSION
+    if (hdr.magic != AC5_JIT_MAGIC || hdr.version != jit_effective_cache_version()
         || hdr.text_lo != g_text_lo || hdr.text_hi != g_text_hi
         || hdr.ctx_size != (u32)sizeof(ps2_ctx) || hdr.abi_hash != compute_abi_hash()
         || memcmp(hdr.elf_sha256, g_elf_sha256, 32) != 0) {
@@ -4576,7 +4582,7 @@ int ps2_arm64_jit_selftest(void) {
 /* ---- Public API ---- */
 
 int ps2_arm64_jit_init(const char *cache_dir, u32 text_lo, u32 text_hi,
-                       const u8 elf_sha256[32],
+                       const u8 elf_sha256[32], u32 version_salt,
                        const ps2_cleanroom_binding *overrides, unsigned n_overrides,
                        const ps2_cleanroom_binding *hooks, unsigned n_hooks) {
     const char *env_interp = getenv("PS2_INTERP");
@@ -4649,10 +4655,11 @@ int ps2_arm64_jit_init(const char *cache_dir, u32 text_lo, u32 text_hi,
     g_text_lo = text_lo;
     g_text_hi = text_hi;
     g_slot_count = count;
+    g_version_salt = version_salt;
     memcpy(g_elf_sha256, elf_sha256, 32);
 
     if (cache_dir && *cache_dir) {
-        snprintf(g_cache_path, sizeof g_cache_path, "%s/ac5_arm64_cache.bin", cache_dir);
+        snprintf(g_cache_path, sizeof g_cache_path, "%s/arm64_cache.bin", cache_dir);
     } else {
         g_cache_path[0] = 0;
     }
@@ -4812,10 +4819,10 @@ void ps2_arm64_jit_prof_snapshot(ps2_jit_prof_t *out) {
 #else /* !defined(__aarch64__) */
 
 int ps2_arm64_jit_init(const char *cache_dir, u32 text_lo, u32 text_hi,
-                       const u8 elf_sha256[32],
+                       const u8 elf_sha256[32], u32 version_salt,
                        const ps2_cleanroom_binding *overrides, unsigned n_overrides,
                        const ps2_cleanroom_binding *hooks, unsigned n_hooks) {
-    (void)cache_dir; (void)text_lo; (void)text_hi; (void)elf_sha256;
+    (void)cache_dir; (void)text_lo; (void)text_hi; (void)elf_sha256; (void)version_salt;
     (void)overrides; (void)n_overrides; (void)hooks; (void)n_hooks;
     return -1;
 }

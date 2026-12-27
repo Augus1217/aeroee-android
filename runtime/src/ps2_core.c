@@ -8,6 +8,7 @@
 #include "ps2_perf.h"
 #ifdef PS2_CLEANROOM
 #include "ps2_cleanroom.h"
+#include "ps2_title_profile.h"
 #endif
 
 #include <stdio.h>
@@ -569,6 +570,10 @@ static runtime_symbol *rt_syms;
 static unsigned rt_nsyms, rt_csyms;
 
 const char *ps2_symbol_name(u32 addr) {
+#ifdef PS2_CLEANROOM
+    const char *pnm = ps2_title_lookup_symbol(ps2_title_get_active(), addr);
+    if (pnm) return pnm;
+#endif
     unsigned lo = 0, hi = ps2_symbol_count;
     while (lo < hi) {
         unsigned mid = (lo + hi) / 2;
@@ -622,6 +627,10 @@ int ps2_symbol_add(u32 addr, const char *name) {
 
 u32 ps2_symbol_find(const char *name) {
     if (!name) return 0;
+#ifdef PS2_CLEANROOM
+    u32 pa = ps2_title_find_symbol(ps2_title_get_active(), name);
+    if (pa) return pa;
+#endif
     for (unsigned i = 0; i < ps2_symbol_count; i++)
         if (!strcmp(ps2_symbols[i].name, name)) return ps2_symbols[i].addr;
     for (unsigned i = 0; i < rt_nsyms; i++)

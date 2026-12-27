@@ -2,6 +2,7 @@
 #include "ps2_hle.h"
 #include "ps2_capture.h"
 #include "ps2_mc_import.h"
+#include "ps2_title_profile.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,7 +29,7 @@ static pthread_mutex_t g_mc_lock = PTHREAD_MUTEX_INITIALIZER;
 typedef struct { char path[256]; u8 info[64]; u8 *data; u32 size; } mc_entry;
 typedef struct {
     mc_entry e[MC_ENTRIES];
-    int loaded, failed, formatted, dirty, cursor;
+    int loaded, failed, formatted, dirty, cursor, reported;
     char cwd[256], pattern[256], file[1024];
 } mc_card;
 static mc_card cards[2];
@@ -56,7 +57,7 @@ static u32 used_clusters(mc_card *c) {
 }
 static void clear_card(mc_card *c) {
     for(int i=0;i<MC_ENTRIES;i++) { free(c->e[i].data); memset(&c->e[i],0,sizeof(c->e[i])); }
-    strcpy(c->cwd,"/"); c->cursor=0; c->pattern[0]=0; c->dirty=1;
+    strcpy(c->cwd,"/"); c->cursor=0; c->pattern[0]=0; c->dirty=1; c->reported=0;
 }
 static void make_entry(mc_entry *e,const char *p,int dir) {
     memset(e,0,sizeof(*e)); strcpy(e->path,p);
@@ -201,7 +202,11 @@ static int operation(u32 f,u32 s,int ssize) {
     if(f==1) {
         u32 a=ps2_r32(s+28); if(!ram_ok(a,192)) return -5;
         u8 info[192]={0}; wr32(info,2); wr32(info+4,8192-used_clusters(c)); wr32(info+144,c->formatted);
-        to_guest(a,info,sizeof info); return c->formatted?0:-2;
+        to_guest(a,info,sizeof info);
+        if(!c->formatted) return -2;
+        /* Authentic PS2 mcserv returns -1 on first detection of a formatted card, then 0. */
+        if(!c->reported) { c->reported=1; return -1; }
+        return 0;
     }
     if(f==16||f==17) {
         for(int i=0;i<MC_HANDLES;i++) if(handles[i].used&&handles[i].card==port) return -5;
@@ -541,7 +546,7 @@ int ps2_memcard_list_dirs(int port, ps2_mc_slot_dir_info *out, int max_out, int 
             ps2_mc_slot_dir_info *info = &out[count];
             memset(info, 0, sizeof(*info));
             snprintf(info->dir_name, sizeof(info->dir_name), "%s", e->path + 1);
-            info->is_ac5_ntscu = (strncmp(info->dir_name, "BASLUS-20851", 12) == 0) ? 1 : 0;
+            info->is_ac5_ntscu = ps2_title_save_prefix_supported(info->dir_name);
 
             for (int j = 0; j < MC_ENTRIES; j++) {
                 const mc_entry *fe = &c->e[j];
@@ -707,6 +712,7 @@ int ps2_memcard_import_dir(int port, const ps2_mc_dir_payload *dir,
     }
 
     c->dirty = 1;
+    c->reported = 0;
     if (commit(c) != 0) {
         if (err_out && err_cap) snprintf(err_out, err_cap, "Failed committing imported save to disk.");
         pthread_mutex_unlock(&g_mc_lock);

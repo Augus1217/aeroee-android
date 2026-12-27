@@ -173,6 +173,13 @@ void main() {
     float ad = subpassLoad(dsttex).a;
     if ((ad >= 1.0) != datm) discard;
 #endif
+#if defined(AF3_ROAA_SUBPASS) && !defined(NO_DISCARD)
+    vec4 roaa_dst = subpassLoad(dsttex);
+    if ((f & (1u << 22)) != 0u) {
+        bool datm = ((f >> 23) & 1u) != 0u;
+        if ((roaa_dst.a >= 1.0) != datm) discard;
+    }
+#endif
 
     if (pc.flags.y != 0u) {
         vec2 tc = uv_q;
@@ -263,10 +270,14 @@ void main() {
 #endif
 
 #ifdef AF3_ROAA_SUBPASS
+#ifndef NO_DISCARD
+    vec4 dst = roaa_dst;
+#else
     vec4 dst = subpassLoad(dsttex);
-    bool pass = gs_alpha_pass(atst, c.a, aref);
+#endif
+    bool af3_keep_dst_a = ((f >> 30) & 1u) != 0u;
     float src_a_out = clamp(fba ? max(c.a, 1.0) : c.a, 0.0, 1.0);
-    float out_a = pass ? src_a_out : dst.a;
+    float out_a = (af3_keep_dst_a && !gs_alpha_pass(atst, c.a, aref)) ? dst.a : src_a_out;
     uint rbm = pc.mesh_pad;
     if (rbm == 0u) {
         out_color = vec4(clamp(c.rgb, 0.0, 2.0), out_a);

@@ -9,6 +9,9 @@
 #include "ps2_settings.h"
 #include "ps2_touch.h"
 #include "ps2_ui.h"
+#ifdef PS2_CLEANROOM
+#include "ps2_title_profile.h"
+#endif
 
 #include <math.h>
 #include <pthread.h>
@@ -129,6 +132,14 @@ static float apply_deadband(float rate) {
     return (rate > 0.0f) ? (abs_r - GYRO_DEADBAND_RAD_S) : -(abs_r - GYRO_DEADBAND_RAD_S);
 }
 
+static int gyro_title_supported(void) {
+#ifdef PS2_CLEANROOM
+    return ps2_android_has_title_cap(PS2_TITLE_CAP_CAM_TOUCH);
+#else
+    return 1;
+#endif
+}
+
 static int gyro_view_allowed(int view_mode) {
     if (view_mode < 0 || view_mode > 2) return 0;
     return (ps2_cfg.gyro_view_mask & (1 << view_mode)) != 0 ? 1 : 0;
@@ -205,13 +216,23 @@ void ps2_gyro_init(void) {
             g_accel_available ? "yes" : "no",
             g_accel_name[0] ? g_accel_name : "none");
 
-    if (ps2_cfg.gyro_mode != PS2_GYRO_MODE_OFF && !g_paused && g_gyro_available) {
+    if (gyro_title_supported() && ps2_cfg.gyro_mode != PS2_GYRO_MODE_OFF && !g_paused && g_gyro_available) {
         open_sensors_locked();
     }
     pthread_mutex_unlock(&g_gyro_lock);
 }
 
 void ps2_gyro_tick(void) {
+    if (!gyro_title_supported()) {
+        pthread_mutex_lock(&g_gyro_lock);
+        if (g_gyro_sensor || g_accel_sensor) {
+            close_sensors_locked();
+        }
+        g_active = 0;
+        pthread_mutex_unlock(&g_gyro_lock);
+        ps2_cam_touch_set_gyro_hold(0);
+        return;
+    }
     int mode = ps2_cfg.gyro_mode;
     if (mode != PS2_GYRO_MODE_OFF && ps2_touch_rstick_mode() != PS2_TRSTICK_TOUCH_DRAG) {
         ps2_touch_set_rstick_mode(PS2_TRSTICK_TOUCH_DRAG);

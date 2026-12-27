@@ -7,7 +7,18 @@
 #include "ps2_runtime.h"
 #include "ps2_capture.h"
 #include "ps2_mc_import.h"
+#include "ps2_settings.h"
+#ifdef PS2_ENABLE_CHD
+#include "ps2_chd.h"
+#endif
+#ifdef PS2_CLEANROOM
+#include "ps2_arm64_jit.h"
+#include "ps2_title_profile.h"
+#endif
 
+extern void ps2_memcard_flush_all(void);
+
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +29,7 @@
 #include <SDL3/SDL_system.h>
 #include <jni.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -39,6 +51,481 @@ static atomic_int g_safe_insets[4];
 static atomic_int g_display_rotation;
 static pthread_mutex_t g_update_lock = PTHREAD_MUTEX_INITIALIZER;
 static ps2_update_info g_update_info;
+
+static pthread_mutex_t g_lib_lock = PTHREAD_MUTEX_INITIALIZER;
+static ps2_disc_entry  g_lib_saf[PS2_LIBRARY_MAX_DISCS];
+static int             g_lib_saf_count;
+static ps2_disc_entry  g_lib_local[PS2_LIBRARY_MAX_DISCS];
+static int             g_lib_local_count;
+static ps2_disc_entry  g_lib_merged[PS2_LIBRARY_MAX_DISCS];
+static int             g_lib_merged_count;
+static int             g_lib_scanning;
+static char            g_lib_status_msg[256];
+static int             g_lib_boot_req;
+static char            g_lib_boot_title[24];
+static int             g_boot_wants_library;
+static char            g_boot_target_title[24];
+static char            g_boot_disc_uri[1024];
+
+static int serial_support_code(const char *serial) {
+    if (!serial || !*serial) return 0;
+    if (strcmp(serial, "SLUS-20851") == 0 || strcmp(serial, "SLUS-21346") == 0)
+        return 1;
+    if (strcmp(serial, "SLUS-20152") == 0)
+        return 2;
+    return 0;
+}
+
+static int serial_sort_rank(const ps2_disc_entry *e) {
+    if (strcmp(e->title_id, "SLUS-20851") == 0) return 0;
+    if (strcmp(e->title_id, "SLUS-21346") == 0) return 1;
+    if (strcmp(e->title_id, "SLUS-20152") == 0) return 2;
+    return e->supported ? 3 : 4;
+}
+
+static void rebuild_merged_library_locked(void) {
+    int n = 0;
+    for (int i = 0; i < g_lib_saf_count && n < PS2_LIBRARY_MAX_DISCS; i++) {
+        g_lib_merged[n++] = g_lib_saf[i];
+    }
+    for (int i = 0; i < g_lib_local_count && n < PS2_LIBRARY_MAX_DISCS; i++) {
+        int dup = 0;
+        for (int j = 0; j < n; j++) {
+            if (strcmp(g_lib_merged[j].title_id, g_lib_local[i].title_id) == 0) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup) g_lib_merged[n++] = g_lib_local[i];
+    }
+    for (int i = 0; i < n; i++) {
+        for (int j = i + 1; j < n; j++) {
+            int ri = serial_sort_rank(&g_lib_merged[i]);
+            int rj = serial_sort_rank(&g_lib_merged[j]);
+            if (rj < ri || (rj == ri && strcmp(g_lib_merged[j].title_id, g_lib_merged[i].title_id) < 0)) {
+                ps2_disc_entry tmp = g_lib_merged[i];
+                g_lib_merged[i] = g_lib_merged[j];
+                g_lib_merged[j] = tmp;
+            }
+        }
+    }
+    g_lib_merged_count = n;
+}
+
+static void region_from_serial(const char *serial, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (!serial) { snprintf(out, cap, "UNKNOWN"); return; }
+    if (strncmp(serial, "SLUS", 4) == 0 || strncmp(serial, "SCUS", 4) == 0)
+        snprintf(out, cap, "NTSC-U");
+    else if (strncmp(serial, "SLES", 4) == 0 || strncmp(serial, "SCES", 4) == 0)
+        snprintf(out, cap, "PAL");
+    else if (strncmp(serial, "SLPS", 4) == 0 || strncmp(serial, "SLPM", 4) == 0 || strncmp(serial, "SCPS", 4) == 0)
+        snprintf(out, cap, "NTSC-J");
+    else
+        snprintf(out, cap, "PS2");
+}
+
+static void format_from_name(const char *name, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    size_t len = name ? strlen(name) : 0;
+    if (len >= 4 &&
+        tolower((unsigned char)name[len - 4]) == '.' &&
+        tolower((unsigned char)name[len - 3]) == 'c' &&
+        tolower((unsigned char)name[len - 2]) == 'h' &&
+        tolower((unsigned char)name[len - 1]) == 'd') {
+        snprintf(out, cap, "CHD");
+    } else {
+        snprintf(out, cap, "ISO");
+    }
+}
+
+static int json_get_string(const char *obj, const char *obj_end, const char *key,
+                           char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    out[0] = 0;
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    const char *p = obj;
+    size_t klen = strlen(pat);
+    while (p < obj_end) {
+        const char *hit = strstr(p, pat);
+        if (!hit || hit >= obj_end) return 0;
+        const char *q = hit + klen;
+        while (q < obj_end && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++;
+        if (q >= obj_end || *q != ':') { p = hit + 1; continue; }
+        q++;
+        while (q < obj_end && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++;
+        if (q >= obj_end || *q != '"') return 0;
+        q++;
+        size_t o = 0;
+        while (q < obj_end && *q != '"') {
+            if (*q == '\\' && q + 1 < obj_end) {
+                q++;
+                if (*q == 'n' || *q == 'r' || *q == 't') { q++; continue; }
+            }
+            if (o + 1 < cap) out[o++] = *q;
+            q++;
+        }
+        out[o] = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int json_get_u64(const char *obj, const char *obj_end, const char *key, uint64_t *out) {
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    const char *p = obj;
+    size_t klen = strlen(pat);
+    while (p < obj_end) {
+        const char *hit = strstr(p, pat);
+        if (!hit || hit >= obj_end) return 0;
+        const char *q = hit + klen;
+        while (q < obj_end && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++;
+        if (q >= obj_end || *q != ':') { p = hit + 1; continue; }
+        q++;
+        while (q < obj_end && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++;
+        if (q >= obj_end || !isdigit((unsigned char)*q)) return 0;
+        *out = strtoull(q, NULL, 10);
+        return 1;
+    }
+    return 0;
+}
+
+static int json_get_bool(const char *obj, const char *obj_end, const char *key, int *out) {
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    const char *p = obj;
+    size_t klen = strlen(pat);
+    while (p < obj_end) {
+        const char *hit = strstr(p, pat);
+        if (!hit || hit >= obj_end) return 0;
+        const char *q = hit + klen;
+        while (q < obj_end && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++;
+        if (q >= obj_end || *q != ':') { p = hit + 1; continue; }
+        q++;
+        while (q < obj_end && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++;
+        if (q + 4 <= obj_end && strncmp(q, "true", 4) == 0) { *out = 1; return 1; }
+        if (q + 5 <= obj_end && strncmp(q, "false", 5) == 0) { *out = 0; return 1; }
+        return 0;
+    }
+    return 0;
+}
+
+static void parse_library_json_locked(const char *json) {
+    g_lib_saf_count = 0;
+    if (!json || !*json) {
+        rebuild_merged_library_locked();
+        return;
+    }
+    const char *p = json;
+    while (*p && g_lib_saf_count < PS2_LIBRARY_MAX_DISCS) {
+        const char *o = strchr(p, '{');
+        if (!o) break;
+        const char *c = o + 1;
+        int in_str = 0;
+        while (*c) {
+            if (*c == '\\' && in_str && c[1]) { c += 2; continue; }
+            if (*c == '"') in_str = !in_str;
+            else if (*c == '}' && !in_str) break;
+            c++;
+        }
+        if (*c != '}') break;
+
+        ps2_disc_entry e;
+        memset(&e, 0, sizeof e);
+        if (json_get_string(o, c, "title_id", e.title_id, sizeof e.title_id) && e.title_id[0]) {
+            json_get_string(o, c, "display_name", e.display_name, sizeof e.display_name);
+            json_get_string(o, c, "format", e.format, sizeof e.format);
+            if (!e.format[0]) format_from_name(e.display_name, e.format, sizeof e.format);
+            region_from_serial(e.title_id, e.region, sizeof e.region);
+            json_get_u64(o, c, "size_bytes", &e.size_bytes);
+            json_get_u64(o, c, "last_played_ms", &e.last_played_ms);
+            int sup = 0;
+            if (json_get_bool(o, c, "supported", &sup))
+                e.supported = sup ? 1 : 0;
+            else
+                e.supported = (serial_support_code(e.title_id) == 1) ? 1 : 0;
+            char sha[80] = "";
+            if (json_get_string(o, c, "verified_sha256", sha, sizeof sha) && sha[0])
+                e.verified = 1;
+            e.is_local_path = 0;
+            g_lib_saf[g_lib_saf_count++] = e;
+        }
+        p = c + 1;
+    }
+    rebuild_merged_library_locked();
+}
+
+static uint32_t probe_rd32le(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int parse_ps2_serial_token(const char *src, char *out, size_t cap) {
+    if (!src || !out || cap < 12) return 0;
+    for (const char *p = src; p[0]; p++) {
+        if (isalpha((unsigned char)p[0]) && isalpha((unsigned char)p[1]) &&
+            isalpha((unsigned char)p[2]) && isalpha((unsigned char)p[3]) &&
+            (p[4] == '_' || p[4] == '-') &&
+            isdigit((unsigned char)p[5]) && isdigit((unsigned char)p[6]) &&
+            isdigit((unsigned char)p[7])) {
+            char d3 = 0, d4 = 0;
+            if (p[8] == '.' && isdigit((unsigned char)p[9]) && isdigit((unsigned char)p[10])) {
+                d3 = p[9]; d4 = p[10];
+            } else if (isdigit((unsigned char)p[8]) && isdigit((unsigned char)p[9])) {
+                d3 = p[8]; d4 = p[9];
+            } else {
+                continue;
+            }
+            snprintf(out, cap, "%c%c%c%c-%c%c%c%c%c",
+                     toupper((unsigned char)p[0]), toupper((unsigned char)p[1]),
+                     toupper((unsigned char)p[2]), toupper((unsigned char)p[3]),
+                     p[5], p[6], p[7], d3, d4);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+#ifdef __ANDROID__
+static int probe_pread_exact(int fd, uint64_t off, uint32_t len, unsigned char *dst) {
+    uint32_t got = 0;
+    while (got < len) {
+        ssize_t r = pread(fd, dst + got, (size_t)(len - got), (off_t)(off + got));
+        if (r <= 0) return -1;
+        got += (uint32_t)r;
+    }
+    return 0;
+}
+
+typedef struct {
+    int fd;
+#ifdef PS2_ENABLE_CHD
+    ps2_chd *chd;
+#endif
+    uint32_t stride;
+    uint32_t payload_off;
+} probe_reader_t;
+
+static int probe_read_sector(probe_reader_t *r, uint32_t lsn, unsigned char dst[2048]) {
+#ifdef PS2_ENABLE_CHD
+    if (r->chd) {
+        return ps2_chd_read_at(r->chd, (uint64_t)lsn * 2048ull, 2048u, dst);
+    }
+#endif
+    return probe_pread_exact(r->fd, (uint64_t)lsn * r->stride + r->payload_off, 2048u, dst);
+}
+
+int ps2_android_probe_disc_fd(int fd, const char *display_name,
+                              char *serial_out, size_t serial_cap,
+                              char *format_out, size_t format_cap) {
+    if (serial_out && serial_cap > 0) serial_out[0] = 0;
+    if (format_out && format_cap > 0) format_out[0] = 0;
+    if (fd < 0) return -1;
+
+    probe_reader_t rd;
+    memset(&rd, 0, sizeof rd);
+    rd.fd = fd;
+    rd.stride = 2048u;
+    rd.payload_off = 0u;
+
+    int is_chd = 0;
+#ifdef PS2_ENABLE_CHD
+    if (ps2_chd_probe_fd(fd)) {
+        rd.chd = ps2_chd_open_fd(fd, (display_name && *display_name) ? display_name : "disc.chd");
+        if (!rd.chd) return -1;
+        is_chd = 1;
+        if (format_out && format_cap > 0) snprintf(format_out, format_cap, "CHD");
+    }
+#endif
+
+    unsigned char pvd[2048];
+    int pvd_ok = 0;
+    if (is_chd) {
+        if (probe_read_sector(&rd, 16u, pvd) == 0 && pvd[0] == 1 && memcmp(pvd + 1, "CD001", 5) == 0) {
+            pvd_ok = 1;
+        }
+    } else {
+        if (format_out && format_cap > 0) snprintf(format_out, format_cap, "ISO");
+        static const struct { uint32_t stride; uint32_t off; } k_iso_fmts[] = {
+            { 2048u, 0u },
+            { 2352u, 16u },
+            { 2352u, 24u },
+        };
+        for (size_t i = 0; i < sizeof(k_iso_fmts) / sizeof(k_iso_fmts[0]); i++) {
+            rd.stride = k_iso_fmts[i].stride;
+            rd.payload_off = k_iso_fmts[i].off;
+            if (probe_read_sector(&rd, 16u, pvd) == 0 &&
+                pvd[0] == 1 && memcmp(pvd + 1, "CD001", 5) == 0) {
+                pvd_ok = 1;
+                break;
+            }
+        }
+    }
+
+    int rc = -1;
+    char serial[24] = "";
+    if (pvd_ok) {
+        uint32_t root_lsn  = probe_rd32le(pvd + 156 + 2);
+        uint32_t root_size = probe_rd32le(pvd + 156 + 10);
+        uint32_t sectors   = (root_size + 2047u) / 2048u;
+        if (sectors > 16u) sectors = 16u;
+
+        uint32_t cnf_lsn = 0u, cnf_size = 0u;
+        char fallback_serial[24] = "";
+        unsigned char dirbuf[2048];
+
+        for (uint32_t s = 0; s < sectors; s++) {
+            if (probe_read_sector(&rd, root_lsn + s, dirbuf) != 0) break;
+            uint32_t off = 0;
+            while (off < 2048u) {
+                uint8_t reclen = dirbuf[off];
+                if (reclen == 0 || off + reclen > 2048u) break;
+                uint32_t elsn  = probe_rd32le(dirbuf + off + 2);
+                uint32_t esize = probe_rd32le(dirbuf + off + 10);
+                uint8_t nlen   = dirbuf[off + 32];
+                if (nlen > 0 && off + 33u + nlen <= 2048u &&
+                    !(nlen == 1 && (dirbuf[off + 33] == 0 || dirbuf[off + 33] == 1))) {
+                    char name[128];
+                    uint32_t copy_n = nlen < sizeof(name) - 1 ? nlen : (uint32_t)(sizeof(name) - 1);
+                    memcpy(name, dirbuf + off + 33, copy_n);
+                    name[copy_n] = 0;
+                    for (uint32_t i = 0; i < copy_n; i++) {
+                        if (name[i] == ';') { name[i] = 0; break; }
+                    }
+                    if (!(dirbuf[off + 25] & 2u)) {
+                        if (strcasecmp(name, "SYSTEM.CNF") == 0) {
+                            cnf_lsn = elsn;
+                            cnf_size = esize;
+                        } else if (!fallback_serial[0]) {
+                            char cand[24] = "";
+                            if (parse_ps2_serial_token(name, cand, sizeof cand) &&
+                                serial_support_code(cand) > 0) {
+                                snprintf(fallback_serial, sizeof fallback_serial, "%s", cand);
+                            }
+                        }
+                    }
+                }
+                off += reclen;
+            }
+        }
+
+        if (cnf_lsn > 0 && cnf_size > 0) {
+            unsigned char cnf[2049];
+            if (probe_read_sector(&rd, cnf_lsn, cnf) == 0) {
+                size_t len = cnf_size < 2048u ? (size_t)cnf_size : 2048u;
+                cnf[len] = 0;
+                char *line = (char *)cnf;
+                while (*line) {
+                    char *eol = strpbrk(line, "\r\n");
+                    if (eol) *eol = 0;
+                    if (strncasecmp(line, "BOOT2", 5) == 0) {
+                        if (parse_ps2_serial_token(line, serial, sizeof serial)) break;
+                    }
+                    if (!eol) break;
+                    line = eol + 1;
+                    while (*line == '\r' || *line == '\n') line++;
+                }
+            }
+        }
+        if (!serial[0] && fallback_serial[0]) {
+            snprintf(serial, sizeof serial, "%s", fallback_serial);
+        }
+        if (serial[0]) {
+            if (serial_out && serial_cap > 0) snprintf(serial_out, serial_cap, "%s", serial);
+            rc = serial_support_code(serial);
+        }
+    }
+
+#ifdef PS2_ENABLE_CHD
+    if (rd.chd) ps2_chd_close(rd.chd);
+#endif
+    return rc;
+}
+
+int ps2_android_probe_disc_path(const char *path,
+                                char *serial_out, size_t serial_cap,
+                                char *format_out, size_t format_cap,
+                                uint64_t *size_out) {
+    if (size_out) *size_out = 0;
+    if (!path || !*path) return -1;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    if (size_out) *size_out = (uint64_t)st.st_size;
+    const char *base = strrchr(path, '/');
+    int rc = ps2_android_probe_disc_fd(fd, base ? base + 1 : path,
+                                       serial_out, serial_cap, format_out, format_cap);
+    close(fd);
+    return rc;
+}
+
+static int ends_with_ci(const char *s, const char *suf);
+
+void ps2_android_scan_local_discs(void) {
+    ps2_disc_entry found[PS2_LIBRARY_MAX_DISCS];
+    int nf = 0;
+    const char *ext = ps2_android_external_dir();
+    DIR *d = opendir(ext);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL && nf < PS2_LIBRARY_MAX_DISCS) {
+            if (e->d_name[0] == '.') continue;
+            if (!ends_with_ci(e->d_name, ".iso") && !ends_with_ci(e->d_name, ".chd")) continue;
+            char full[1200];
+            snprintf(full, sizeof full, "%s/%s", ext, e->d_name);
+            char serial[24] = "", fmt[8] = "";
+            uint64_t fsz = 0;
+            int rc = ps2_android_probe_disc_path(full, serial, sizeof serial, fmt, sizeof fmt, &fsz);
+            if (rc == 1 || rc == 2) {
+                int dup = 0;
+                for (int i = 0; i < nf; i++) {
+                    if (strcmp(found[i].title_id, serial) == 0) { dup = 1; break; }
+                }
+                if (!dup) {
+                    ps2_disc_entry *en = &found[nf++];
+                    memset(en, 0, sizeof *en);
+                    snprintf(en->title_id, sizeof en->title_id, "%s", serial);
+                    snprintf(en->display_name, sizeof en->display_name, "%s", e->d_name);
+                    snprintf(en->local_path, sizeof en->local_path, "%s", full);
+                    snprintf(en->format, sizeof en->format, "%s", fmt[0] ? fmt : "ISO");
+                    region_from_serial(serial, en->region, sizeof en->region);
+                    en->size_bytes = fsz;
+                    en->supported = (rc == 1) ? 1 : 0;
+                    en->is_local_path = 1;
+                }
+            }
+        }
+        closedir(d);
+    }
+    pthread_mutex_lock(&g_lib_lock);
+    g_lib_local_count = nf;
+    for (int i = 0; i < nf; i++) g_lib_local[i] = found[i];
+    rebuild_merged_library_locked();
+    pthread_mutex_unlock(&g_lib_lock);
+}
+#else
+int ps2_android_probe_disc_fd(int fd, const char *display_name,
+                              char *serial_out, size_t serial_cap,
+                              char *format_out, size_t format_cap) {
+    (void)fd; (void)display_name;
+    if (serial_out && serial_cap > 0) serial_out[0] = 0;
+    if (format_out && format_cap > 0) format_out[0] = 0;
+    return -1;
+}
+int ps2_android_probe_disc_path(const char *path,
+                                char *serial_out, size_t serial_cap,
+                                char *format_out, size_t format_cap,
+                                uint64_t *size_out) {
+    (void)path;
+    if (serial_out && serial_cap > 0) serial_out[0] = 0;
+    if (format_out && format_cap > 0) format_out[0] = 0;
+    if (size_out) *size_out = 0;
+    return -1;
+}
+void ps2_android_scan_local_discs(void) {}
+#endif
 
 #ifdef __ANDROID__
 static int path_exists(const char *p) {
@@ -117,11 +604,23 @@ void ps2_android_init_paths(void) {
         static const char *const k_legacy_cache[] = {
             "ps2_image.bin",
             "ps2_image.meta",
+            "ps2_elf_meta.bin",
             "ac5_arm64_cache.bin",
             "ac5_pipelines.cache",
         };
         for (size_t i = 0; i < sizeof(k_legacy_cache) / sizeof(k_legacy_cache[0]); i++) {
             migrate_legacy_cache_file(g_internal_dir, g_cache_dir, k_legacy_cache[i]);
+        }
+    }
+
+    {
+        char old_cfg[1200], new_cfg[1200];
+        snprintf(old_cfg, sizeof old_cfg, "%s/ac5_settings.ini", g_internal_dir);
+        snprintf(new_cfg, sizeof new_cfg, "%s/aeroee_settings.ini", g_internal_dir);
+        if (file_exists(old_cfg) && !file_exists(new_cfg)) {
+            if (rename(old_cfg, new_cfg) == 0) {
+                ps2_log("android: migrated settings %s -> %s", old_cfg, new_cfg);
+            }
         }
     }
 
@@ -133,7 +632,7 @@ void ps2_android_init_paths(void) {
     ps2_mkdir_p(buf);
     setenv("PS2_MOD_DIR", buf, 0);
 
-    snprintf(buf, sizeof buf, "%s/ac5_settings.ini", g_internal_dir);
+    snprintf(buf, sizeof buf, "%s/aeroee_settings.ini", g_internal_dir);
     setenv("PS2_SETTINGS_FILE", buf, 0);
 
     snprintf(buf, sizeof buf, "%s/ac5_pipelines", g_cache_dir);
@@ -499,6 +998,276 @@ void ps2_android_clear_saved_iso(void) {
     (*env)->DeleteLocalRef(env, act);
 }
 
+static jclass get_activity_class(JNIEnv **out_env, jobject *out_act);
+
+static void copy_jstring(JNIEnv *env, jstring jstr, char *dst, size_t cap);
+
+JNIEXPORT jstring JNICALL
+Java_com_aeroee_android_AeroActivity_nativeProbeDiscFd(
+    JNIEnv *env, jclass cls, jint fd, jstring jname) {
+    char name[256], serial[24], fmt[8], out[64];
+    (void)cls;
+    copy_jstring(env, jname, name, sizeof name);
+    int rc = ps2_android_probe_disc_fd((int)fd, name, serial, sizeof serial, fmt, sizeof fmt);
+    if ((int)fd >= 0) close((int)fd);
+    snprintf(out, sizeof out, "%d|%s|%s", rc, serial, fmt);
+    return (*env)->NewStringUTF(env, out);
+}
+
+JNIEXPORT void JNICALL
+Java_com_aeroee_android_AeroActivity_nativeOnLibraryUpdated(
+    JNIEnv *env, jclass cls, jstring jjson, jboolean scanning, jstring jstatus) {
+    (void)cls;
+    const char *json_utf = jjson ? (*env)->GetStringUTFChars(env, jjson, NULL) : NULL;
+    char status[256];
+    copy_jstring(env, jstatus, status, sizeof status);
+
+    pthread_mutex_lock(&g_lib_lock);
+    if (json_utf) parse_library_json_locked(json_utf);
+    g_lib_scanning = scanning ? 1 : 0;
+    if (status[0]) snprintf(g_lib_status_msg, sizeof g_lib_status_msg, "%s", status);
+    else if (!scanning) g_lib_status_msg[0] = 0;
+    pthread_mutex_unlock(&g_lib_lock);
+
+    if (json_utf) (*env)->ReleaseStringUTFChars(env, jjson, json_utf);
+}
+
+JNIEXPORT void JNICALL
+Java_com_aeroee_android_AeroActivity_nativeSetBootIntent(
+    JNIEnv *env, jclass cls, jboolean open_library, jstring jtitle_id, jstring jdisc_uri) {
+    (void)cls;
+    char tid[24], uri[1024];
+    copy_jstring(env, jtitle_id, tid, sizeof tid);
+    copy_jstring(env, jdisc_uri, uri, sizeof uri);
+    pthread_mutex_lock(&g_lib_lock);
+    g_boot_wants_library = open_library ? 1 : 0;
+    snprintf(g_boot_target_title, sizeof g_boot_target_title, "%s", tid);
+    snprintf(g_boot_disc_uri, sizeof g_boot_disc_uri, "%s", uri);
+    pthread_mutex_unlock(&g_lib_lock);
+    ps2_log("android: boot intent open_library=%d title_id=%s disc_uri=%s",
+            open_library ? 1 : 0, tid[0] ? tid : "-", uri[0] ? "set" : "-");
+}
+
+void ps2_android_open_folder_picker(void) {
+    JNIEnv *env = NULL;
+    jobject act = NULL;
+    jclass cls = get_activity_class(&env, &act);
+    if (!cls) return;
+    jmethodID mid = (*env)->GetStaticMethodID(env, cls, "openFolderPicker", "()V");
+    if ((*env)->ExceptionCheck(env) || !mid) {
+        (*env)->ExceptionClear(env);
+    } else {
+        (*env)->CallStaticVoidMethod(env, cls, mid);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    }
+    (*env)->DeleteLocalRef(env, cls);
+    (*env)->DeleteLocalRef(env, act);
+}
+
+void ps2_android_rescan_folder(void) {
+    JNIEnv *env = NULL;
+    jobject act = NULL;
+    jclass cls = get_activity_class(&env, &act);
+    if (!cls) return;
+    jmethodID mid = (*env)->GetStaticMethodID(env, cls, "rescanSavedFolder", "()V");
+    if ((*env)->ExceptionCheck(env) || !mid) {
+        (*env)->ExceptionClear(env);
+    } else {
+        (*env)->CallStaticVoidMethod(env, cls, mid);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    }
+    (*env)->DeleteLocalRef(env, cls);
+    (*env)->DeleteLocalRef(env, act);
+}
+
+void ps2_android_library_remove(const char *title_id) {
+    if (!title_id || !*title_id) return;
+    JNIEnv *env = NULL;
+    jobject act = NULL;
+    jclass cls = get_activity_class(&env, &act);
+    if (cls) {
+        jmethodID mid = (*env)->GetStaticMethodID(
+            env, cls, "removeLibraryDisc", "(Ljava/lang/String;)V");
+        if (!(*env)->ExceptionCheck(env) && mid) {
+            jstring jtid = (*env)->NewStringUTF(env, title_id);
+            if (jtid) {
+                (*env)->CallStaticVoidMethod(env, cls, mid, jtid);
+                if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+                (*env)->DeleteLocalRef(env, jtid);
+            }
+        } else {
+            (*env)->ExceptionClear(env);
+        }
+        (*env)->DeleteLocalRef(env, cls);
+        (*env)->DeleteLocalRef(env, act);
+    }
+    pthread_mutex_lock(&g_lib_lock);
+    int w = 0;
+    for (int i = 0; i < g_lib_local_count; i++) {
+        if (strcmp(g_lib_local[i].title_id, title_id) != 0)
+            g_lib_local[w++] = g_lib_local[i];
+    }
+    g_lib_local_count = w;
+    rebuild_merged_library_locked();
+    pthread_mutex_unlock(&g_lib_lock);
+}
+
+int ps2_android_open_library_disc_fd(const char *title_id,
+                                     char *name_out, size_t name_cap,
+                                     char *local_path_out, size_t path_cap) {
+    if (name_out && name_cap > 0) name_out[0] = 0;
+    if (local_path_out && path_cap > 0) local_path_out[0] = 0;
+    if (!title_id || !*title_id) return -1;
+
+    int fd = -1;
+    JNIEnv *env = NULL;
+    jobject act = NULL;
+    jclass cls = get_activity_class(&env, &act);
+    if (cls) {
+        jstring jtid = (*env)->NewStringUTF(env, title_id);
+        if (jtid) {
+            jmethodID mid_fd = (*env)->GetStaticMethodID(
+                env, cls, "openLibraryDiscFd", "(Ljava/lang/String;)I");
+            if (!(*env)->ExceptionCheck(env) && mid_fd) {
+                fd = (int)(*env)->CallStaticIntMethod(env, cls, mid_fd, jtid);
+                if ((*env)->ExceptionCheck(env)) {
+                    (*env)->ExceptionClear(env);
+                    fd = -1;
+                }
+            } else {
+                (*env)->ExceptionClear(env);
+            }
+            if (fd >= 0 && name_out && name_cap > 0) {
+                jmethodID mid_nm = (*env)->GetStaticMethodID(
+                    env, cls, "getLibraryDiscName", "(Ljava/lang/String;)Ljava/lang/String;");
+                if (!(*env)->ExceptionCheck(env) && mid_nm) {
+                    jstring jnm = (jstring)(*env)->CallStaticObjectMethod(env, cls, mid_nm, jtid);
+                    if (!(*env)->ExceptionCheck(env) && jnm) {
+                        copy_jstring(env, jnm, name_out, name_cap);
+                        (*env)->DeleteLocalRef(env, jnm);
+                    } else {
+                        (*env)->ExceptionClear(env);
+                    }
+                } else {
+                    (*env)->ExceptionClear(env);
+                }
+            }
+            (*env)->DeleteLocalRef(env, jtid);
+        }
+        (*env)->DeleteLocalRef(env, cls);
+        (*env)->DeleteLocalRef(env, act);
+    }
+
+    if (fd >= 0) return fd;
+
+    pthread_mutex_lock(&g_lib_lock);
+    for (int i = 0; i < g_lib_merged_count; i++) {
+        if (strcmp(g_lib_merged[i].title_id, title_id) == 0 &&
+            g_lib_merged[i].is_local_path && g_lib_merged[i].local_path[0]) {
+            if (local_path_out && path_cap > 0)
+                snprintf(local_path_out, path_cap, "%s", g_lib_merged[i].local_path);
+            if (name_out && name_cap > 0)
+                snprintf(name_out, name_cap, "%s", g_lib_merged[i].display_name);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lib_lock);
+    return -1;
+}
+
+void ps2_android_library_mark_verified(const char *title_id, const char *sha256_hex) {
+    if (!title_id || !*title_id || !sha256_hex || !*sha256_hex) return;
+    JNIEnv *env = NULL;
+    jobject act = NULL;
+    jclass cls = get_activity_class(&env, &act);
+    if (!cls) return;
+    jmethodID mid = (*env)->GetStaticMethodID(
+        env, cls, "markDiscVerified", "(Ljava/lang/String;Ljava/lang/String;)V");
+    if (!(*env)->ExceptionCheck(env) && mid) {
+        jstring jtid = (*env)->NewStringUTF(env, title_id);
+        jstring jsha = (*env)->NewStringUTF(env, sha256_hex);
+        if (jtid && jsha) {
+            (*env)->CallStaticVoidMethod(env, cls, mid, jtid, jsha);
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        }
+        if (jtid) (*env)->DeleteLocalRef(env, jtid);
+        if (jsha) (*env)->DeleteLocalRef(env, jsha);
+    } else {
+        (*env)->ExceptionClear(env);
+    }
+    (*env)->DeleteLocalRef(env, cls);
+    (*env)->DeleteLocalRef(env, act);
+}
+
+int ps2_android_open_direct_boot_uri_fd(char *name_out, size_t cap) {
+    char uri[1024];
+    if (name_out && cap > 0) name_out[0] = 0;
+    pthread_mutex_lock(&g_lib_lock);
+    snprintf(uri, sizeof uri, "%s", g_boot_disc_uri);
+    g_boot_disc_uri[0] = 0;
+    pthread_mutex_unlock(&g_lib_lock);
+    if (!uri[0]) return -1;
+
+    int fd = -1;
+    JNIEnv *env = NULL;
+    jobject act = NULL;
+    jclass cls = get_activity_class(&env, &act);
+    if (!cls) return -1;
+    jmethodID mid = (*env)->GetStaticMethodID(
+        env, cls, "openDirectUriFd", "(Ljava/lang/String;)I");
+    if (!(*env)->ExceptionCheck(env) && mid) {
+        jstring juri = (*env)->NewStringUTF(env, uri);
+        if (juri) {
+            fd = (int)(*env)->CallStaticIntMethod(env, cls, mid, juri);
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+                fd = -1;
+            }
+            (*env)->DeleteLocalRef(env, juri);
+        }
+    } else {
+        (*env)->ExceptionClear(env);
+    }
+    (*env)->DeleteLocalRef(env, cls);
+    (*env)->DeleteLocalRef(env, act);
+    if (fd >= 0 && name_out && cap > 0) snprintf(name_out, cap, "disc.iso");
+    return fd;
+}
+
+static void invoke_relaunch_app(int open_library, const char *title_id) {
+    if (ps2_settings_save_pending()) ps2_settings_save();
+    ps2_memcard_flush_all();
+#ifdef PS2_CLEANROOM
+    ps2_arm64_jit_save_cache();
+#endif
+    JNIEnv *env = NULL;
+    jobject act = NULL;
+    jclass cls = get_activity_class(&env, &act);
+    if (!cls) return;
+    jmethodID mid = (*env)->GetStaticMethodID(
+        env, cls, "relaunchApp", "(ZLjava/lang/String;)V");
+    if (!(*env)->ExceptionCheck(env) && mid) {
+        jstring jtid = (*env)->NewStringUTF(env, title_id ? title_id : "");
+        if (jtid) {
+            (*env)->CallStaticVoidMethod(env, cls, mid, open_library ? JNI_TRUE : JNI_FALSE, jtid);
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+            (*env)->DeleteLocalRef(env, jtid);
+        }
+    } else {
+        (*env)->ExceptionClear(env);
+    }
+    (*env)->DeleteLocalRef(env, cls);
+    (*env)->DeleteLocalRef(env, act);
+}
+
+void ps2_android_switch_to_library(void) {
+    invoke_relaunch_app(1, "");
+}
+
+void ps2_android_switch_to_title(const char *title_id) {
+    invoke_relaunch_app(0, title_id ? title_id : "");
+}
+
 int ps2_android_take_picked_iso_fd(char *name_out, size_t cap) {
     pthread_mutex_lock(&g_setup_lock);
     int fd = g_picked_iso_fd;
@@ -511,6 +1280,26 @@ int ps2_android_take_picked_iso_fd(char *name_out, size_t cap) {
 }
 #else
 void ps2_android_open_iso_picker(void) {}
+void ps2_android_open_folder_picker(void) {}
+void ps2_android_rescan_folder(void) {}
+void ps2_android_library_remove(const char *title_id) { (void)title_id; }
+int ps2_android_open_library_disc_fd(const char *title_id,
+                                     char *name_out, size_t name_cap,
+                                     char *local_path_out, size_t path_cap) {
+    (void)title_id;
+    if (name_out && name_cap > 0) name_out[0] = 0;
+    if (local_path_out && path_cap > 0) local_path_out[0] = 0;
+    return -1;
+}
+void ps2_android_library_mark_verified(const char *title_id, const char *sha256_hex) {
+    (void)title_id; (void)sha256_hex;
+}
+int ps2_android_open_direct_boot_uri_fd(char *name_out, size_t cap) {
+    if (name_out && cap > 0) name_out[0] = 0;
+    return -1;
+}
+void ps2_android_switch_to_library(void) {}
+void ps2_android_switch_to_title(const char *title_id) { (void)title_id; }
 void ps2_android_open_save_picker(void) {}
 void ps2_android_open_save_exporter(const char *suggested_name) { (void)suggested_name; }
 int ps2_android_open_saved_iso_fd(char *name_out, size_t cap) {
@@ -523,6 +1312,110 @@ int ps2_android_take_picked_iso_fd(char *name_out, size_t cap) {
     return -1;
 }
 #endif
+
+int ps2_android_library_count(void) {
+    pthread_mutex_lock(&g_lib_lock);
+    int n = g_lib_merged_count;
+    pthread_mutex_unlock(&g_lib_lock);
+    return n;
+}
+
+int ps2_android_library_get_entries(ps2_disc_entry *out, int max_entries) {
+    if (!out || max_entries <= 0) return 0;
+    pthread_mutex_lock(&g_lib_lock);
+    int n = g_lib_merged_count < max_entries ? g_lib_merged_count : max_entries;
+    for (int i = 0; i < n; i++) out[i] = g_lib_merged[i];
+    pthread_mutex_unlock(&g_lib_lock);
+    return n;
+}
+
+int ps2_android_library_scanning(void) {
+    pthread_mutex_lock(&g_lib_lock);
+    int s = g_lib_scanning;
+    pthread_mutex_unlock(&g_lib_lock);
+    return s;
+}
+
+const char *ps2_android_library_status_msg(void) {
+    static __thread char tls_lib_msg[256];
+    pthread_mutex_lock(&g_lib_lock);
+    snprintf(tls_lib_msg, sizeof tls_lib_msg, "%s", g_lib_status_msg);
+    pthread_mutex_unlock(&g_lib_lock);
+    return tls_lib_msg;
+}
+
+void ps2_android_library_request_boot(const char *title_id) {
+    if (!title_id || !*title_id) return;
+    pthread_mutex_lock(&g_lib_lock);
+    snprintf(g_lib_boot_title, sizeof g_lib_boot_title, "%s", title_id);
+    g_lib_boot_req = 1;
+    pthread_mutex_unlock(&g_lib_lock);
+}
+
+int ps2_android_take_boot_request(char *title_id_out, size_t cap) {
+    pthread_mutex_lock(&g_lib_lock);
+    int req = g_lib_boot_req;
+    if (req) {
+        g_lib_boot_req = 0;
+        if (title_id_out && cap > 0) snprintf(title_id_out, cap, "%s", g_lib_boot_title);
+    }
+    pthread_mutex_unlock(&g_lib_lock);
+    return req;
+}
+
+int ps2_android_boot_wants_library(void) {
+    pthread_mutex_lock(&g_lib_lock);
+    int w = g_boot_wants_library;
+    pthread_mutex_unlock(&g_lib_lock);
+    return w;
+}
+
+int ps2_android_boot_target_title(char *out, size_t cap) {
+    if (out && cap > 0) out[0] = 0;
+    pthread_mutex_lock(&g_lib_lock);
+    int has = g_boot_target_title[0] ? 1 : 0;
+    if (has && out && cap > 0) snprintf(out, cap, "%s", g_boot_target_title);
+    pthread_mutex_unlock(&g_lib_lock);
+    return has;
+}
+
+void ps2_android_get_active_or_pending_serial(char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+#ifdef PS2_CLEANROOM
+    const ps2_title_profile_t *prof = ps2_title_get_active();
+    if (prof && prof->serial && prof->serial[0]) {
+        snprintf(out, cap, "%s", prof->serial);
+        return;
+    }
+#endif
+    pthread_mutex_lock(&g_lib_lock);
+    if (g_lib_boot_title[0]) {
+        snprintf(out, cap, "%s", g_lib_boot_title);
+    } else if (g_boot_target_title[0]) {
+        snprintf(out, cap, "%s", g_boot_target_title);
+    }
+    pthread_mutex_unlock(&g_lib_lock);
+}
+
+void ps2_android_clear_pending_boot_title(void) {
+    pthread_mutex_lock(&g_lib_lock);
+    g_lib_boot_title[0] = 0;
+    pthread_mutex_unlock(&g_lib_lock);
+}
+
+uint32_t ps2_android_active_title_caps(void) {
+#ifdef PS2_CLEANROOM
+    const ps2_title_profile_t *prof = ps2_title_get_active();
+    return prof ? prof->caps : 0u;
+#else
+    return 0x7Fu;
+#endif
+}
+
+int ps2_android_has_title_cap(uint32_t cap_mask) {
+    return (ps2_android_active_title_caps() & cap_mask) == cap_mask ? 1 : 0;
+}
 
 void ps2_android_request_rescan(void) {
     atomic_store(&g_rescan_req, 1);

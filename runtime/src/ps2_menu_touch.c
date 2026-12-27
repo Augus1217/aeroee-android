@@ -8,6 +8,12 @@
 #include "ps2_perf.h"
 #include "ps2_hle.h"
 #include "ps2_ui.h"
+#ifdef __ANDROID__
+#include "ps2_android.h"
+#ifdef PS2_CLEANROOM
+#include "ps2_title_profile.h"
+#endif
+#endif
 
 #include <ctype.h>
 #include <math.h>
@@ -354,11 +360,20 @@ static void fill_host_rect(const ps2_present_rect *pr,
     if (hy1) *hy1 = y1 * sy;
 }
 
+static int menu_touch_supported(void) {
+#if defined(__ANDROID__) && defined(PS2_CLEANROOM)
+    return ps2_android_has_title_cap(PS2_TITLE_CAP_MENU_TOUCH);
+#else
+    return 1;
+#endif
+}
+
 /* ---- Public API ---- */
 
 void ps2_menu_touch_note_scene(uint32_t obj, uint32_t tab,
                                uint32_t major, uint32_t minor, uint32_t fn) {
     (void)obj;
+    if (!menu_touch_supported()) return;
     if (tab != AC5_UI_SCENE_TABLE) return;
     u64 now = ps2_kernel_vblank_count();
     atomic_store_explicit(&g_ui_seen, 1, memory_order_relaxed);
@@ -376,6 +391,7 @@ void ps2_menu_touch_note_scene(uint32_t obj, uint32_t tab,
 }
 
 int ps2_menu_touch_screen_mode(void) {
+    if (!menu_touch_supported()) return PS2_TOUCH_SCREEN_NORMAL;
     u64 now = ps2_kernel_vblank_count();
     if (in_flight_now(now)) return PS2_TOUCH_SCREEN_NORMAL;
     if (ps2_menu_touch_is_active()) return PS2_TOUCH_SCREEN_NORMAL;
@@ -419,6 +435,7 @@ int ps2_menu_touch_screen_mode(void) {
 }
 
 int ps2_menu_touch_is_arcade_title(void) {
+    if (!menu_touch_supported()) return 0;
     u64 now = ps2_kernel_vblank_count();
     int ui_seen  = atomic_load_explicit(&g_ui_seen, memory_order_relaxed);
     u32 ui_major = atomic_load_explicit(&g_ui_major, memory_order_relaxed);
@@ -444,11 +461,16 @@ const char *ps2_menu_touch_screen_mode_name(int mode) {
 }
 
 void ps2_menu_touch_set_prompt_replace(int on) {
+    if (!menu_touch_supported()) on = 0;
     atomic_store_explicit(&g_prompt_replace_on, on ? 1 : 0, memory_order_relaxed);
 }
 
 int ps2_menu_touch_get_title_prompt(ps2_title_prompt_state *out) {
     if (!out) return 0;
+    if (!menu_touch_supported()) {
+        memset(out, 0, sizeof *out);
+        return 0;
+    }
     u64 now = ps2_kernel_vblank_count();
     pthread_mutex_lock(&g_lock);
     *out = g_title_prompt;
@@ -469,6 +491,7 @@ int ps2_menu_touch_guest_rect_to_host(float gx0, float gy0, float gx1, float gy1
 }
 
 int ps2_menu_touch_is_active(void) {
+    if (!menu_touch_supported()) return 0;
     u64 now = ps2_kernel_vblank_count();
     if (in_flight_now(now)) return 0;
     pthread_mutex_lock(&g_lock);
@@ -483,8 +506,9 @@ int ps2_menu_touch_in_flight(void) {
 
 int ps2_menu_touch_get_snapshot(ps2_menu_touch_snapshot *out) {
     if (!out) return 0;
-    u64 now = ps2_kernel_vblank_count();
     memset(out, 0, sizeof *out);
+    if (!menu_touch_supported()) return 0;
+    u64 now = ps2_kernel_vblank_count();
     out->in_flight = in_flight_now(now);
 
     pthread_mutex_lock(&g_lock);
@@ -521,6 +545,7 @@ int ps2_menu_touch_hit_test(float norm_x, float norm_y, ps2_menu_touch_hit *out)
     ps2_present_rect pr;
     if (!out) return 0;
     memset(out, 0, sizeof *out);
+    if (!menu_touch_supported()) return 0;
 
     u64 now = ps2_kernel_vblank_count();
     if (in_flight_now(now)) return 0;
@@ -587,7 +612,7 @@ int ps2_menu_touch_hit_test(float norm_x, float norm_y, ps2_menu_touch_hit *out)
 }
 
 int ps2_menu_touch_trigger(const ps2_menu_touch_hit *hit) {
-    if (!hit || !hit->enabled) return 0;
+    if (!menu_touch_supported() || !hit || !hit->enabled) return 0;
     u64 now = ps2_kernel_vblank_count();
     if (in_flight_now(now)) return 0;
 
@@ -624,6 +649,7 @@ int ps2_menu_touch_trigger(const ps2_menu_touch_hit *hit) {
 }
 
 void ps2_menu_touch_trigger_back(void) {
+    if (!menu_touch_supported()) return;
     u64 now = ps2_kernel_vblank_count();
     pthread_mutex_lock(&g_lock);
     if (active_locked(now)) {
@@ -647,7 +673,7 @@ void ps2_menu_touch_cancel(void) {
 }
 
 void ps2_menu_touch_apply(float value[PS2_ACT_COUNT]) {
-    if (!value) return;
+    if (!value || !menu_touch_supported()) return;
     u64 now = ps2_kernel_vblank_count();
 
     pthread_mutex_lock(&g_lock);

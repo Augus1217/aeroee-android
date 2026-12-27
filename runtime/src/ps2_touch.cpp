@@ -12,6 +12,9 @@
 #include "ps2_gyro.h"
 #include "ps2_menu_touch.h"
 #include "ps2_ui_mobile.h"
+#ifdef PS2_CLEANROOM
+#include "ps2_title_profile.h"
+#endif
 #endif
 
 #include "imgui.h"
@@ -139,9 +142,28 @@ struct ResponsiveTouchCfg {
     int   idle_hide_sec = 0;
     int   dual_control_mode = 0;
     ClusterCfg clusters[PS2_TCLUSTER_COUNT];
+    int   custom_colors   = 0;
     unsigned char fill_r = 18,  fill_g = 28,   fill_b = 24;
     unsigned char brd_r  = 150, brd_g  = 232,  brd_b  = 188;
     unsigned char act_r  = 85,  act_g  = 215,  act_b  = 130;
+};
+
+struct TouchPalette {
+    unsigned char fill_r, fill_g, fill_b;
+    unsigned char menu_r, menu_g, menu_b;
+    unsigned char brd_r,  brd_g,  brd_b;
+    unsigned char act_r,  act_g,  act_b;
+    unsigned char hbrd_r, hbrd_g, hbrd_b;
+    unsigned char txt_r,  txt_g,  txt_b;
+    unsigned char knob_r, knob_g, knob_b;
+    unsigned char acc_r,  acc_g,  acc_b;
+    ImVec4 ed_bg;
+    ImVec4 ed_brd;
+    ImVec4 ed_ok;
+    ImVec4 ed_save;
+    ImU32  ed_backdrop;
+    ImU32  ed_label;
+    ImU32  ed_box_dim;
 };
 
 void set_shoulder_pair(ResponsiveTouchCfg &cfg, bool left, float center_ox, float oy,
@@ -220,6 +242,69 @@ struct FingerSlot {
 constexpr int kMaxFingers = 10;
 
 ResponsiveTouchCfg g_cfg;
+
+TouchPalette get_effective_touch_palette() {
+    if (g_cfg.custom_colors) {
+        return {
+            g_cfg.fill_r, g_cfg.fill_g, g_cfg.fill_b,
+            (unsigned char)std::min(255, (int)g_cfg.fill_r + 12),
+            (unsigned char)std::min(255, (int)g_cfg.fill_g + 16),
+            (unsigned char)std::min(255, (int)g_cfg.fill_b + 14),
+            g_cfg.brd_r, g_cfg.brd_g, g_cfg.brd_b,
+            g_cfg.act_r, g_cfg.act_g, g_cfg.act_b,
+            255, 255, 220,
+            240, 245, 238,
+            g_cfg.brd_r, g_cfg.brd_g, g_cfg.brd_b,
+            g_cfg.act_r, g_cfg.act_g, g_cfg.act_b,
+            ImVec4(0.05f, 0.05f, 0.05f, 0.94f),
+            ImVec4(g_cfg.brd_r / 255.0f, g_cfg.brd_g / 255.0f, g_cfg.brd_b / 255.0f, 0.88f),
+            ImVec4(g_cfg.act_r / 255.0f, g_cfg.act_g / 255.0f, g_cfg.act_b / 255.0f, 1.0f),
+            ImVec4(0.20f, 0.25f, 0.22f, 1.0f),
+            IM_COL32(8, 10, 12, 145),
+            IM_COL32(235, 245, 235, 255),
+            IM_COL32(180, 200, 190, 95)
+        };
+    }
+#ifdef __ANDROID__
+    if (ps2_ui_mobile_active_theme_id() == PS2_UI_THEME_YELLOW) {
+        return {
+            24,  20,  12,
+            42,  35,  20,
+            244, 200, 51,
+            235, 178, 28,
+            255, 232, 135,
+            248, 242, 222,
+            235, 215, 150,
+            244, 200, 51,
+            ImVec4(0.055f, 0.047f, 0.031f, 0.94f),
+            ImVec4(0.957f, 0.784f, 0.200f, 0.88f),
+            ImVec4(0.957f, 0.820f, 0.310f, 1.0f),
+            ImVec4(0.38f,  0.30f,  0.07f,  1.0f),
+            IM_COL32(10, 9, 6, 150),
+            IM_COL32(255, 228, 128, 255),
+            IM_COL32(210, 190, 135, 95)
+        };
+    }
+#endif
+    return {
+        18,  28,  24,
+        30,  44,  38,
+        150, 232, 188,
+        85,  215, 130,
+        160, 255, 190,
+        225, 247, 235,
+        180, 225, 200,
+        62,  232, 144,
+        ImVec4(0.03f, 0.055f, 0.07f, 0.94f),
+        ImVec4(0.24f, 0.91f, 0.56f, 0.85f),
+        ImVec4(0.35f, 0.92f, 0.58f, 1.0f),
+        ImVec4(0.10f, 0.42f, 0.25f, 1.0f),
+        IM_COL32(6, 10, 14, 145),
+        IM_COL32(140, 255, 200, 255),
+        IM_COL32(150, 210, 180, 95)
+    };
+}
+
 ComputedButton     g_computed_btns[kNumButtons];
 ComputedStick      g_computed_lstick;
 ComputedStick      g_computed_rstick;
@@ -635,9 +720,11 @@ bool write_layout_file(const char *path) {
     FILE *f = std::fopen(path, "w");
     if (!f) return false;
     std::fprintf(f,
-        "# AC5 Android Port - Responsive Edge-Anchored Touch Layout (v4)\n"
+        "# AeroEE - Responsive Edge-Anchored Touch Layout (v4)\n"
         "# Automatically adapts across phones, foldables, and tablets using isotropic u units.\n\n"
         "format = responsive_v4\n"
+        "theme_version = 3\n"
+        "custom_colors = %d\n"
         "enabled = %d\n"
         "opacity = %.3f\n"
         "scale = %.3f\n"
@@ -659,6 +746,7 @@ bool write_layout_file(const char *path) {
         "safe_margin_x = %.1f   ; -1 = auto safe margin from cutout/aspect\n"
         "safe_margin_y = %.1f   ; -1 = auto safe margin from cutout/density\n\n"
         "; Per-cluster: ox oy scale spread visible\n",
+        g_cfg.custom_colors ? 1 : 0,
         g_enabled ? 1 : 0, (double)g_opacity, (double)g_cfg.scale,
         g_cfg.preset, g_cfg.floating_sticks, g_cfg.dpad_diagonal, g_cfg.snap_grid,
         g_cfg.rstick_mode, g_cfg.cam_zone, (double)g_cfg.cam_sensitivity,
@@ -686,11 +774,12 @@ bool write_layout_file(const char *path) {
     return true;
 }
 
-bool load_layout_file(const char *path, int *format_ver_out = nullptr) {
+bool load_layout_file(const char *path, int *format_ver_out = nullptr, int *theme_ver_out = nullptr) {
     FILE *f = std::fopen(path, "r");
     if (!f) return false;
 
     int fmt_ver = 1;
+    int theme_ver = 1;
     ResponsiveTouchCfg next;
     init_default_cfg(next);
     bool next_enabled = g_enabled;
@@ -737,6 +826,10 @@ bool load_layout_file(const char *path, int *format_ver_out = nullptr) {
             if (std::strcmp(val, "responsive_v4") == 0) fmt_ver = 4;
             else if (std::strcmp(val, "responsive_v3") == 0) fmt_ver = 3;
             else if (std::strcmp(val, "responsive_v2") == 0) fmt_ver = 2;
+        } else if (std::strcmp(key, "theme_version") == 0) {
+            theme_ver = std::atoi(val);
+        } else if (std::strcmp(key, "custom_colors") == 0) {
+            next.custom_colors = (std::atoi(val) != 0) ? 1 : 0;
         } else if (std::strcmp(key, "enabled") == 0) {
             next_enabled = (std::atoi(val) != 0);
         } else if (std::strcmp(key, "opacity") == 0) {
@@ -855,11 +948,15 @@ bool load_layout_file(const char *path, int *format_ver_out = nullptr) {
                                 legacy_system.visible);
             }
         }
+        if (theme_ver < 3) {
+            next.custom_colors = 0;
+        }
         g_cfg = next;
         g_enabled = next_enabled;
         g_opacity = next_opacity;
     }
     if (format_ver_out) *format_ver_out = fmt_ver;
+    if (theme_ver_out) *theme_ver_out = theme_ver;
     return true;
 }
 #endif
@@ -897,6 +994,9 @@ void clear_all_touches(void) {
 
 bool is_dual_cam_only(void) {
 #ifdef __ANDROID__
+#ifdef PS2_CLEANROOM
+    if (!ps2_android_has_title_cap(PS2_TITLE_CAP_CAM_TOUCH)) return false;
+#endif
     if (!g_cfg.dual_control_mode || g_editor_active) return false;
     return (!g_enabled || g_auto_hidden);
 #else
@@ -1167,12 +1267,13 @@ void draw_stick(ImDrawList *dl, const ComputedStick &sz, float sx, float sy,
     ImVec2 ctr(sz.cx, sz.cy);
     ImVec2 act_ctr(held ? ox : sz.cx, held ? oy : sz.cy);
     float r = sz.r;
-    ImU32 fill_col = IM_COL32(g_cfg.fill_r, g_cfg.fill_g, g_cfg.fill_b, (int)(eff_alpha * 110.0f));
-    ImU32 ring_col = held ? IM_COL32(g_cfg.act_r, g_cfg.act_g, g_cfg.act_b, (int)(eff_alpha * 240.0f))
-                          : IM_COL32(g_cfg.brd_r, g_cfg.brd_g, g_cfg.brd_b, (int)(eff_alpha * 175.0f));
-    ImU32 cross_col = IM_COL32(g_cfg.brd_r, g_cfg.brd_g, g_cfg.brd_b, (int)(eff_alpha * 85.0f));
-    ImU32 knob_fill = held ? IM_COL32(g_cfg.act_r, g_cfg.act_g, g_cfg.act_b, (int)(eff_alpha * 190.0f))
-                           : IM_COL32(180, 225, 200, (int)(eff_alpha * 120.0f));
+    const TouchPalette pal = get_effective_touch_palette();
+    ImU32 fill_col = IM_COL32(pal.fill_r, pal.fill_g, pal.fill_b, (int)(eff_alpha * 110.0f));
+    ImU32 ring_col = held ? IM_COL32(pal.act_r, pal.act_g, pal.act_b, (int)(eff_alpha * 240.0f))
+                          : IM_COL32(pal.brd_r, pal.brd_g, pal.brd_b, (int)(eff_alpha * 175.0f));
+    ImU32 cross_col = IM_COL32(pal.brd_r, pal.brd_g, pal.brd_b, (int)(eff_alpha * 85.0f));
+    ImU32 knob_fill = held ? IM_COL32(pal.act_r, pal.act_g, pal.act_b, (int)(eff_alpha * 190.0f))
+                           : IM_COL32(pal.knob_r, pal.knob_g, pal.knob_b, (int)(eff_alpha * 125.0f));
 
     dl->AddCircleFilled(ctr, r, fill_col, 40);
     dl->AddCircle(ctr, r, ring_col, 40, held ? 2.4f : 1.6f);
@@ -1210,16 +1311,17 @@ void draw_custom_pill(ImDrawList *dl, const ComputedButton &b, const char *label
     ImVec2 ctr(b.cx, b.cy);
     float r = b.r;
 
+    const TouchPalette pal = get_effective_touch_palette();
     ImU32 fill_col = held
-        ? IM_COL32(g_cfg.act_r, g_cfg.act_g, g_cfg.act_b, (int)(alpha * 185.0f))
-        : (is_menu ? IM_COL32(g_cfg.fill_r + 12, g_cfg.fill_g + 16, g_cfg.fill_b + 14, (int)(alpha * 175.0f))
-                   : IM_COL32(g_cfg.fill_r, g_cfg.fill_g, g_cfg.fill_b, (int)(alpha * 145.0f)));
+        ? IM_COL32(pal.act_r, pal.act_g, pal.act_b, (int)(alpha * 185.0f))
+        : (is_menu ? IM_COL32(pal.menu_r, pal.menu_g, pal.menu_b, (int)(alpha * 175.0f))
+                   : IM_COL32(pal.fill_r, pal.fill_g, pal.fill_b, (int)(alpha * 145.0f)));
     ImU32 border_col = held
-        ? IM_COL32(160, 255, 190, (int)(alpha * 255.0f))
-        : IM_COL32(g_cfg.brd_r, g_cfg.brd_g, g_cfg.brd_b, (int)(alpha * 205.0f));
+        ? IM_COL32(pal.hbrd_r, pal.hbrd_g, pal.hbrd_b, (int)(alpha * 255.0f))
+        : IM_COL32(pal.brd_r, pal.brd_g, pal.brd_b, (int)(alpha * 205.0f));
     ImU32 text_col = held
         ? IM_COL32(255, 255, 255, (int)(alpha * 255.0f))
-        : IM_COL32(225, 247, 235, (int)(alpha * 245.0f));
+        : IM_COL32(pal.txt_r, pal.txt_g, pal.txt_b, (int)(alpha * 245.0f));
 
     if (b.aspect > 0.0f) {
         float hw = r * b.aspect;
@@ -1250,7 +1352,7 @@ void draw_custom_pill(ImDrawList *dl, const ComputedButton &b, const char *label
         float hw = b.aspect > 0.0f ? r * b.aspect : r;
         ImVec2 dot_pos(ctr.x + hw - r * 0.25f, ctr.y - r + r * 0.25f);
         float dot_r = std::max(3.5f, r * 0.24f);
-        dl->AddCircleFilled(dot_pos, dot_r, IM_COL32(62, 232, 144, 255), 16);
+        dl->AddCircleFilled(dot_pos, dot_r, IM_COL32(pal.acc_r, pal.acc_g, pal.acc_b, 255), 16);
     }
 }
 
@@ -1313,16 +1415,17 @@ void draw_button(ImDrawList *dl, int idx, bool held, float alpha, bool force_dra
     float r = b.r;
     bool is_menu = (def.act < 0);
 
+    const TouchPalette pal = get_effective_touch_palette();
     ImU32 fill_col = held
-        ? IM_COL32(g_cfg.act_r, g_cfg.act_g, g_cfg.act_b, (int)(eff_alpha * 185.0f))
-        : (is_menu ? IM_COL32(g_cfg.fill_r + 12, g_cfg.fill_g + 16, g_cfg.fill_b + 14, (int)(eff_alpha * 175.0f))
-                   : IM_COL32(g_cfg.fill_r, g_cfg.fill_g, g_cfg.fill_b, (int)(eff_alpha * 130.0f)));
+        ? IM_COL32(pal.act_r, pal.act_g, pal.act_b, (int)(eff_alpha * 185.0f))
+        : (is_menu ? IM_COL32(pal.menu_r, pal.menu_g, pal.menu_b, (int)(eff_alpha * 175.0f))
+                   : IM_COL32(pal.fill_r, pal.fill_g, pal.fill_b, (int)(eff_alpha * 130.0f)));
     ImU32 border_col = held
-        ? IM_COL32(160, 255, 190, (int)(eff_alpha * 255.0f))
-        : IM_COL32(g_cfg.brd_r, g_cfg.brd_g, g_cfg.brd_b, (int)(eff_alpha * 195.0f));
+        ? IM_COL32(pal.hbrd_r, pal.hbrd_g, pal.hbrd_b, (int)(eff_alpha * 255.0f))
+        : IM_COL32(pal.brd_r, pal.brd_g, pal.brd_b, (int)(eff_alpha * 195.0f));
     ImU32 text_col = held
         ? IM_COL32(255, 255, 255, (int)(eff_alpha * 255.0f))
-        : IM_COL32(225, 247, 235, (int)(eff_alpha * 240.0f));
+        : IM_COL32(pal.txt_r, pal.txt_g, pal.txt_b, (int)(eff_alpha * 240.0f));
 
     if (b.aspect > 0.0f) {
         float hw = r * b.aspect;
@@ -1357,7 +1460,7 @@ void draw_button(ImDrawList *dl, int idx, bool held, float alpha, bool force_dra
         float hw = b.aspect > 0.0f ? r * b.aspect : r;
         ImVec2 dot_pos(ctr.x + hw - r * 0.25f, ctr.y - r + r * 0.25f);
         float dot_r = std::max(3.5f, r * 0.24f);
-        dl->AddCircleFilled(dot_pos, dot_r, IM_COL32(62, 232, 144, 255), 16);
+        dl->AddCircleFilled(dot_pos, dot_r, IM_COL32(pal.acc_r, pal.acc_g, pal.acc_b, 255), 16);
     }
 }
 
@@ -1432,8 +1535,9 @@ void draw_editor_inspector(const ps2_ui_viewport &vp) {
 
     ImGui::SetNextWindowPos(ImVec2(cx, cy), ImGuiCond_Always, pivot);
     ImGui::SetNextWindowSize(ImVec2(card_w, 0.0f), ImGuiCond_Always);
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.03f, 0.055f, 0.07f, 0.94f));
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.24f, 0.91f, 0.56f, 0.85f));
+    const TouchPalette pal = get_effective_touch_palette();
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, pal.ed_bg);
+    ImGui::PushStyleColor(ImGuiCol_Border, pal.ed_brd);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.8f * dpi);
 
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize
@@ -1445,10 +1549,10 @@ void draw_editor_inspector(const ps2_ui_viewport &vp) {
         float btn_h = 32.0f * dpi;
 
         /* Header row */
-        ImGui::TextColored(ImVec4(0.24f, 0.91f, 0.56f, 1.0f), "CONFIGURE TOUCH LAYOUT");
+        ImGui::TextColored(pal.ed_brd, "CONFIGURE TOUCH LAYOUT");
         ImGui::SameLine();
         if (val.valid) {
-            ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.58f, 1.0f), "[OK]");
+            ImGui::TextColored(pal.ed_ok, "[OK]");
         } else {
             ImGui::TextColored(ImVec4(1.00f, 0.72f, 0.25f, 1.0f), "[Overlap:%d OOB:%d]",
                                val.overlap_count, val.out_of_bounds_count);
@@ -1546,7 +1650,7 @@ void draw_editor_inspector(const ps2_ui_viewport &vp) {
 
             ImGui::Separator();
             float third_w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 2.0f) / 3.0f;
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.10f, 0.42f, 0.25f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Button, pal.ed_save);
             if (ImGui::Button("Save & Close", ImVec2(third_w, btn_h))) {
                 ps2_touch_editor_exit(1);
             }
@@ -1564,7 +1668,7 @@ void draw_editor_inspector(const ps2_ui_viewport &vp) {
         } else {
             float half_w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
             ImGui::TextDisabled("Drag clusters on screen (%s)", kClusterNames[g_editor_selected]);
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.10f, 0.42f, 0.25f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Button, pal.ed_save);
             if (ImGui::Button("Save & Close", ImVec2(half_w, 28.0f * dpi))) {
                 ps2_touch_editor_exit(1);
             }
@@ -1644,8 +1748,9 @@ void ps2_touch_init(void) {
         write_layout_file(path);
     } else {
         int fmt_ver = 1;
-        load_layout_file(path, &fmt_ver);
-        if (fmt_ver < 4) {
+        int theme_ver = 1;
+        load_layout_file(path, &fmt_ver, &theme_ver);
+        if (fmt_ver < 4 || theme_ver < 3) {
             if (fmt_ver < 2) {
                 bool keep_en = g_enabled;
                 float keep_op = g_opacity;
@@ -1654,13 +1759,19 @@ void ps2_touch_init(void) {
                 g_opacity = keep_op;
             }
             write_layout_file(path);
-            ps2_log("touch: migrated touch_layout.ini to responsive_v4");
+            ps2_log("touch: migrated touch_layout.ini to responsive_v4 theme_version 3");
         }
     }
     g_layout_stamp = FileStamp();
     stamp_changed(path, &g_layout_stamp);
     ps2_cam_touch_set_auto_recenter(g_cfg.cam_auto_recenter);
-    ps2_menu_touch_set_prompt_replace((g_enabled && g_cfg.title_prompt_tap) ? 1 : 0);
+    {
+        int menu_prompt_cap = 1;
+#ifdef PS2_CLEANROOM
+        menu_prompt_cap = ps2_android_has_title_cap(PS2_TITLE_CAP_MENU_TOUCH);
+#endif
+        ps2_menu_touch_set_prompt_replace((menu_prompt_cap && g_enabled && g_cfg.title_prompt_tap) ? 1 : 0);
+    }
 #else
     const char *e = std::getenv("PS2_TOUCH_OVERLAY");
     g_enabled = (e && *e && *e != '0');
@@ -1805,7 +1916,11 @@ int ps2_touch_rstick_mode(void) { return g_cfg.rstick_mode; }
 void ps2_touch_set_rstick_mode(int mode) {
     int v = std::clamp(mode, (int)PS2_TRSTICK_VIRTUAL, (int)PS2_TRSTICK_TOUCH_DRAG);
 #ifdef __ANDROID__
-    if (ps2_cfg.gyro_mode != PS2_GYRO_MODE_OFF && v == PS2_TRSTICK_VIRTUAL) {
+    bool gyro_lock = (ps2_cfg.gyro_mode != PS2_GYRO_MODE_OFF);
+#ifdef PS2_CLEANROOM
+    gyro_lock = gyro_lock && (ps2_android_has_title_cap(PS2_TITLE_CAP_CAM_TOUCH) != 0);
+#endif
+    if (gyro_lock && v == PS2_TRSTICK_VIRTUAL) {
         v = PS2_TRSTICK_TOUCH_DRAG;
     }
 #endif
@@ -1900,7 +2015,11 @@ void ps2_touch_set_title_prompt_tap(int on) {
     if (g_cfg.title_prompt_tap != v) {
         g_cfg.title_prompt_tap = v;
 #ifdef __ANDROID__
-        ps2_menu_touch_set_prompt_replace((g_enabled && !g_auto_hidden && !g_editor_active && v) ? 1 : 0);
+        int menu_prompt_cap = 1;
+#ifdef PS2_CLEANROOM
+        menu_prompt_cap = ps2_android_has_title_cap(PS2_TITLE_CAP_MENU_TOUCH);
+#endif
+        ps2_menu_touch_set_prompt_replace((menu_prompt_cap && g_enabled && !g_auto_hidden && !g_editor_active && v) ? 1 : 0);
 #endif
         mark_dirty();
     }
@@ -2100,9 +2219,10 @@ void ps2_touch_editor_draw(void) {
     }
 
     /* Dark backdrop + subtle 1u grid + safe-area guide */
-    dl->AddRectFilled(ImVec2(vp.x, vp.y), ImVec2(vp.x + vp.w, vp.y + vp.h), IM_COL32(6, 10, 14, 145));
+    const TouchPalette pal = get_effective_touch_palette();
+    dl->AddRectFilled(ImVec2(vp.x, vp.y), ImVec2(vp.x + vp.w, vp.y + vp.h), pal.ed_backdrop);
     float u = std::max(12.0f, g_safe_box.u);
-    ImU32 grid_col = IM_COL32(62, 232, 144, 24);
+    ImU32 grid_col = IM_COL32(pal.acc_r, pal.acc_g, pal.acc_b, 26);
     for (float gx = g_safe_box.mx; gx <= g_safe_box.x1; gx += u) {
         dl->AddLine(ImVec2(gx, g_safe_box.y0), ImVec2(gx, g_safe_box.y1), grid_col, 1.0f);
         float gx_neg = g_safe_box.mx - (gx - g_safe_box.mx);
@@ -2118,7 +2238,7 @@ void ps2_touch_editor_draw(void) {
         }
     }
     dl->AddRect(ImVec2(g_safe_box.x0, g_safe_box.y0), ImVec2(g_safe_box.x1, g_safe_box.y1),
-                IM_COL32(62, 232, 144, 90), 4.0f, 0, 1.5f);
+                IM_COL32(pal.acc_r, pal.acc_g, pal.acc_b, 95), 4.0f, 0, 1.5f);
 
     /* Draw all clusters (including hidden ones dimmed) */
     float alpha = std::max(0.45f, g_opacity);
@@ -2136,7 +2256,7 @@ void ps2_touch_editor_draw(void) {
         float pad = 5.0f * dpi;
         ImVec2 p0(b.min_x - pad, b.min_y - pad);
         ImVec2 p1(b.max_x + pad, b.max_y + pad);
-        ImU32 col = sel ? IM_COL32(62, 232, 144, 245) : IM_COL32(150, 210, 180, 95);
+        ImU32 col = sel ? IM_COL32(pal.acc_r, pal.acc_g, pal.acc_b, 245) : pal.ed_box_dim;
         dl->AddRect(p0, p1, col, 8.0f * dpi, 0, sel ? 2.4f * dpi : 1.0f * dpi);
         if (sel) {
             float hs = 5.0f * dpi;
@@ -2148,7 +2268,7 @@ void ps2_touch_editor_draw(void) {
             const char *lbl = (i == PS2_TCLUSTER_RSTICK && g_cfg.rstick_mode == PS2_TRSTICK_TOUCH_DRAG)
                 ? "Right Stick (Touch Look Active)"
                 : kClusterNames[i];
-            dl->AddText(nullptr, 15.0f * dpi, ImVec2(p0.x, ty), IM_COL32(140, 255, 200, 255), lbl);
+            dl->AddText(nullptr, 15.0f * dpi, ImVec2(p0.x, ty), pal.ed_label, lbl);
         }
     }
 
@@ -2670,7 +2790,11 @@ int ps2_touch_event(const SDL_Event *e) {
 
 void ps2_touch_apply(float value[PS2_ACT_COUNT]) {
 #ifdef __ANDROID__
-    ps2_menu_touch_set_prompt_replace((g_enabled && !g_auto_hidden && !g_editor_active && g_cfg.title_prompt_tap) ? 1 : 0);
+    int menu_prompt_cap = 1;
+#ifdef PS2_CLEANROOM
+    menu_prompt_cap = ps2_android_has_title_cap(PS2_TITLE_CAP_MENU_TOUCH);
+#endif
+    ps2_menu_touch_set_prompt_replace((menu_prompt_cap && g_enabled && !g_auto_hidden && !g_editor_active && g_cfg.title_prompt_tap) ? 1 : 0);
 
     bool menu_active = (ps2_menu_touch_is_active() != 0);
     if (!menu_active) {
@@ -2783,10 +2907,11 @@ void ps2_touch_draw(void) {
             get_host_display_size(&dw, &dh);
 
             auto draw_item_highlight = [&](float x0, float y0, float x1, float y1, float strength) {
+                const TouchPalette pal = get_effective_touch_palette();
                 ImVec2 p0(x0 - 4.0f, y0 - 2.0f);
                 ImVec2 p1(x1 + 4.0f, y1 + 2.0f);
-                ImU32 fcol = IM_COL32(g_cfg.act_r, g_cfg.act_g, g_cfg.act_b, (int)(strength * 75.0f));
-                ImU32 bcol = IM_COL32(g_cfg.brd_r, g_cfg.brd_g, g_cfg.brd_b, (int)(strength * 215.0f));
+                ImU32 fcol = IM_COL32(pal.act_r, pal.act_g, pal.act_b, (int)(strength * 75.0f));
+                ImU32 bcol = IM_COL32(pal.brd_r, pal.brd_g, pal.brd_b, (int)(strength * 215.0f));
                 dl->AddRectFilled(p0, p1, fcol, 4.0f);
                 dl->AddRect(p0, p1, bcol, 4.0f, 0, 2.0f);
             };
@@ -2922,10 +3047,11 @@ void ps2_touch_draw(void) {
             float u = std::max(8.0f, g_safe_box.u);
             ImVec2 anchor(g_cam_drag_ox, g_cam_drag_oy);
             ImVec2 thumb(g_cam_drag_x, g_cam_drag_y);
-            ImU32 brd_col = IM_COL32(g_cfg.brd_r, g_cfg.brd_g, g_cfg.brd_b, (int)(eff_a * 210.0f));
-            ImU32 line_col = IM_COL32(g_cfg.brd_r, g_cfg.brd_g, g_cfg.brd_b, (int)(eff_a * 165.0f));
-            ImU32 act_fill = IM_COL32(g_cfg.act_r, g_cfg.act_g, g_cfg.act_b, (int)(eff_a * 145.0f));
-            ImU32 act_ring = IM_COL32(g_cfg.act_r, g_cfg.act_g, g_cfg.act_b, (int)(eff_a * 235.0f));
+            const TouchPalette pal = get_effective_touch_palette();
+            ImU32 brd_col = IM_COL32(pal.brd_r, pal.brd_g, pal.brd_b, (int)(eff_a * 210.0f));
+            ImU32 line_col = IM_COL32(pal.brd_r, pal.brd_g, pal.brd_b, (int)(eff_a * 165.0f));
+            ImU32 act_fill = IM_COL32(pal.act_r, pal.act_g, pal.act_b, (int)(eff_a * 145.0f));
+            ImU32 act_ring = IM_COL32(pal.act_r, pal.act_g, pal.act_b, (int)(eff_a * 235.0f));
             dl->AddCircle(anchor, 0.42f * u, brd_col, 28, 1.4f);
             dl->AddCircleFilled(anchor, 3.0f * dpi, brd_col, 12);
             dl->AddLine(anchor, thumb, line_col, 1.5f);

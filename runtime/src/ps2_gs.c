@@ -107,7 +107,7 @@ static u32 gs_dirty_owner;
 static u16 gs_dirty_owner_bw;
 static u8  gs_dirty_owner_psm;
 
-#define GS_SHADOW_MAX 2048
+#define GS_SHADOW_MAX 4096
 static struct {
     u32 owner;
     u16 owner_bw;

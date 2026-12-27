@@ -161,6 +161,7 @@ void ps2_vu1_test_run(u32 start);
 int  rn_vpfuzz_main(u32 start, u32 iterations, u32 seed);
 int rn_vp_resident_slot(void);
 const char *rn_vp_prog_name(int slot);
+void rn_vp_get_totals(u64 *native_runs, u64 *fallback_runs, u64 *unrec_runs);
 extern int rn_census_vu_prog;
 extern int rn_census_native_prog;
 extern int rn_vu_kicking;

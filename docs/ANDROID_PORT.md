@@ -4,7 +4,7 @@ Clean-room **Android-only (`arm64-v8a`, Vulkan 1.3 + SDL3 + Dear ImGui + Touch O
 
 > **Android-Only Scope:** This repository targets **Android (`arm64-v8a`)** exclusively, with no Desktop (Windows/Linux/macOS) builds or roadmap.
 
-> **Legal Notice:** This repository does not include game files or copyrighted assets. You must supply your own personal USA NTSC-U (`SLUS-20851`) PS2 disc image.
+> **Legal Notice:** This repository does not include game files or copyrighted assets. You must supply your own personal USA NTSC-U (`SLUS-20851` or `SLUS-21346`) PS2 disc image.
 
 ---
 
@@ -24,7 +24,7 @@ Clean-room **Android-only (`arm64-v8a`, Vulkan 1.3 + SDL3 + Dear ImGui + Touch O
   git clone --depth 1 https://github.com/rtissera/libchdr.git third_party/libchdr
   ```
 - **Python 3.12+** (only needed for optional static AOT builds with `-Pps2Cleanroom=OFF`)
-- Personal **`SLUS-20851`** USA NTSC-U PS2 ISO or CHD (`createdvd` and legacy `createcd` both supported; `SLUS_208.51` is extracted and verified on-device at runtime)
+- Personal **`SLUS-20851`** and/or **`SLUS-21346`** USA NTSC-U PS2 ISO or CHD (`createdvd` and legacy `createcd` both supported; ELFs are extracted and verified on-device at runtime)
 
 ---
 
@@ -49,7 +49,7 @@ cd android
 .\gradlew.bat assembleDebug      # app-debug.apk (isDebuggable=true, AGENT_ENABLED=true)
 ```
 
-During Android builds, CMake compiles **26 SPIR-V shaders** into `android/app/src/main/assets/shaders/` using the NDK `glslc` (11 base shaders + 3 mobile GPU compatibility variants: `gs_nodual.frag.spv`, `mesh_nodual.frag.spv`, `mesh_noclip.vert.spv` + 4 `-DNO_DISCARD` Early-Z opaque variants: `gs_opaque.frag.spv`, `gs_nodual_opaque.frag.spv`, `mesh_opaque.frag.spv`, `mesh_nodual_opaque.frag.spv` + 4 `-DDATE_SUBPASS` tile-local `DATE` variants: `gs_date.frag.spv`, `gs_nodual_date.frag.spv`, `mesh_date.frag.spv`, `mesh_nodual_date.frag.spv` + 4 Pass 5E Mali `AF3_ROAA` & lean `GS_FAST_LINEAR` variants: `gs_fast.frag.spv`, `gs_nodual_fast.frag.spv`, `gs_nodual_af3_roaa.frag.spv`, `gs_nodual_af3_roaa_fast.frag.spv`).
+During Android builds, CMake compiles **27 SPIR-V shaders** into `android/app/src/main/assets/shaders/` using the NDK `glslc` (11 base shaders + 3 mobile GPU compatibility variants: `gs_nodual.frag.spv`, `mesh_nodual.frag.spv`, `mesh_noclip.vert.spv` + 4 `-DNO_DISCARD` Early-Z opaque variants: `gs_opaque.frag.spv`, `gs_nodual_opaque.frag.spv`, `mesh_opaque.frag.spv`, `mesh_nodual_opaque.frag.spv` + 4 `-DDATE_SUBPASS` tile-local `DATE` variants: `gs_date.frag.spv`, `gs_nodual_date.frag.spv`, `mesh_date.frag.spv`, `mesh_nodual_date.frag.spv` + 5 Mali `AF3_ROAA` / `FBA + ROAA` & lean `GS_FAST_LINEAR` variants: `gs_fast.frag.spv`, `gs_nodual_fast.frag.spv`, `gs_nodual_af3_roaa.frag.spv`, `gs_nodual_af3_roaa_fast.frag.spv`, **`gs_nodual_roaa_disc.frag.spv`**).
 
 ### B. Release Signing, Versioning & GitHub Actions CI
 
@@ -79,24 +79,29 @@ cd android
 
 ---
 
-## 2. Install & Import ISO / CHD
+## 2. Install & Multi-Disc SAF Library (`SLUS-20851` & `SLUS-21346`)
 
 1. Install the APK (`adb install -r android\app\build\outputs\apk\release\app-release.apk`).
-2. **Recommended (In-App Picker):** Launch the app and tap **Import ISO / CHD** on the Welcome Screen to pick your USA NTSC-U (`SLUS-20851`) ISO or CHD via Android SAF (`ACTION_OPEN_DOCUMENT`). Permission is persisted across launches.
-3. **Alternative (ADB Push):** Launch once or push the disc image directly to the app's external files directory:
+2. **Recommended (In-App SAF Disc Library):** Launch the app and tap **Select Folder** (`ACTION_OPEN_DOCUMENT_TREE`) or **Add Disc** (`ACTION_OPEN_DOCUMENT`) on the Welcome Screen to register your USA NTSC-U (`SLUS-20851` and/or `SLUS-21346`) ISO or CHD files. Permissions persist across launches (`aeroee_prefs`).
+   - `0` discs → Welcome / Setup Screen (`PS2_UI_SETUP`).
+   - `1` disc → Direct auto-boot.
+   - `>= 2` discs → Tactical Disc Library grid (`PS2_UI_LIBRARY`) with dynamic title switching (**MENU Settings -> Switch Title** performs an atomic save flush and clean process relaunch).
+   - **External Frontend Launch Intents:** Launch directly via `--es TITLE_ID SLUS-21346`, `--es DISC_URI <uri>`, or `--es OPEN_LIBRARY 1`.
+3. **Alternative (ADB Push):** Push a disc image directly to the app's external files directory:
    ```powershell
    adb push "C:\path\to\ac5.iso" /sdcard/Android/data/com.aeroee.android/files/ac5.iso
    # or CHD:
    adb push "C:\path\to\ac5.chd" /sdcard/Android/data/com.aeroee.android/files/ac5.chd
    ```
-   *(Tip: both `chdman createdvd` and legacy `createcd` CHDs are auto-detected via LSN 16 `"CD001"` probing; `chdman createdvd -c zstd` offers minimal loading overhead. Alternative: extract the disc contents into `/sdcard/Android/data/com.aeroee.android/files/disc/` containing `SYSTEM.CNF`.)*
+   *(Tip: both `chdman createdvd` and legacy `createcd` CHDs are auto-detected via LSN 16 `"CD001"` probing; `chdman createdvd -c zstd` offers minimal loading overhead. Alternative: extract disc contents into `/sdcard/Android/data/com.aeroee.android/files/disc/` containing `SYSTEM.CNF`.)*
 4. If the app is already open on the setup overlay, tap **Re-scan Storage** (or send `.\scripts\ac5_adb.ps1 cmd "rescan"`).
 
 ### Android File Locations
 
 - **Settings & Disc Pointer (Internal):** `/data/data/com.aeroee.android/files/` (`ac5_settings.ini`, `disc_path.txt`)
-- **ELF, JIT & Pipeline Caches (Cache, auto-migrated from internal):** `/data/data/com.aeroee.android/cache/` (`ps2_image.bin`, `ps2_image.meta`, `ac5_arm64_cache.bin`, `ac5_pipelines.{cache,keys}`)
-- **ISO / CHD / Disc, Memory Cards, Layouts & Mods (External):** `/sdcard/Android/data/com.aeroee.android/files/` (`ac5.iso`, `ac5.chd`, `saves/card0.ps2mc`, `saves/backups/card0_YYYYMMDD_HHMMSS.ps2mc`, `hud_layout.ini`, `touch_layout.ini`, `ui_theme.ini`, `mods/` *(active on `-Pps2Cleanroom=OFF` builds)*)
+- **Per-Title ELF & JIT Caches (Cache, auto-migrated for `SLUS-20851`):** `/data/data/com.aeroee.android/cache/<title_id>/` (`ps2_image.bin`, `ps2_image.meta`, `arm64_cache.bin`)
+- **Shared Pipeline Cache (Cache):** `/data/data/com.aeroee.android/cache/` (`ac5_pipelines.cache`, `ac5_pipelines.keys` — `AC5PIPE4`)
+- **ISO / CHD / Disc, Shared Memory Card, Per-Title HUD & Layouts (External):** `/sdcard/Android/data/com.aeroee.android/files/` (`ac5.iso`, `ac5.chd`, `titles/<title_id>/hud_layout.ini`, `saves/card0.ps2mc` storing both `BASLUS-20851*` and `BASLUS-21346*`, `saves/backups/card0_YYYYMMDD_HHMMSS.ps2mc`, `touch_layout.ini`, `ui_theme.ini` v3, `mods/` *(active on `-Pps2Cleanroom=OFF` builds)*)
 - **Android Launcher & TV Support:** Supports Android TV (`LEANBACK_LAUNCHER` + `tv_banner.xml`) and Android-only RecompLauncher save-sync via `RecompSaveDoor` (`{applicationId}.recompsaves` exposing `{external}/saves`, plus `RECOMPLAUNCHER=1` launch extra).
 
 ### In-App PS2 Save Import, Auto-Backup & `.psu` Export
@@ -109,8 +114,9 @@ cd android
 
 ---
 
-## 3. Controls on Android
+## 3. Controls & Dynamic Themes on Android
 
+- **Per-Title Dynamic UI Theme (`ui_theme.ini` v3) & Capability Gating (`PS2_TITLE_CAP_*`):** AeroEE automatically switches its procedural ImGui/touch accent palette to match the active title (`green` for `SLUS-20851`, pure tactical `yellow` for `SLUS-21346`, `neutral` in Library). Title-specific hooks (direct menu touch, Boot/Title/FMV screen tracker, 360° touch look, gyro head-tracking, 4-mode Square map cycle, aspect hooks, HUD layout) are strictly gated behind `PS2_TITLE_CAP_*` — so `SLUS-21346` (`caps = 0`) hides unsupported Settings options and always shows standard full touch controls.
 - **Screen Orientation:** Locked to **Landscape-Only** (`android:screenOrientation="sensorLandscape"` + `SDL_HINT_ORIENTATIONS="LandscapeLeft LandscapeRight"`), using breakpoint-driven layouts for `COMPACT_LANDSCAPE` (phones) and `TABLET` (`dp_h >= 500`).
 - **Bluetooth/USB Gamepads:** Automatically detected by SDL3 (DualSense, DualShock 4, Xbox, telescopic controllers, etc.). When an external gamepad is actively used, the touch overlay auto-hides and reappears on screen touch (or on gamepad disconnect). Enable **`Dual Control Mode [Experimental]`** in **Settings -> Touch** (`dual_control_mode` in `touch_layout.ini`) to keep virtual touch buttons hidden while retaining full-screen **Native 360° Touch Camera Look** in flight; deflecting the physical Right Analog Stick immediately yields camera control back (`ps2_cam_touch_yield_to_rstick()`).
 - **Native 4-Mode Square (`□`) Map Zoom Cycling (`AC5_JIT_VERSION = 10u`):** Replaces DualShock 2 analog pressure-sensitive Square hold with AC5's native 4-step tap-to-cycle radar/map zoom (`0x00146568` `Radar_Update`, `0%` default mini-map -> `33%` / `0.125` -> `66%` / `0.250` -> `100%` / `0.500` full battlefield map -> `0%`) on every Square press. Works seamlessly across modern physical gamepads, Touch Overlay `□`, and keyboard `Z`, runs exclusively in flight (leaving Square untouched in menus/Hangar/Briefing/Pause), and resets automatically on mission start/restart. Enabled by default on Android (`square_map_cycle = 1` in `ac5_settings.ini`); toggleable in **Settings -> Gamepad**.
@@ -134,7 +140,7 @@ cd android
 
 The Vulkan runtime (`runtime/src/ps2_video.c`) and shaders (`runtime/shaders/`) include hardware-capability-gated fallback paths while keeping Adreno dual-source blending unchanged:
 
-- **Single-Source Alpha Fallback (`NO_DUAL_SRC_BLEND`):** GPUs such as ARM Mali-G615 MC6 report `dualSrcBlend=0`. When unsupported, the runtime loads `gs_nodual.frag.spv` and `mesh_nodual.frag.spv`, switches to `VK_BLEND_FACTOR_SRC_ALPHA` / `VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA`, and adjusts the `fba` bit in `pc.flags[0]`. GPUs with `dualSrcBlend=1` (e.g., Adreno) keep dual-source blending.
+- **Single-Source Alpha Fallback (`NO_DUAL_SRC_BLEND`) & Mali `FBA + ROAA` (`AC5PIPE4`):** GPUs such as ARM Mali-G615 MC6 report `dualSrcBlend=0` and `roaa=1`. When dual-source blending is unavailable, the runtime loads `gs_nodual*.frag.spv` and `mesh_nodual*.frag.spv`, switches to `VK_BLEND_FACTOR_SRC_ALPHA` / `VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA`, and routes `FBA=1, abe=1, alpha_c=0` draws through **`gs_nodual_roaa_disc.frag.spv`** (or `gs_nodual_af3_roaa*.frag.spv` when no-discard) so destination alpha `rt0.a = 1.0` stays intact for downstream `DATE=1, DATM=1` passes (preventing missing Title Screen and Main Menu backgrounds on `SLUS-21346`), with a 2-pass RGB/Alpha fallback on non-ROAA GPUs. GPUs with `dualSrcBlend=1` (e.g., Adreno) keep dual-source blending.
 - **Non-Clip Mesh Fallback (`NO_CLIP_DISTANCE`):** When `shaderClipDistance=0` is reported, `VkPhysicalDeviceFeatures2.shaderClipDistance` stays disabled and pipelines load `mesh_noclip.vert.spv`, avoiding `OpCapability ClipDistance` shader compiler crashes on Mali GPUs during 3D mesh/cutscene pipeline creation.
 - **Android Portrait-Native Swapchain `preTransform` (`swap_identity_fallback`):** Portrait-native panels (e.g., Xiaomi 14T) report `caps.currentTransform = ROTATE_90_BIT_KHR` (`0x2`) in landscape. On Android, `create_swapchain()` selects `VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR` sized from `SDL_GetWindowSizeInPixels` and avoids swapchain rebuild loops on `VK_SUBOPTIMAL_KHR` when `swap_identity_fallback == 1`.
 - **Experimental Dynamic Aspect Ratio (Stage Missions) & Custom HUD Layout:** Replaces the removed upstream `nemesis2000` 16:9 patch with a clean-room implementation ([ps2_aspect.c](../runtime/src/ps2_aspect.c), [rn_hud_layout.c](../runtime/src/rn/rn_hud_layout.c)). Original `SLUS-20851` output is `4:3`, so Settings clearly label Dynamic/Custom Aspect Ratio and HUD Layout as **`[Experimental]`**. Boot, Title, Intro, FMV (IPU), Main Menu, Briefings, Debriefings, and Hangar remain strictly **`4:3` pillarboxed** with zero stretching; Stage Missions expand to full device aspect ratio with 15 independently repositionable safe-area HUD widgets persisted in `hud_layout.ini` (configurable in **Display -> Customize HUD Layout [Experimental]** or via `AGENT_CMD aspect`/`hud`). The game's own built-in anamorphic `16:9` Options toggle is locked to `4:3` across all three Options menus with a runtime save-flag guard so legacy PS2 saves cannot shrink 3D/HUD elements. Fullscreen Hangar research is archived in [ANDROID_HANGAR_ASPECT_PLAN.md](ANDROID_HANGAR_ASPECT_PLAN.md).
@@ -183,7 +189,8 @@ adb logcat -d -b crash -t 80
 | [RecompSaveDoor.java](../android/app/src/main/java/com/recomplauncher/savedoor/RecompSaveDoor.java) | Android-only RecompLauncher verified save-sync `ContentProvider` serving `{external}/saves`. |
 | [ps2_android.c](../runtime/src/ps2_android.c) | Internal/cache/external storage paths, ISO/CHD/SAF FD discovery, SAF save picker/exporter JNI glue, atomic safe-area insets and display rotation (`0..3`), setup overlay state, and 8 MB stack pthread helper. |
 | [ps2_chd.c](../runtime/src/ps2_chd.c) | `libchdr`-backed CHD v1–v5 disc image backend over POSIX/SAF `pread` (`chd_open_core_file_callbacks`), automatic `createdvd`/`createcd` LSN 16 `"CD001"` offset detection, dynamic 4 MB LRU hunk cache, and 1 MB compressed read-ahead budget. |
-| [ps2_cleanroom.c](../runtime/src/ps2_cleanroom.c) | On-device ISO/CHD ELF extractor, SHA-256 verification, ELF segment loader (`ps2_image.bin` / `ps2_image.meta` in Android cache dir), and HLE override/hook dispatcher (`-DPS2_CLEANROOM`). |
+| [ps2_title_profile.h](../runtime/include/ps2_title_profile.h) & `runtime/src/titles/` | Data-driven multi-title clean-room profile registry (`SLUS-20851` & `SLUS-21346`: ELF hashes, overrides, hooks, symbols, `rn_vp` VU1 maps, `jit_version_salt`, and `PS2_TITLE_CAP_*` flags). |
+| [ps2_cleanroom.c](../runtime/src/ps2_cleanroom.c) | On-device ISO/CHD ELF extractor, SHA-256 verification, per-title ELF segment loader (`cache/<title_id>/ps2_image.{bin,meta}`), and HLE override/hook dispatcher (`-DPS2_CLEANROOM`). |
 | [ps2_r5900_interp.c](../runtime/src/ps2_r5900_interp.c) | R5900 EE interpreter (CPU, MMI, COP0, COP1 FPU, COP2 VU0) used as the differential oracle and JIT helper/fallback engine. |
 | [ps2_arm64_jit.c](../runtime/src/ps2_arm64_jit.c) | Native ARM64 block-chained JIT compiler ([ps2_arm64_emit.h](../runtime/include/ps2_arm64_emit.h)), W^X `mmap`/`mprotect` arena, differential self-test, and relocatable disk cache (`ac5_arm64_cache.bin`). |
 | [ps2_ui.cpp](../runtime/src/ps2_ui.cpp) | UI state machine (`GAME`, `SETUP`, `SETTINGS`, `TOUCH_EDITOR`), setup overlay, and shared Dear ImGui widgets. |
