@@ -15,9 +15,7 @@ fix_*.txt
 *.png
 *.bin
 
-out/*
-!out/capture.gscap
-!out/mission.pad
+out/
 
 __pycache__/
 *.py[cod]
@@ -43,7 +41,33 @@ android/app/src/main/assets/shaders/
 android/app/src/main/assets/ps2_image.bin
 third_party/SDL3/
 third_party/libchdr/
-SLUS_208.51
+SLUS_*.*
+SCUS_*.*
+SLES_*.*
+SCES_*.*
+SLPM_*.*
+SLPS_*.*
+SCPS_*.*
+*.elf
+*.ELF
+*.gscap
+*.tm2
+*.TM2
+*.vag
+*.VAG
+*.afs
+*.AFS
+*.irx
+*.IRX
+*.bd
+*.hd
+*.wav
+*.mp4
+*.jpg
+*.jpeg
+*.webp
+*.bmp
+*.tga
 *.iso
 *.ISO
 *.chd
@@ -64,6 +88,7 @@ touch_layout.ini
 console/
 AGENTS.md
 .agents/
+plan.md
 .DS_Store
 Thumbs.db
 .vscode/
