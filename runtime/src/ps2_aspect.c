@@ -10,6 +10,9 @@
 #include "ps2_perf.h"
 #include "ps2_gfxq.h"
 #include "rn.h"
+#ifdef PS2_CLEANROOM
+#include "ps2_title_profile.h"
+#endif
 #ifdef __ANDROID__
 #include "ps2_android.h"
 #include "ps2_cam_touch.h"
@@ -77,6 +80,15 @@ static float         g_dyn_fov_offset = 0.0f; /* EE thread only */
 static u64           g_dyn_last_field = 0u;   /* EE thread only */
 
 static int g_cam_hook_installed = 0;
+
+static const char *active_title_serial(void) {
+#ifdef PS2_CLEANROOM
+    const ps2_title_profile_t *tp = ps2_title_get_active();
+    return (tp && tp->serial) ? tp->serial : "unknown";
+#else
+    return "SLUS-20851";
+#endif
+}
 
 static float clamp_f(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
@@ -147,6 +159,23 @@ void ps2_aspect_note_scene(u32 tab, u32 major, u32 minor, u32 fn) {
     ps2_aspect_ee_update(NULL);
 }
 
+void ps2_aspect_note_scene_direct(u32 scene_key, int is_stage) {
+    atomic_store_explicit(&g_cur_scene_key, scene_key, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_ee_frame_seq, 1u, memory_order_relaxed);
+    atomic_store_explicit(&g_scene_is_stage, is_stage ? 1 : 0, memory_order_relaxed);
+    atomic_store_explicit(&g_scene_tracked, 1, memory_order_release);
+    /* Latch aspect state and enforce guest 4:3 lock once per guest frame. */
+    ps2_aspect_ee_update(NULL);
+}
+
+void ps2_aspect_note_guest_16_9_cleared(u32 src_addr, u32 old_val) {
+    u64 n = atomic_fetch_add_explicit(&g_guest_16_9_cleared, 1u, memory_order_relaxed) + 1u;
+    if (n <= 8u) {
+        ps2_log("aspect: cleared guest built-in 16:9 setting (#%llu addr=0x%08X val=0x%X)",
+                (unsigned long long)n, src_addr, (unsigned)old_val);
+    }
+}
+
 void ps2_aspect_note_mission_render(void) {
     u64 seq = atomic_load_explicit(&g_ee_frame_seq, memory_order_relaxed);
     atomic_store_explicit(&g_mission_render_seq, seq, memory_order_relaxed);
@@ -202,6 +231,33 @@ static int classify_scene_mode(void) {
 
 void ps2_aspect_enforce_guest_4_3(void) {
     if (!ps2_ram) return;
+
+#ifdef PS2_CLEANROOM
+    {
+        const ps2_title_profile_t *tp = ps2_title_get_active();
+        if (tp && tp->id == PS2_TITLE_SLUS_21346) {
+            static int slus_21346_lock_logged = 0;
+            if (!slus_21346_lock_logged) {
+                slus_21346_lock_logged = 1;
+                atomic_store_explicit(&g_guest_menus_locked, 1, memory_order_relaxed);
+                ps2_log("aspect: SLUS-21346 guest 16:9 lock active (002BFED8/003B3834/003FFBC4)");
+            }
+            u32 opt = ps2_r32(0x003B3834u);
+            if (opt != 0u) {
+                ps2_w32(0x003B3834u, 0u);
+                ps2_aspect_note_guest_16_9_cleared(0x003B3834u, opt);
+            }
+            u8 live = ps2_ram[0x003FFBC4u];
+            if (live != 0u) {
+                ps2_ram[0x003FFBC4u] = 0u;
+                ps2_aspect_note_guest_16_9_cleared(0x003FFBC4u, live);
+            }
+            return;
+        }
+        if (tp && tp->id != PS2_TITLE_SLUS_20851)
+            return;
+    }
+#endif
 
     static int menus_attempted = 0;
     if (!menus_attempted) {
@@ -533,8 +589,8 @@ void hook_aspect_viewscreen(ps2_ctx *ctx) {
             seen_ra[seen_n] = ra;
             seen_mode[seen_n] = st.mode;
             seen_n++;
-            ps2_log("aspect: viewscreen 003292B8 ra=%08X mode=%s k=%.4f fov=%.3f ax=%.4f ay=%.4f scrz=%.2f",
-                    ra, ps2_aspect_mode_name(st.mode), st.k_horiz, fov_scale,
+            ps2_log("aspect: viewscreen [%s] ra=%08X mode=%s k=%.4f fov=%.3f ax=%.4f ay=%.4f scrz=%.2f",
+                    active_title_serial(), ra, ps2_aspect_mode_name(st.mode), st.k_horiz, fov_scale,
                     ax_in, ay_in, ctx->f[12].f);
         }
     }
@@ -570,8 +626,8 @@ void hook_aspect_clipscreen(ps2_ctx *ctx) {
         static int seen_mode[4];
         if (st.mode >= 0 && st.mode < 4 && !seen_mode[st.mode]) {
             seen_mode[st.mode] = 1;
-            ps2_log("aspect: clipscreen 00329A90 mode=%s k=%.4f fov=%.3f f12=%.4f f13=%.4f f14=%.2f a1=%u",
-                    ps2_aspect_mode_name(st.mode), st.k_horiz, fov_scale,
+            ps2_log("aspect: clipscreen [%s] mode=%s k=%.4f fov=%.3f f12=%.4f f13=%.4f f14=%.2f a1=%u",
+                    active_title_serial(), ps2_aspect_mode_name(st.mode), st.k_horiz, fov_scale,
                     f12, f13, ctx->f[14].f, (unsigned)ps2_arg(ctx, 1));
         }
     }
@@ -597,7 +653,7 @@ void ps2_aspect_install_hooks(void) {
 #ifdef PS2_CLEANROOM
     g_cam_hook_installed = 1;
     ps2_aspect_enforce_guest_4_3();
-    ps2_log("aspect: clean-room ARM64 entry hooks active (003292B8/00329A90/003265E8)");
+    ps2_log("aspect: clean-room ARM64 entry hooks active for %s", active_title_serial());
     return;
 #else
     for (int i = 0; i < 4; i++) {

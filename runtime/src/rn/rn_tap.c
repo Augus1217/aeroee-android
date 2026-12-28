@@ -220,17 +220,23 @@ static int tap_db_open(ps2_ctx *ctx, void *u) {
     u32 slot = OPEN_MAX;
     (void)u;
     int from_ot_open = in_fn(&fn_ot_open, ra);
+    int from_ot_meta = in_fn(&fn_ot_init, ra) || in_fn(&fn_ot_link, ra);
 #ifdef PS2_CLEANROOM
-    if (!from_ot_open) {
+    {
         const ps2_title_profile_t *tp = ps2_title_get_active();
-        if (tp && tp->id == PS2_TITLE_SLUS_21346 && (ra - 0x00102B08u) < 0x80u)
-            from_ot_open = 1;
+        if (tp && tp->id == PS2_TITLE_SLUS_21346) {
+            if (!from_ot_open && (ra - 0x00102B08u) < 0x80u)
+                from_ot_open = 1;
+            if (!from_ot_meta &&
+                ((ra - 0x001029D8u) < 0x90u || (ra - 0x00102BF0u) < 0x50u))
+                from_ot_meta = 1;
+        }
     }
 #endif
     if (from_ot_open) {
         site = ot_caller;
         via = RN_VIA_OT;
-    } else if (in_fn(&fn_ot_init, ra) || in_fn(&fn_ot_link, ra)) {
+    } else if (from_ot_meta) {
         site = 0;
     } else {
         for (u32 i = 0; i < N_2D; i++)
@@ -433,6 +439,7 @@ void rn_dma_attrib_slow(int ch, u32 tadr) {
 }
 
 static int cr_flush_seen;
+static int cr_flush_hook_seen;
 
 #define CR_WSTACK_MAX 4
 static struct {
@@ -530,6 +537,12 @@ void rn_tap_cr_2d_4(ps2_ctx *ctx)     { tap_2d(ctx, (void *)(uintptr_t)4); }
 void rn_tap_cr_2d_5(ps2_ctx *ctx)     { tap_2d(ctx, (void *)(uintptr_t)5); }
 
 void rn_tap_cr_flush(ps2_ctx *ctx) {
+    static int logged_once;
+    if (!logged_once) {
+        logged_once = 1;
+        ps2_log("rn: cr_flush hook active");
+    }
+    cr_flush_hook_seen = 1;
     cr_flush_seen = 1;
     tap_flush(ctx, NULL);
 }
@@ -538,7 +551,8 @@ void rn_tap_on_field_end(void) {
 #ifdef PS2_CLEANROOM
     if (!rn_taps_on) return;
     const ps2_title_profile_t *tp = ps2_title_get_active();
-    if (!tp || tp->id == PS2_TITLE_SLUS_20851) return;
+    if (!tp || tp->id == PS2_TITLE_SLUS_20851 || cr_flush_hook_seen)
+        return;
     if (!cr_flush_seen) {
         cr_flush_seen = 1;
         note_capture();
@@ -606,6 +620,14 @@ static void tap_cr_item_common(ps2_ctx *ctx, u32 base_addr, u32 *toggle) {
         *toggle ^= 1u; /* Flip only after non-empty emission so adjacent targets always alternate */
     }
     opens[best_slot].cur_emitter = emitter_for(base_addr | (*toggle & 1u), RN_VIA_WRITER);
+}
+
+void rn_tap_cr_group_site(ps2_ctx *ctx, u32 group_site) {
+    tap_cr_group_common(ctx, group_site);
+}
+
+void rn_tap_cr_item_site(ps2_ctx *ctx, u32 base_site, u32 *toggle) {
+    tap_cr_item_common(ctx, base_site, toggle);
 }
 
 void rn_tap_cr_group_0(ps2_ctx *ctx)  { tap_cr_group_common(ctx, 0x00134598u); }

@@ -84,6 +84,8 @@ void rn_tap_cr_group_28(ps2_ctx *ctx);
 void rn_tap_cr_group_29(ps2_ctx *ctx);
 void rn_tap_cr_group_30(ps2_ctx *ctx);
 void rn_tap_cr_group_31(ps2_ctx *ctx);
+void rn_tap_cr_group_site(ps2_ctx *ctx, u32 group_site);
+void rn_tap_cr_item_site(ps2_ctx *ctx, u32 base_site, u32 *toggle);
 void rn_tap_cr_target_item(ps2_ctx *ctx);
 void rn_tap_cr_arrow_item(ps2_ctx *ctx);
 void rn_tap_cr_spw_saam(ps2_ctx *ctx);

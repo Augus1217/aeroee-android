@@ -518,6 +518,7 @@ static void *android_guest_main(void *arg) {
             u32 caps = prof ? prof->caps : 0u;
             rn_inited = 1;
             rn_init();
+            rn_claims_init();
             rn_dump_init();
             rn_vp_init();
             if (caps & PS2_TITLE_CAP_RN_INTENT)     rn_intent_init();

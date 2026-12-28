@@ -4,6 +4,9 @@
  */
 
 #include "ps2_title_profile.h"
+#include "ps2_hle.h"
+#include "ps2_aspect.h"
+#include "ps2_perf.h"
 #include "rn.h"
 
 /* Forward declarations for SLUS-21346 PS2 SDK HLE overrides (46 entries) */
@@ -53,6 +56,7 @@ void hle_sceSifSyncIop(ps2_ctx *ctx);
 void hle_sceSifWriteBackDCache(ps2_ctx *ctx);
 void hle_sceVibGetProfile(ps2_ctx *ctx);
 void hle_write(ps2_ctx *ctx);
+void hook_mission_render(ps2_ctx *ctx);
 
 const ps2_cleanroom_binding k_slus_21346_overrides[] = {
     { 0x002FC8A8u, hle_write },
@@ -105,6 +109,67 @@ const ps2_cleanroom_binding k_slus_21346_overrides[] = {
 const unsigned k_slus_21346_override_count =
     (unsigned)(sizeof(k_slus_21346_overrides) / sizeof(k_slus_21346_overrides[0]));
 
+static void slus_21346_hook_mode_update(ps2_ctx *ctx) {
+    u32 mgr = ps2_arg(ctx, 0);
+    if (mgr < 0x00100000u || mgr + 40u >= PS2_RAM_SIZE) return;
+    s32 top = (s32)ps2_r32(mgr + 36u);
+    u32 mode = 0u, vptr = 0u;
+    u8 ready = 0u;
+    int is_stage = 0;
+    u32 major = 0u;
+
+    if (top >= 0 && top < 8) {
+        mode = ps2_r32(mgr + 4u + 4u * (u32)top);
+        if (mode >= 0x00100000u && mode + 16u < PS2_RAM_SIZE) {
+            vptr = ps2_r32(mode);
+            ready = ps2_r8(mode + 12u);
+            switch (vptr) {
+            case 0x003CF820u: major = 1u;  is_stage = (ready != 0u); break; /* ModeGameControl */
+            case 0x003D8B98u: major = 2u;  is_stage = (ready != 0u); break; /* ModeGameControlVS */
+            case 0x003CEF00u: major = 10u; break; /* CModeTitle */
+            case 0x003CD2A8u: major = 11u; break; /* CModeMainSelect */
+            case 0x003CD8B8u: major = 12u; break; /* CModeBriefing */
+            case 0x003CE238u: major = 13u; break; /* CModeAircraftSelect */
+            case 0x003CF9C8u:
+            case 0x003CFB28u: major = 14u; break; /* ModeDebrief / ModeDebriefVS */
+            case 0x003CE498u:
+            case 0x003CE460u:
+            case 0x003D5EA0u: major = 15u; break; /* ModeMoviePlay / Viewer / BriefingMovie */
+            case 0x003D86F0u:
+            case 0x003D8298u: major = 16u; break; /* CModeSceneViewer / Campaign */
+            case 0x003CE5E0u:
+            case 0x003CEA30u: major = 17u; break; /* CModeWakeLogo / Memorycard */
+            default:          major = 0u;  break;
+            }
+        }
+    }
+
+    u32 key = (major << 8) | (u32)ready;
+    ps2_perf_note_scene(key);
+    ps2_aspect_note_scene_direct(key, is_stage);
+
+    {
+        static u32 s_last_vptr = 0xFFFFFFFFu;
+        static u32 s_last_ready = 0xFFFFFFFFu;
+        static s32 s_last_top = -99;
+        if (vptr != s_last_vptr || (u32)ready != s_last_ready || top != s_last_top) {
+            s_last_vptr = vptr;
+            s_last_ready = (u32)ready;
+            s_last_top = top;
+            ps2_log("scene[21346]: top=%d mode=0x%08X vptr=0x%08X ready=%u key=%u.%u stage=%d",
+                    top, mode, vptr, (unsigned)ready, major, (unsigned)ready, is_stage);
+        }
+    }
+}
+
+static void slus_21346_hook_set_aspect(ps2_ctx *ctx) {
+    u32 req = ps2_arg(ctx, 1);
+    if (req != 0u) {
+        ctx->r[5].ud[0] = 0u;
+        ps2_aspect_note_guest_16_9_cleared(0x002BFED8u, req);
+    }
+}
+
 static void slus_21346_hook_slerp_clamp_dot(ps2_ctx *ctx) {
     /* Clamp IEEE-754 RN +1 ULP dot/dot^2 overshoot in SLUS_213.46 quaternion SLERP
      * sites (0x001073F8, 0x00299EE8, 0x002C96DC) right before (1.0f - $f1):
@@ -118,11 +183,55 @@ static void slus_21346_hook_slerp_clamp_dot(ps2_ctx *ctx) {
     if (clamped) ps2_cleanroom_note_slerp_clamp();
 }
 
+static u32 s_slus_21346_target_toggle;
+static u32 s_slus_21346_arrow_toggle;
+
+static void slus_21346_tap_group_2437D0(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x002437D0u); }
+static void slus_21346_tap_group_245D98(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x00245D98u); }
+static void slus_21346_tap_group_2466D0(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x002466D0u); }
+static void slus_21346_tap_group_246BB0(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x00246BB0u); }
+static void slus_21346_tap_arrow_item(ps2_ctx *ctx)   { rn_tap_cr_item_site(ctx, 0x00246EA8u, &s_slus_21346_arrow_toggle); }
+static void slus_21346_tap_group_247760(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x00247760u); }
+static void slus_21346_tap_group_2483E8(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x002483E8u); }
+static void slus_21346_tap_group_2485D0(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x002485D0u); }
+static void slus_21346_tap_group_248F68(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x00248F68u); }
+static void slus_21346_tap_group_2490D0(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x002490D0u); }
+static void slus_21346_tap_group_249470(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x00249470u); }
+static void slus_21346_tap_group_2497B8(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x002497B8u); }
+static void slus_21346_tap_spw_saam(ps2_ctx *ctx)     { rn_tap_cr_group_site(ctx, 0x00249E88u); }
+static void slus_21346_tap_spw_ugb(ps2_ctx *ctx)      { rn_tap_cr_group_site(ctx, 0x0024A250u); }
+static void slus_21346_tap_spw_rcl(ps2_ctx *ctx)      { rn_tap_cr_group_site(ctx, 0x0024A790u); }
+static void slus_21346_tap_spw_bdsp(ps2_ctx *ctx)     { rn_tap_cr_group_site(ctx, 0x0024AA40u); }
+static void slus_21346_tap_spw_rcam(ps2_ctx *ctx)     { rn_tap_cr_group_site(ctx, 0x0024B058u); }
+static void slus_21346_tap_spw_ecmp(ps2_ctx *ctx)     { rn_tap_cr_group_site(ctx, 0x0024B438u); }
+static void slus_21346_tap_spw_tls(ps2_ctx *ctx)      { rn_tap_cr_group_site(ctx, 0x0024B630u); }
+static void slus_21346_tap_spw_gpb(ps2_ctx *ctx)      { rn_tap_cr_group_site(ctx, 0x0024B7F8u); }
+static void slus_21346_tap_group_24F818(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x0024F818u); }
+static void slus_21346_tap_target_item(ps2_ctx *ctx)  { rn_tap_cr_item_site(ctx, 0x0024FA68u, &s_slus_21346_target_toggle); }
+static void slus_21346_tap_group_25E208(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x0025E208u); }
+static void slus_21346_tap_group_25E670(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x0025E670u); }
+static void slus_21346_tap_group_25EBF8(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x0025EBF8u); }
+static void slus_21346_tap_group_25F750(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x0025F750u); }
+static void slus_21346_tap_group_25FD80(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x0025FD80u); }
+static void slus_21346_tap_group_2603D0(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x002603D0u); }
+static void slus_21346_tap_group_260A58(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x00260A58u); }
+static void slus_21346_tap_group_261000(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x00261000u); }
+static void slus_21346_tap_group_261608(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x00261608u); }
+static void slus_21346_tap_group_2619C0(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x002619C0u); }
+static void slus_21346_tap_group_262028(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x00262028u); }
+static void slus_21346_tap_group_262F10(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x00262F10u); }
+static void slus_21346_tap_group_264340(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x00264340u); }
+static void slus_21346_tap_group_266990(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x00266990u); }
+static void slus_21346_tap_group_26CD68(ps2_ctx *ctx) { rn_tap_cr_group_site(ctx, 0x0026CD68u); }
+
 const ps2_cleanroom_binding k_slus_21346_hooks[] = {
-    { 0x00100988u, rn_tap_cr_flush },
+    { 0x00100F00u, rn_tap_cr_flush },
     { 0x00102798u, rn_tap_cr_db_open },
     { 0x001027B8u, rn_tap_cr_db_close },
     { 0x00102B08u, rn_tap_cr_ot_open },
+    { 0x00104FB8u, slus_21346_hook_mode_update },
+    { 0x001066E8u, hook_aspect_viewscreen },
+    { 0x00106B00u, hook_aspect_clipscreen },
     { 0x001073F8u, slus_21346_hook_slerp_clamp_dot },
     { 0x0016124Cu, rn_tap_cr_sun_zsample_after },
     { 0x00161268u, rn_tap_cr_sun_zsample_after },
@@ -135,7 +244,46 @@ const ps2_cleanroom_binding k_slus_21346_hooks[] = {
     { 0x00166288u, rn_tap_cr_sun_zsample_enter },
     { 0x001664B0u, rn_tap_cr_sun_chain_enter },
     { 0x0016E678u, rn_tap_cr_sun_ghost_enter },
+    { 0x001D6EF8u, hook_mission_render },
+    { 0x002437D0u, slus_21346_tap_group_2437D0 },
+    { 0x00245D98u, slus_21346_tap_group_245D98 },
+    { 0x002466D0u, slus_21346_tap_group_2466D0 },
+    { 0x00246BB0u, slus_21346_tap_group_246BB0 },
+    { 0x00246EA8u, slus_21346_tap_arrow_item },
+    { 0x00247760u, slus_21346_tap_group_247760 },
+    { 0x002483E8u, slus_21346_tap_group_2483E8 },
+    { 0x002485D0u, slus_21346_tap_group_2485D0 },
+    { 0x00248F68u, slus_21346_tap_group_248F68 },
+    { 0x002490D0u, slus_21346_tap_group_2490D0 },
+    { 0x00249470u, slus_21346_tap_group_249470 },
+    { 0x002497B8u, slus_21346_tap_group_2497B8 },
+    { 0x00249E88u, slus_21346_tap_spw_saam },
+    { 0x0024A250u, slus_21346_tap_spw_ugb },
+    { 0x0024A790u, slus_21346_tap_spw_rcl },
+    { 0x0024AA40u, slus_21346_tap_spw_bdsp },
+    { 0x0024B058u, slus_21346_tap_spw_rcam },
+    { 0x0024B438u, slus_21346_tap_spw_ecmp },
+    { 0x0024B630u, slus_21346_tap_spw_tls },
+    { 0x0024B7F8u, slus_21346_tap_spw_gpb },
+    { 0x0024F818u, slus_21346_tap_group_24F818 },
+    { 0x0024FA68u, slus_21346_tap_target_item },
+    { 0x0025E208u, slus_21346_tap_group_25E208 },
+    { 0x0025E670u, slus_21346_tap_group_25E670 },
+    { 0x0025EBF8u, slus_21346_tap_group_25EBF8 },
+    { 0x0025F750u, slus_21346_tap_group_25F750 },
+    { 0x0025FD80u, slus_21346_tap_group_25FD80 },
+    { 0x002603D0u, slus_21346_tap_group_2603D0 },
+    { 0x00260A58u, slus_21346_tap_group_260A58 },
+    { 0x00261000u, slus_21346_tap_group_261000 },
+    { 0x00261608u, slus_21346_tap_group_261608 },
+    { 0x002619C0u, slus_21346_tap_group_2619C0 },
+    { 0x00262028u, slus_21346_tap_group_262028 },
+    { 0x00262F10u, slus_21346_tap_group_262F10 },
+    { 0x00264340u, slus_21346_tap_group_264340 },
+    { 0x00266990u, slus_21346_tap_group_266990 },
+    { 0x0026CD68u, slus_21346_tap_group_26CD68 },
     { 0x00299EE8u, slus_21346_hook_slerp_clamp_dot },
+    { 0x002BFED8u, slus_21346_hook_set_aspect },
     { 0x002C96DCu, slus_21346_hook_slerp_clamp_dot },
     { 0x0031E4D0u, ps2_cleanroom_hook_acosf_clamp_domain },
     { 0x0031E4E8u, ps2_cleanroom_hook_acosf_clamp_domain },
@@ -144,6 +292,11 @@ const unsigned k_slus_21346_hook_count =
     (unsigned)(sizeof(k_slus_21346_hooks) / sizeof(k_slus_21346_hooks[0]));
 
 const ps2_symbol k_slus_21346_symbols[] = {
+    { 0x00104FB8u, "hook_mode_update" },
+    { 0x001066E8u, "hook_aspect_viewscreen" },
+    { 0x00106B00u, "hook_aspect_clipscreen" },
+    { 0x001D6EF8u, "hook_mission_render" },
+    { 0x002BFED8u, "hook_set_aspect" },
     { 0x002FC8A8u, "write" },
     { 0x002FEE90u, "sceSifInitRpc" },
     { 0x002FF030u, "sceSifExitRpc" },

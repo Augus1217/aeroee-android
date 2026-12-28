@@ -185,7 +185,7 @@ int build_visible_tabs(int out[MTAB_COUNT]) {
     out[n++] = MTAB_GRAPHICS;
     out[n++] = MTAB_TOUCH;
     out[n++] = MTAB_GAMEPAD;
-    if (has_cap_aspect() || has_cap_cam_touch()) out[n++] = MTAB_CAMERA;
+    if (has_cap_cam_touch()) out[n++] = MTAB_CAMERA;
     if (has_cap_cam_touch()) out[n++] = MTAB_GYRO;
     return n;
 }
@@ -1378,7 +1378,7 @@ void mobile_tab_camera(const ps2_ui_viewport &vp) {
     float avail_w = ImGui::GetContentRegionAvail().x;
     float avail_dp = avail_w / std::max(0.4f, dpi);
 
-    if (has_cap_aspect()) {
+    if (has_cap_aspect() && has_cap_cam_touch()) {
         mobile_section("FLIGHT CAMERA FOV [EXPERIMENTAL]");
 
         float fov_pct = ps2_cfg.flight_fov_scale * 100.0f;

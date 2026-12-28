@@ -10,6 +10,9 @@
 #include "ps2_ui_mobile.h"
 #include "ps2_settings.h"
 #include "ps2_android.h"
+#ifdef PS2_CLEANROOM
+#include "ps2_title_profile.h"
+#endif
 #include "ps2_android_agent.h"
 #include "ps2_touch.h"
 
@@ -871,6 +874,9 @@ void ps2_ui_shared_aspect_controls(void) {
 #endif
     }
     if (ps2_cfg.aspect != PS2_ASPECT_4_3) {
+#if defined(__ANDROID__) && defined(PS2_CLEANROOM)
+        if (!ps2_android_has_title_cap(PS2_TITLE_CAP_RN_HUD_LAYOUT)) return;
+#endif
 #ifdef __ANDROID__
         ImGui::TextUnformatted("HUD Layout");
         ImGui::SetNextItemWidth(-FLT_MIN);

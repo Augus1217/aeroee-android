@@ -7,6 +7,9 @@
 #include "rn_int.h"
 #include "rn_hud_layout.h"
 #include "ps2_settings.h"
+#ifdef PS2_CLEANROOM
+#include "ps2_title_profile.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -158,6 +161,15 @@ static u8 fe_decided[RN_EMIT_MAX];
 static int fe_on = -1;
 static struct { u64 prims, as2d, screen; } st_fe;
 
+static int is_slus_21346(void) {
+#ifdef PS2_CLEANROOM
+    const ps2_title_profile_t *tp = ps2_title_get_active();
+    return tp && tp->id == PS2_TITLE_SLUS_21346;
+#else
+    return 0;
+#endif
+}
+
 static const struct { u32 lo, hi; } fe_ranges[] = {
     { 0x002886D8u, 0x002EA730u },
     { 0x0012BF1Cu, 0x0012BF1Du },
@@ -165,16 +177,28 @@ static const struct { u32 lo, hi; } fe_ranges[] = {
     { 0x00161150u, 0x00161151u },
 };
 
+static const struct { u32 lo, hi; } fe_ranges_21346[] = {
+    { 0x001D7910u, 0x001D7EB0u }, /* Stage mission_Render bucket-13 menus/overlays */
+};
+
 static int frontend_emitter(u32 e) {
     if (!fe_on || e < RN_EMIT_FIRST || e >= RN_EMIT_MAX) return 0;
     if (!fe_decided[e]) {
         const rn_emitter *em = rn_emitter_get(e);
         fe_decided[e] = 2;
-        for (u32 i = 0; em && i < sizeof fe_ranges / sizeof fe_ranges[0]; i++)
-            if (em->site >= fe_ranges[i].lo && em->site < fe_ranges[i].hi) {
-                fe_decided[e] = 1;
-                break;
-            }
+        if (is_slus_21346()) {
+            for (u32 i = 0; em && i < sizeof fe_ranges_21346 / sizeof fe_ranges_21346[0]; i++)
+                if (em->site >= fe_ranges_21346[i].lo && em->site < fe_ranges_21346[i].hi) {
+                    fe_decided[e] = 1;
+                    break;
+                }
+        } else {
+            for (u32 i = 0; em && i < sizeof fe_ranges / sizeof fe_ranges[0]; i++)
+                if (em->site >= fe_ranges[i].lo && em->site < fe_ranges[i].hi) {
+                    fe_decided[e] = 1;
+                    break;
+                }
+        }
     }
     return fe_decided[e] == 1;
 }
@@ -219,6 +243,22 @@ static int claim_frontend(const struct ps2_vk_state *st, int kind,
 }
 
 static int is_world_hud_site(u32 site) {
+    if (is_slus_21346()) {
+        static const struct { u32 lo, hi; } k_world_21346[] = {
+            { 0x00245D98u, 0x00246BB0u }, /* 3D marker passes 1 & 2 */
+            { 0x00246BB0u, 0x00247760u }, /* Off-screen arrows & isolated 0x00246EA8 */
+            { 0x00247760u, 0x002483E8u }, /* 3D gun pipper / lead reticle */
+            { 0x002490D0u, 0x00249E88u }, /* 3D friendly/target/missile/waypoint markers */
+            { 0x0024A250u, 0x0024B058u }, /* SPW UGB/RCL/BDSP 3D reticles */
+            { 0x0024B7F8u, 0x0024BF90u }, /* SPW GPB 3D CCIP reticle */
+            { 0x0024F818u, 0x00250400u }, /* Target boxes & isolated 0x0024FA68 */
+            { 0x0025E670u, 0x0025EBF8u }, /* CIndicatorHudVelocity 3D FPM */
+        };
+        for (u32 i = 0; i < sizeof(k_world_21346) / sizeof(k_world_21346[0]); i++) {
+            if (site >= k_world_21346[i].lo && site < k_world_21346[i].hi) return 1;
+        }
+        return 0;
+    }
     static const struct { u32 lo, hi; } k_world[] = {
         { 0x00134598u, 0x00134EACu },
         { 0x00134EB0u, 0x00135378u },
@@ -242,6 +282,12 @@ static int is_world_hud_site(u32 site) {
 }
 
 static int is_cr_hud_site(u32 site, u32 via) {
+    if (is_slus_21346()) {
+        if (site >= 0x002353E0u && site < 0x00235500u) return 1; /* hud_Draw / hud_Draw2 bucket 11 */
+        if (site >= 0x002437D0u && site < 0x00270000u) return 1; /* HUD, SPW, items, CIndicator* */
+        if (site == 0x001D79A8u || site == 0x001D7E58u) return 1; /* Radio text / portrait */
+        return 0;
+    }
     if (via == RN_VIA_2D) return 1;
     if (site >= 0x0012BE00u && site < 0x0012C050u) return 1; /* player_Render HUD bucket 11 */
     if (site >= 0x00133E00u && site < 0x0014A500u) return 1; /* hud_Draw & RN_G_WORLD */
@@ -271,8 +317,8 @@ int rn_claim_prim_slow(const struct ps2_vk_state *st, int kind,
         if (el.active) element_end();
         return 0;
     }
-    if (is_cr_hud_site(em->site, em->via)) {
-        u32 group_site = (em->site >= 0x002D6E00u && em->site < 0x002D7400u)
+    if (on_2d && is_cr_hud_site(em->site, em->via)) {
+        u32 group_site = (!is_slus_21346() && em->site >= 0x002D6E00u && em->site < 0x002D7400u)
                        ? 0x002D6E00u : em->site;
         if (!el.active || el.emitter != st->emitter) {
             if (el.active) element_end();
@@ -371,17 +417,37 @@ void rn_gs_intent(const u8 *rec, u32 len) {
 void rn_claims_init(void) {
     static int done;
     const char *e = getenv("PS2_RN_2D");
+#ifdef PS2_CLEANROOM
+    {
+        static int title_configured;
+        const ps2_title_profile_t *tp = ps2_title_get_active();
+        if (done && (!tp || title_configured)) return;
+        done = 1;
+        rn_sky_on = rn_tri3d_on = rn_billboard_on = rn_worldtri_on = rn_screen_on = 0;
+        rn_sun_init();
+        if (!tp) {
+            fe_on = 0;
+            on_2d = 0;
+            rn_claims_on = rn_sun_on;
+            return;
+        }
+        title_configured = 1;
+        memset(fe_decided, 0, sizeof fe_decided);
+        int hud_cap = (tp->caps & PS2_TITLE_CAP_RN_HUD_LAYOUT) ? 1 : 0;
+        fe_on = hud_cap;
+        on_2d = (hud_cap && !(e && *e == '0')) ? 1 : 0;
+        rn_claims_on = on_2d || fe_on || rn_sun_on;
+        if (on_2d)
+            ps2_log("rn: clean-room 2D HUD & UI layer on for %s (zero-stretch + movable HUD)",
+                    tp->serial);
+        else
+            ps2_log("rn: clean-room 2D HUD & UI layer bypassed for %s (no HUD layout cap)",
+                    tp->serial);
+        return;
+    }
+#else
     if (done) return;
     done = 1;
-#ifdef PS2_CLEANROOM
-    rn_sky_on = rn_tri3d_on = rn_billboard_on = rn_worldtri_on = rn_screen_on = 0;
-    rn_sun_init();
-    fe_on = 1;
-    on_2d = !(e && *e == '0');
-    rn_claims_on = on_2d || fe_on || rn_sun_on;
-    if (on_2d)
-        ps2_log("rn: clean-room 2D HUD & UI layer on (zero-stretch + movable HUD)");
-    return;
 #endif
     rn_sun_init();
     rn_sky_init();

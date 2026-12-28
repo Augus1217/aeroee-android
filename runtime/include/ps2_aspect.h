@@ -34,6 +34,8 @@ void ps2_aspect_get_display_info(u32 *swap_w, u32 *swap_h, float *swap_aspect);
 void ps2_aspect_note_scene_key(u32 screen_key);
 /* Called from hook_scene / tap_scene with resolved master scene table entry. */
 void ps2_aspect_note_scene(u32 tab, u32 major, u32 minor, u32 fn);
+/* Called from title-specific mode dispatchers with pre-resolved stage flag. */
+void ps2_aspect_note_scene_direct(u32 scene_key, int is_stage);
 /* Called from hook_mission_render / tap_mission_render to stamp guest frame seq. */
 void ps2_aspect_note_mission_render(void);
 /* Current guest-frame sequence counter (monotonic, independent of VBlank wall clock). */
@@ -60,6 +62,7 @@ void ps2_aspect_install_hooks(void);
 
 /* Lock AC5's built-in anamorphic 16:9 Options menu & clear legacy 16:9 save bit. */
 void ps2_aspect_enforce_guest_4_3(void);
+void ps2_aspect_note_guest_16_9_cleared(u32 src_addr, u32 old_val);
 void ps2_aspect_guest_lock_stats(int *menus_locked, u64 *cleared_count);
 
 /* Runtime diagnostics & live A/B toggles (for AGENT_CMD). */

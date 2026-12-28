@@ -30,6 +30,7 @@ static pthread_mutex_t g_hud_lock = PTHREAD_MUTEX_INITIALIZER;
 static rn_hud_elem_cfg g_elems[HUD_MAX_ELEMS];
 static int g_nelems = 0;
 static int g_hud_inited = 0;
+static int g_hud_title_id = -1;
 
 /* Live frame snapshot double buffer (GS writer -> UI/agent reader) */
 static rn_hud_dump_entry g_dump_work[HUD_DUMP_MAX];
@@ -59,6 +60,49 @@ static const rn_hud_elem_cfg k_defaults[] = {
     { "auto",         "Other / Auto Elements",      0u,          RN_HUD_ANCHOR_AUTO,   1.0f, 0.0f, 0.0f, 1.0f, 1 },
 };
 #define N_DEFAULTS ((int)(sizeof(k_defaults) / sizeof(k_defaults[0])))
+
+static const rn_hud_elem_cfg k_defaults_21346[] = {
+    { "radar",          "Radar / Minimap",          0x00266990u, RN_HUD_ANCHOR_LEFT,   1.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "radar_map",      "Tactical Map Radar",       0x0026CD68u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "score",          "Score",                    0x002619C0u, RN_HUD_ANCHOR_LEFT,   1.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "time",           "Mission Time",             0x00261608u, RN_HUD_ANCHOR_RIGHT,  1.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "speed",          "Speed Indicator",          0x00261000u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "altitude",       "Altitude Indicator",       0x00260A58u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "throttle",       "Throttle Bar",             0x002603D0u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "weapon_range",   "Weapon Range",             0x0025FD80u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "compass",        "Heading Compass",          0x0025F750u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "pitch_ladder",   "Pitch Ladder",             0x0025EBF8u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "boresight",      "Center Waterline",         0x0025E208u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "weapons",        "Weapons & Aircraft",       0x00262028u, RN_HUD_ANCHOR_RIGHT,  1.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "wingman",        "Wingman Status",           0x00262F10u, RN_HUD_ANCHOR_LEFT,   1.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "lockon_info",    "Target Lock-On Panel",     0x00264340u, RN_HUD_ANCHOR_LEFT,   1.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "banners",        "Mission Alerts / Banners", 0x002485D0u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "radio",          "Radio Subtitles",          0x001D79A8u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "radio_portrait", "Radio Portrait",           0x001D7E58u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "auto",           "Other / Auto Elements",    0u,          RN_HUD_ANCHOR_AUTO,   1.0f, 0.0f, 0.0f, 1.0f, 1 },
+};
+#define N_DEFAULTS_21346 ((int)(sizeof(k_defaults_21346) / sizeof(k_defaults_21346[0])))
+
+static int active_hud_title_id(void) {
+#ifdef PS2_CLEANROOM
+    const ps2_title_profile_t *tp = ps2_title_get_active();
+    return tp ? (int)tp->id : 0;
+#else
+    return 0;
+#endif
+}
+
+static const rn_hud_elem_cfg *get_active_defaults(int *out_count) {
+#ifdef PS2_CLEANROOM
+    const ps2_title_profile_t *tp = ps2_title_get_active();
+    if (tp && tp->id == PS2_TITLE_SLUS_21346) {
+        *out_count = N_DEFAULTS_21346;
+        return k_defaults_21346;
+    }
+#endif
+    *out_count = N_DEFAULTS;
+    return k_defaults;
+}
 
 static float clampf(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
@@ -122,13 +166,17 @@ static const char *hud_cfg_path(char *buf, size_t cap) {
 }
 
 static void reset_defaults_locked(void) {
-    g_nelems = N_DEFAULTS;
-    for (int i = 0; i < N_DEFAULTS; i++) g_elems[i] = k_defaults[i];
+    int n = 0;
+    const rn_hud_elem_cfg *defs = get_active_defaults(&n);
+    g_nelems = n;
+    for (int i = 0; i < n; i++) g_elems[i] = defs[i];
+    g_hud_title_id = active_hud_title_id();
 }
 
 void rn_hud_layout_init(void) {
+    int tid = active_hud_title_id();
     pthread_mutex_lock(&g_hud_lock);
-    if (!g_hud_inited) {
+    if (!g_hud_inited || g_hud_title_id != tid) {
         reset_defaults_locked();
         g_hud_inited = 1;
     }
@@ -282,10 +330,12 @@ void rn_hud_layout_reset_all(void) {
 void rn_hud_layout_reset_elem(const char *id) {
     if (!id) return;
     pthread_mutex_lock(&g_hud_lock);
-    for (int i = 0; i < N_DEFAULTS; i++) {
-        if (strcmp(k_defaults[i].id, id) == 0) {
+    int n = 0;
+    const rn_hud_elem_cfg *defs = get_active_defaults(&n);
+    for (int i = 0; i < n; i++) {
+        if (strcmp(defs[i].id, id) == 0) {
             int idx = find_idx_id_locked(id);
-            if (idx >= 0) g_elems[idx] = k_defaults[i];
+            if (idx >= 0) g_elems[idx] = defs[i];
             break;
         }
     }
@@ -576,7 +626,8 @@ void rn_hud_transform_element(u32 site, u32 flags, rn_hud_prim_item *items, u32 
            When the lock-on box blinks off during lock acquisition (0x00138668 skips
            the box & TGT badge), reconstruct the hidden box center from the outer
            frame lines or calibrated label column offset so text never jumps. */
-        if (site == 0x00137DE8u || site == 0x00137DE9u) {
+        if (site == 0x00137DE8u || site == 0x00137DE9u
+            || site == 0x0024FA68u || site == 0x0024FA69u) {
             static float s_target_label_dx = 11.5f;
             float anchor_x = 0.0f;
             int have_anchor = 0;
@@ -674,7 +725,8 @@ void rn_hud_transform_element(u32 site, u32 flags, rn_hud_prim_item *items, u32 
             return;
         }
         /* Fast exact path for isolated single off-screen target arrow (0x00138C88/0x00138C89). */
-        if (site == 0x00138C88u || site == 0x00138C89u) {
+        if (site == 0x00138C88u || site == 0x00138C89u
+            || site == 0x00246EA8u || site == 0x00246EA9u) {
             float mx0 = 1e9f, mx1 = -1e9f;
             for (u32 q = 0; q < count; q++) {
                 if (items[q].st.rt != 0u || items[q].n <= 0) continue;
@@ -706,12 +758,14 @@ void rn_hud_transform_element(u32 site, u32 flags, rn_hud_prim_item *items, u32 
         }
         /* BDSP / NPB (0x001431E0): ground box quads and CCIP line endpoints are all
            3D-projected via scaled ViewScreenMatrix — leave completely untouched. */
-        if (site == 0x001431E0u)
+        if (site == 0x001431E0u || site == 0x0024AA40u)
             return;
-        /* UGB / UGBL (0x00142A38), RCL (0x00142F48), GPB / SFFS / FAEB (0x00143E60):
+        /* UGB / UGBL (0x00142A38 / 0x0024A250), RCL (0x00142F48 / 0x0024A790),
+           GPB / SFFS / FAEB (0x00143E60 / 0x0024B7F8):
            un-stretch only the local non-line reticle sprite around its midpoint,
            leaving 3D-projected CCIP fall lines (RN_PRIM_LINE) untouched. */
-        if (site == 0x00142A38u || site == 0x00142F48u || site == 0x00143E60u) {
+        if (site == 0x00142A38u || site == 0x00142F48u || site == 0x00143E60u
+            || site == 0x0024A250u || site == 0x0024A790u || site == 0x0024B7F8u) {
             float mx0 = 1e9f, mx1 = -1e9f;
             for (u32 q = 0; q < count; q++) {
                 if (items[q].st.rt != 0u || items[q].n <= 0 || items[q].kind == RN_PRIM_LINE)
@@ -743,7 +797,7 @@ void rn_hud_transform_element(u32 site, u32 flags, rn_hud_prim_item *items, u32 
             }
             return;
         }
-        const int is_target_site = (site == 0x00137C10u);
+        const int is_target_site = (site == 0x00137C10u || site == 0x0024F818u);
         const float cluster_r = 44.0f;
         u32 i = 0;
         while (i < count) {
@@ -815,7 +869,9 @@ void rn_hud_transform_element(u32 site, u32 flags, rn_hud_prim_item *items, u32 
        around exact screen center so dashed circles/arcs stay intact and match
        the 3D targeting cone regardless of HUD layout mode. */
     if (site == 0x00142708u || site == 0x00143808u
-        || site == 0x00143B98u || site == 0x00143D00u) {
+        || site == 0x00143B98u || site == 0x00143D00u
+        || site == 0x00249E88u || site == 0x0024B058u
+        || site == 0x0024B438u || site == 0x0024B630u) {
         float cx = (float)fbw * 0.5f + 0.5f;
         float cy = (float)fbh * 0.5f;
         for (u32 i = 0; i < count; i++) {
