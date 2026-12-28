@@ -2584,7 +2584,7 @@ void ps2_ui_mobile_draw_library(const ps2_ui_viewport *vp_ptr) {
         ImGui::EndChild();
 
         ImGui::Separator();
-        ImGui::TextDisabled("Zero bundled assets  |  Clean-room runtime  |  Supported: SLUS-20851, SLUS-21346");
+        ImGui::TextDisabled("Supported: SLUS-20851, SLUS-21346");
     }
     ImGui::End();
 }
