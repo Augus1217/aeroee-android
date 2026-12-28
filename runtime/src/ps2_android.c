@@ -37,6 +37,7 @@ extern void ps2_memcard_flush_all(void);
 #include <fcntl.h>
 #include <sched.h>
 #include <strings.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/system_properties.h>
@@ -1734,8 +1735,10 @@ static int g_topo_probed;
 static int g_topo_ok;
 static cpu_set_t g_ee_mask;
 static cpu_set_t g_gfx_mask;
+static cpu_set_t g_io_mask;
 static unsigned long long g_ee_bits;
 static unsigned long long g_gfx_bits;
+static unsigned long long g_io_bits;
 static atomic_uint g_perf_repin_epoch = 1u;
 static atomic_int  g_perf_focused = 1;
 static atomic_uint g_perf_repin_log_count = 0u;
@@ -1758,8 +1761,12 @@ void ps2_android_perf_check_affinity(int slot, uint32_t *seen_epoch, int force_c
     if (ps2_kernel_is_paused()) return;
     uint32_t ep = atomic_load_explicit(&g_perf_repin_epoch, memory_order_acquire);
     if (!force_check && seen_epoch && *seen_epoch == ep) return;
-    const cpu_set_t *want = (slot == PS2_ADPF_THREAD_EE) ? &g_ee_mask : &g_gfx_mask;
-    unsigned long long want_bits = (slot == PS2_ADPF_THREAD_EE) ? g_ee_bits : g_gfx_bits;
+    const cpu_set_t *want = (slot == PS2_ADPF_THREAD_EE)    ? &g_ee_mask
+                          : (slot == PS2_ADPF_THREAD_BG_IO) ? &g_io_mask
+                                                            : &g_gfx_mask;
+    unsigned long long want_bits = (slot == PS2_ADPF_THREAD_EE)    ? g_ee_bits
+                                 : (slot == PS2_ADPF_THREAD_BG_IO) ? g_io_bits
+                                                                   : g_gfx_bits;
     if (want_bits == 0ull) return;
     cpu_set_t cur;
     CPU_ZERO(&cur);
@@ -1803,8 +1810,10 @@ static void android_probe_cpu_topology_locked(void) {
     g_topo_ok = 0;
     CPU_ZERO(&g_ee_mask);
     CPU_ZERO(&g_gfx_mask);
+    CPU_ZERO(&g_io_mask);
     g_ee_bits = 0ull;
     g_gfx_bits = 0ull;
+    g_io_bits = 0ull;
 
     cpu_set_t allowed;
     CPU_ZERO(&allowed);
@@ -1886,6 +1895,37 @@ static void android_probe_cpu_topology_locked(void) {
         CPU_CLR(top_prime, &g_gfx_mask);
         g_gfx_bits = prime_bits & ~(1ull << top_prime);
         g_topo_ok = 1;
+    }
+    if (g_topo_ok) {
+        for (int c = 0; c < 64; c++) {
+            if (CPU_ISSET(c, &allowed) && !CPU_ISSET(c, &g_ee_mask)) {
+                CPU_SET(c, &g_io_mask);
+                g_io_bits |= (1ull << c);
+            }
+        }
+        if (g_io_bits == 0ull) {
+            g_io_mask = allowed;
+            for (int c = 0; c < 64; c++)
+                if (CPU_ISSET(c, &allowed)) g_io_bits |= (1ull << c);
+        }
+    }
+}
+
+void ps2_android_perf_pin_background_io(void) {
+    setpriority(PRIO_PROCESS, 0, 2);
+    int topo_ok = 0;
+    cpu_set_t io_mask;
+    unsigned long long io_bits = 0ull;
+    pthread_mutex_lock(&g_adpf_lock);
+    android_probe_cpu_topology_locked();
+    topo_ok = g_topo_ok;
+    io_mask = g_io_mask;
+    io_bits = g_io_bits;
+    pthread_mutex_unlock(&g_adpf_lock);
+    if (topo_ok && io_bits != 0ull) {
+        int rc = sched_setaffinity(0, sizeof(io_mask), &io_mask);
+        ps2_log("perf: pinned bg-io (tid=%d) -> mask=0x%llx (rc=%d)",
+                (int)syscall(SYS_gettid), io_bits, rc);
     }
 }
 
@@ -2016,6 +2056,16 @@ void ps2_android_adpf_note_ee_ns(int64_t work_ns) {
     }
 }
 
+void ps2_android_adpf_note_fmv_drop(void) {
+    if (!atomic_load_explicit(&g_adpf_enabled, memory_order_relaxed) ||
+        atomic_load_explicit(&g_adpf_paused, memory_order_relaxed))
+        return;
+    int64_t now = adpf_mono_ns();
+    atomic_store_explicit(&g_adpf_last_ee_ns, 22000000LL, memory_order_relaxed);
+    atomic_store_explicit(&g_adpf_last_ee_mono_ns, now, memory_order_relaxed);
+    ps2_android_adpf_report_frame_ns(22000000LL, g_adpf_target_ns);
+}
+
 void ps2_android_adpf_set_paused(int paused) {
     atomic_store_explicit(&g_adpf_paused, paused ? 1 : 0, memory_order_relaxed);
 }
@@ -2139,12 +2189,14 @@ void ps2_android_perf_request_repin(void) {}
 void ps2_android_perf_check_affinity(int slot, uint32_t *seen_epoch, int force_check) {
     (void)slot; (void)seen_epoch; (void)force_check;
 }
+void ps2_android_perf_pin_background_io(void) {}
 void ps2_android_adpf_register_tid(int slot) { (void)slot; }
 void ps2_android_adpf_report_frame_ns(int64_t actual_ns, int64_t target_ns) {
     (void)actual_ns; (void)target_ns;
 }
 void ps2_android_adpf_note_gfxq_ns(int64_t work_ns) { (void)work_ns; }
 void ps2_android_adpf_note_ee_ns(int64_t work_ns) { (void)work_ns; }
+void ps2_android_adpf_note_fmv_drop(void) {}
 void ps2_android_adpf_set_paused(int paused) { (void)paused; }
 void ps2_android_adpf_on_lifecycle_pause(void) {}
 void ps2_android_adpf_on_lifecycle_resume(void) {}

@@ -4746,6 +4746,9 @@ int ps2_gs_present_now(void) {
                 if (gap < 60u) {
                     if (gap > 2u) {
                         __atomic_fetch_add(&g_fmv_perf_drops_gt2, 1ull, __ATOMIC_RELAXED);
+#ifdef __ANDROID__
+                        ps2_android_adpf_note_fmv_drop();
+#endif
                         u32 nlog = __atomic_fetch_add(&g_fmv_drop_logged, 1u, __ATOMIC_RELAXED);
                         if (nlog < 16u) {
                             double ee_ms = 0.0;

@@ -8,6 +8,7 @@
 #include "ps2_perf.h"
 #include "ps2_aspect.h"
 #ifdef __ANDROID__
+#include "ps2_android.h"
 #include "ps2_menu_touch.h"
 #endif
 #include "ps2_hle.h"
@@ -174,6 +175,7 @@ static u32 nufile_seen[64];
 static unsigned nufile_nseen;
 
 #define NUFILE_PREFETCH_CAP      (2u << 20)
+#define NUFILE_PREFETCH_MASK     (NUFILE_PREFETCH_CAP - 1u)
 #define NUFILE_PREFETCH_CHUNK    (128u << 10)
 #define NUFILE_PREFETCH_MIN_READ (64u << 10)
 
@@ -184,6 +186,7 @@ static int             pf_started;
 static int             pf_busy;
 static const ps2_disc_file *pf_file;
 static u64             pf_pos;
+static u32             pf_head;
 static u32             pf_len;
 static u32             pf_target;
 static u64             pf_gen;
@@ -193,7 +196,9 @@ static u8             *pf_tmp;
 static void *nufile_prefetch_thread(void *unused) {
     (void)unused;
 #ifdef __ANDROID__
+    uint32_t io_repin_epoch = 0u;
     pthread_setname_np(pthread_self(), "ac5_io_prefetch");
+    ps2_android_perf_pin_background_io();
 #endif
     for (;;) {
         const ps2_disc_file *f;
@@ -204,6 +209,9 @@ static void *nufile_prefetch_thread(void *unused) {
         pthread_mutex_lock(&pf_lock);
         while (!pf_file || pf_len >= pf_target)
             pthread_cond_wait(&pf_cv, &pf_lock);
+#ifdef __ANDROID__
+        ps2_android_perf_check_affinity(PS2_ADPF_THREAD_BG_IO, &io_repin_epoch, 0);
+#endif
         f = pf_file;
         off = pf_pos + (u64)pf_len;
         take = pf_target - pf_len;
@@ -218,7 +226,12 @@ static void *nufile_prefetch_thread(void *unused) {
         pf_busy = 0;
         if (gen == pf_gen && pf_file == f && off == pf_pos + (u64)pf_len) {
             if (got > 0 && pf_len + (u32)got <= NUFILE_PREFETCH_CAP) {
-                memcpy(pf_buf + pf_len, pf_tmp, (size_t)got);
+                u32 wpos = (pf_head + pf_len) & NUFILE_PREFETCH_MASK;
+                u32 first = NUFILE_PREFETCH_CAP - wpos;
+                if (first > (u32)got) first = (u32)got;
+                memcpy(pf_buf + wpos, pf_tmp, (size_t)first);
+                if ((u32)got > first)
+                    memcpy(pf_buf, pf_tmp + first, (size_t)((u32)got - first));
                 pf_len += (u32)got;
             }
             if (got < (int)take)
@@ -261,6 +274,7 @@ void ps2_nufile_prefetch_invalidate(void) {
     pthread_mutex_lock(&pf_lock);
     pf_gen++;
     pf_file = NULL;
+    pf_head = 0u;
     pf_len = 0;
     pf_target = 0;
     while (pf_busy)
@@ -274,6 +288,7 @@ static void nufile_prefetch_invalidate_if_match(const ps2_disc_file *f) {
     if (pf_file == f) {
         pf_gen++;
         pf_file = NULL;
+        pf_head = 0u;
         pf_len = 0;
         pf_target = 0;
         while (pf_busy)
@@ -350,7 +365,12 @@ static int nufile_read_to_guest(const ps2_disc_file *f, u64 pos, u32 len,
                 u32 off_in = (u32)(pos - pf_pos);
                 u32 avail = pf_len - off_in;
                 u32 take = avail < len ? avail : len;
-                ps2_put_mem(guest_buf, pf_buf + off_in, (size_t)take);
+                u32 rpos = (pf_head + off_in) & NUFILE_PREFETCH_MASK;
+                u32 first = NUFILE_PREFETCH_CAP - rpos;
+                if (first > take) first = take;
+                ps2_put_mem(guest_buf, pf_buf + rpos, (size_t)first);
+                if (take > first)
+                    ps2_put_mem(guest_buf + first, pf_buf, (size_t)(take - first));
                 done = take;
                 hit = 1;
                 __atomic_fetch_add(&nufile_perf_pf_hits, 1ull, __ATOMIC_RELAXED);
@@ -404,8 +424,7 @@ static int nufile_read_to_guest(const ps2_disc_file *f, u64 pos, u32 len,
         if (pf_file == f && next_pos >= pf_pos && next_pos < pf_pos + (u64)pf_len) {
             u32 slide = (u32)(next_pos - pf_pos);
             u32 keep = pf_len - slide;
-            if (keep > 0u && slide > 0u)
-                memmove(pf_buf, pf_buf + slide, keep);
+            pf_head = (pf_head + slide) & NUFILE_PREFETCH_MASK;
             pf_pos = next_pos;
             pf_len = keep;
             pf_target = want;
@@ -413,6 +432,7 @@ static int nufile_read_to_guest(const ps2_disc_file *f, u64 pos, u32 len,
             pf_gen++;
             pf_file = f;
             pf_pos = next_pos;
+            pf_head = 0u;
             pf_len = 0u;
             pf_target = want;
         }

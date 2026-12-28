@@ -7,6 +7,9 @@
 #include "ps2_nustream.h"
 #include "ps2_hle.h"
 #include "ps2_vfs.h"
+#ifdef __ANDROID__
+#include "ps2_android.h"
+#endif
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -78,12 +81,17 @@ static void aud_pf_wake(void) {
 static void *nustream_prefetch_worker(void *unused) {
     (void)unused;
 #ifdef __ANDROID__
+    uint32_t aud_repin_epoch = 0u;
     pthread_setname_np(pthread_self(), "ac5_aud_prefetch");
+    ps2_android_perf_pin_background_io();
 #endif
     for (;;) {
         pthread_mutex_lock(&aud_pf_lock);
         while (!aud_pf_kick)
             pthread_cond_wait(&aud_pf_cv, &aud_pf_lock);
+#ifdef __ANDROID__
+        ps2_android_perf_check_affinity(PS2_ADPF_THREAD_BG_IO, &aud_repin_epoch, 0);
+#endif
         aud_pf_kick = 0;
         aud_pf_busy = 1;
         pthread_mutex_unlock(&aud_pf_lock);

@@ -10,6 +10,7 @@
 #include "ps2_modapi.h"
 #include "ps2_settings.h"
 #include "ps2_android.h"
+#include "ps2_perf.h"
 #ifdef PS2_CLEANROOM
 #include "ps2_cleanroom.h"
 #endif
@@ -251,7 +252,7 @@ static u64 mono_ns(void) {
 #ifdef __ANDROID__
 static u64 ee_adpf_field_start_ns = 0;
 static u64 ee_adpf_idle_ns = 0;
-static int64_t ee_adpf_prev_ns = 0;
+static int64_t ee_adpf_peak_ns = 0;
 static u64 ee_adpf_last_missed = 0;
 #endif
 
@@ -1268,9 +1269,16 @@ static void deliver_vblank(void) {
                 ee_adpf_last_missed = missed_now;
                 if (active_ns < 20000000LL) active_ns = 20000000LL;
             }
-            int64_t report_ns = active_ns > ee_adpf_prev_ns ? active_ns : ee_adpf_prev_ns;
-            ee_adpf_prev_ns = active_ns;
-            ps2_android_adpf_note_ee_ns(report_ns);
+            if (ps2_perf_ipu_active()) {
+                int64_t scaled = active_ns + (active_ns / 5);
+                if (scaled > 24000000LL) scaled = 24000000LL;
+                if (scaled > ee_adpf_peak_ns) ee_adpf_peak_ns = scaled;
+                else ee_adpf_peak_ns -= (ee_adpf_peak_ns >> 5);
+            } else {
+                if (active_ns > ee_adpf_peak_ns) ee_adpf_peak_ns = active_ns;
+                else ee_adpf_peak_ns -= (ee_adpf_peak_ns >> 3);
+            }
+            ps2_android_adpf_note_ee_ns(ee_adpf_peak_ns);
         }
         ee_adpf_field_start_ns = now_ns;
         if ((vblank_delivered % 120ull) == 0ull)
@@ -1599,7 +1607,7 @@ void ps2_kernel_set_pause_reason(uint32_t reason_bit, int active) {
 #ifdef __ANDROID__
         ee_adpf_field_start_ns = 0;
         __atomic_store_n(&ee_adpf_idle_ns, 0ull, __ATOMIC_RELEASE);
-        ee_adpf_prev_ns = 0;
+        ee_adpf_peak_ns = 0;
 #endif
         __atomic_store_n(&g_emu_paused, 0, __ATOMIC_RELEASE);
         pthread_cond_broadcast(&pause_cv);
