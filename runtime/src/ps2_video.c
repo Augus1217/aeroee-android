@@ -719,6 +719,11 @@ static inline VkImageLayout rt_color_write_layout(void) {
                             : VK_IMAGE_LAYOUT_GENERAL;
 }
 
+static inline VkImageLayout native_sun_color_layout(void) {
+    return feedback_loop_ok ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                            : VK_IMAGE_LAYOUT_GENERAL;
+}
+
 static inline VkImageLayout rt_depth_write_layout(void) {
     return VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 }
@@ -3881,7 +3886,7 @@ static VkDescriptorSet target_snapshot_ex(VkCommandBuffer cmd, vk_target *t,
                 rt_color_write_layout(),
                 VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
+                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
         barrier_flush(cmd, post, 2);
     }
     t->layout = rt_color_write_layout();
@@ -3928,7 +3933,7 @@ static void select_target(VkCommandBuffer cmd, vk_target *t, vk_target *zt,
             && o->dlayout == rt_depth_write_layout()) {
             barrier_fill(&batch[nb++], o->depth, VK_IMAGE_ASPECT_DEPTH_BIT,
                     o->dlayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                     VK_ACCESS_2_SHADER_READ_BIT);
@@ -3946,7 +3951,7 @@ static void select_target(VkCommandBuffer cmd, vk_target *t, vk_target *zt,
                 was_read ? VK_ACCESS_2_SHADER_READ_BIT
                          : (was_write ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT : 0),
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
+                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
         t->layout = rt_color_write_layout();
     }
     zundef = zt->dlayout == VK_IMAGE_LAYOUT_UNDEFINED;
@@ -3957,8 +3962,8 @@ static void select_target(VkCommandBuffer cmd, vk_target *t, vk_target *zt,
                 was_read ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
                          : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
                 was_read ? VK_ACCESS_2_SHADER_READ_BIT : 0,
-                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
-                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
         zt->dlayout = rt_depth_write_layout();
     }
     barrier_flush(cmd, batch, nb);
@@ -4044,7 +4049,7 @@ static int colclip_begin(VkCommandBuffer cmd, vk_target *t, vk_target *zt) {
                 rt_color_write_layout(),
                 VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
+                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
         barrier_flush(cmd, post, 2);
     }
     t->flayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -4075,7 +4080,7 @@ static void colclip_resolve(VkCommandBuffer cmd, vk_target *t, vk_target *zt) {
                 is_rt_color_write_layout(t->layout)
                     ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT : 0,
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
+                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
         t->layout = rt_color_write_layout();
     }
     barrier_flush(cmd, bars, nb);
@@ -4114,31 +4119,46 @@ typedef struct {
     float pad[4];
 } rn_sun_push;
 
-static void native_pass(VkCommandBuffer cmd, vk_frame *fr, const vk_draw *d) {
+static void native_pass_batch(VkCommandBuffer cmd, vk_frame *fr,
+                              const vk_draw *draws, u32 ndraws) {
+    const vk_draw *d0;
     vk_target *t, *zs;
+    VkImageLayout sun_layout;
     int use_vis = 0;
     int need_vis;
+    int t_ready = 0;
+    int any_tex = 0;
     VkViewport vp;
     VkRect2D sc;
-    if (!rn_native_ok || d->rt >= RT_SLOTS) return;
-    t = &rts[d->rt];
-    zs = &rts[d->zrt < RT_SLOTS ? d->zrt : d->rt];
+    if (!rn_native_ok || !draws || ndraws == 0u) return;
+    d0 = &draws[0];
+    if (d0->rt >= RT_SLOTS) return;
+    t = &rts[d0->rt];
+    zs = &rts[d0->zrt < RT_SLOTS ? d0->zrt : d0->rt];
     if (!t->created || !zs->created) return;
-    if (d->tex == 0xFFFF || !tex_valid(d->tex) || !textures[d->tex].set) return;
+    for (u32 k = 0; k < ndraws; k++) {
+        const vk_draw *dk = &draws[k];
+        if (dk->tex != 0xFFFF && tex_valid(dk->tex) && textures[dk->tex].set) {
+            any_tex = 1;
+            break;
+        }
+    }
+    if (!any_tex) return;
 
-    if (!(d->nbox[2] > d->nbox[0] && d->nbox[3] > d->nbox[1] && d->nsun_z >= 0.0f)
+    if (!(d0->nbox[2] > d0->nbox[0] && d0->nbox[3] > d0->nbox[1] && d0->nsun_z >= 0.0f)
         || zs->dlayout == VK_IMAGE_LAYOUT_UNDEFINED) {
-        stat_native_vis_none++;
+        stat_native_vis_none += ndraws;
         return;
     }
 
     if (!zs->depth && ensure_target_depth(zs) != 0) return;
     zs->last_used_frame = stat_frames;
 
+    sun_layout = native_sun_color_layout();
     need_vis = !(rn_vis_cache_gen == rn_vis_gen
                  && rn_vis_cache_zrt == (u32)(zs - rts)
-                 && rn_vis_cache_z == d->nsun_z
-                 && !memcmp(rn_vis_cache_box, d->nbox, sizeof(rn_vis_cache_box)));
+                 && rn_vis_cache_z == d0->nsun_z
+                 && !memcmp(rn_vis_cache_box, d0->nbox, sizeof(rn_vis_cache_box)));
 
     if (need_vis) {
         VkDescriptorSet aset = 0;
@@ -4148,13 +4168,13 @@ static void native_pass(VkCommandBuffer cmd, vk_frame *fr, const vk_draw *d) {
         rn_vis_push vpc;
         VkRenderingAttachmentInfo col;
         VkRenderingInfo ri;
-        for (int i = 0; i < 4; i++) sb[i] = d->nbox[i] * (float)rt_scale;
+        for (int i = 0; i < 4; i++) sb[i] = d0->nbox[i] * (float)rt_scale;
         if (sb[0] < 0.0f) sb[0] = 0.0f;
         if (sb[1] < 0.0f) sb[1] = 0.0f;
         if (sb[2] > (float)iw) sb[2] = (float)iw;
         if (sb[3] > (float)ih) sb[3] = (float)ih;
         if (sb[2] <= sb[0] || sb[3] <= sb[1]) {
-            stat_native_vis_none++;
+            stat_native_vis_none += ndraws;
             return;
         }
         end_active_rendering(cmd);
@@ -4205,12 +4225,13 @@ static void native_pass(VkCommandBuffer cmd, vk_frame *fr, const vk_draw *d) {
                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
                 barrier_fill(&post[1], t->color, VK_IMAGE_ASPECT_COLOR_BIT,
                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        sun_layout,
                         VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
                 barrier_flush(cmd, post, 2);
-                t->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                t->layout = sun_layout;
+                t_ready = 1;
                 rn_vis_box_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 aset = rn_vis_box_set;
                 color_off[0] = sb[0] - (float)cx0;
@@ -4245,7 +4266,7 @@ static void native_pass(VkCommandBuffer cmd, vk_frame *fr, const vk_draw *d) {
             if (zs->dlayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                 barrier_fill(&nb_bar[nb++], zs->depth, VK_IMAGE_ASPECT_DEPTH_BIT, zs->dlayout,
                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                         VK_ACCESS_2_SHADER_READ_BIT);
@@ -4293,7 +4314,7 @@ static void native_pass(VkCommandBuffer cmd, vk_frame *fr, const vk_draw *d) {
         memcpy(vpc.box, sb, sizeof(sb));
         vpc.color_off[0] = color_off[0];
         vpc.color_off[1] = color_off[1];
-        vpc.sun_z = d->nsun_z;
+        vpc.sun_z = d0->nsun_z;
         vpc.use_alpha = aset ? 1.0f : 0.0f;
         vkCmdPushConstants(cmd, rn_vis_layout,
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -4310,19 +4331,20 @@ static void native_pass(VkCommandBuffer cmd, vk_frame *fr, const vk_draw *d) {
         rn_vis_layout_state = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         rn_vis_cache_gen = rn_vis_gen;
         rn_vis_cache_zrt = (u32)(zs - rts);
-        rn_vis_cache_z = d->nsun_z;
-        memcpy(rn_vis_cache_box, d->nbox, sizeof(rn_vis_cache_box));
+        rn_vis_cache_z = d0->nsun_z;
+        memcpy(rn_vis_cache_box, d0->nbox, sizeof(rn_vis_cache_box));
         use_vis = 1;
         stat_native_vis++;
+        if (ndraws > 1u) stat_native_vis_kept += (ndraws - 1u);
     } else {
         use_vis = 1;
-        stat_native_vis_kept++;
+        stat_native_vis_kept += ndraws;
     }
 
     end_active_rendering(cmd);
-    if (t->layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+    if (!t_ready) {
         barrier(cmd, t->color, VK_IMAGE_ASPECT_COLOR_BIT, t->layout,
-                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                sun_layout,
                 t->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                     ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
                     : (is_rt_color_write_layout(t->layout)
@@ -4333,17 +4355,19 @@ static void native_pass(VkCommandBuffer cmd, vk_frame *fr, const vk_draw *d) {
                     : (is_rt_color_write_layout(t->layout)
                            ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT : 0),
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-        t->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        t->layout = sun_layout;
     }
     {
         VkRenderingAttachmentInfo col;
         VkRenderingInfo ri;
-        rn_sun_push spc;
+        VkDeviceSize zero = 0;
+        VkPipeline cur_pipe = VK_NULL_HANDLE;
+        u16 cur_tex = 0xFFFF;
         memset(&col, 0, sizeof col);
         col.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         col.imageView = t->cview;
-        col.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        col.imageLayout = sun_layout;
         col.loadOp = t->drawn ? VK_ATTACHMENT_LOAD_OP_LOAD
                               : VK_ATTACHMENT_LOAD_OP_CLEAR;
         col.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -4361,52 +4385,70 @@ static void native_pass(VkCommandBuffer cmd, vk_frame *fr, const vk_draw *d) {
         vp.height = (float)(rt_h * rt_scale);
         vp.maxDepth = 1.0f;
         vkCmdSetViewport(cmd, 0, 1, &vp);
-        {
-            s32 x0 = d->scissor[0] < 0 ? 0 : d->scissor[0];
-            s32 y0 = d->scissor[2] < 0 ? 0 : d->scissor[2];
-            s32 x1 = d->scissor[1] + 1, y1 = d->scissor[3] + 1;
-            if (x0 > (s32)rt_w - 1) x0 = (s32)rt_w - 1;
-            if (y0 > (s32)rt_h - 1) y0 = (s32)rt_h - 1;
-            if (x1 > (s32)rt_w) x1 = (s32)rt_w;
-            if (y1 > (s32)rt_h) y1 = (s32)rt_h;
-            if (x1 <= x0) x1 = x0 + 1;
-            if (y1 <= y0) y1 = y0 + 1;
-            sc.offset.x = x0 * (s32)rt_scale;
-            sc.offset.y = y0 * (s32)rt_scale;
-            sc.extent.width = (u32)(x1 - x0) * rt_scale;
-            sc.extent.height = (u32)(y1 - y0) * rt_scale;
-            vkCmdSetScissor(cmd, 0, 1, &sc);
-            t->snap_valid = 0;
-            if (x0 < t->sdx0) t->sdx0 = x0;
-            if (y0 < t->sdy0) t->sdy0 = y0;
-            if (x1 > t->sdx1) t->sdx1 = x1;
-            if (y1 > t->sdy1) t->sdy1 = y1;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &fr->vbuf, &zero);
+        for (u32 k = 0; k < ndraws; k++) {
+            const vk_draw *dk = &draws[k];
+            VkPipeline want_pipe;
+            rn_sun_push spc;
+            if (dk->tex == 0xFFFF || !tex_valid(dk->tex) || !textures[dk->tex].set)
+                continue;
+            {
+                s32 x0 = dk->scissor[0] < 0 ? 0 : dk->scissor[0];
+                s32 y0 = dk->scissor[2] < 0 ? 0 : dk->scissor[2];
+                s32 x1 = dk->scissor[1] + 1, y1 = dk->scissor[3] + 1;
+                if (x0 > (s32)rt_w - 1) x0 = (s32)rt_w - 1;
+                if (y0 > (s32)rt_h - 1) y0 = (s32)rt_h - 1;
+                if (x1 > (s32)rt_w) x1 = (s32)rt_w;
+                if (y1 > (s32)rt_h) y1 = (s32)rt_h;
+                if (x1 <= x0) x1 = x0 + 1;
+                if (y1 <= y0) y1 = y0 + 1;
+                sc.offset.x = x0 * (s32)rt_scale;
+                sc.offset.y = y0 * (s32)rt_scale;
+                sc.extent.width = (u32)(x1 - x0) * rt_scale;
+                sc.extent.height = (u32)(y1 - y0) * rt_scale;
+                vkCmdSetScissor(cmd, 0, 1, &sc);
+                t->snap_valid = 0;
+                if (x0 < t->sdx0) t->sdx0 = x0;
+                if (y0 < t->sdy0) t->sdy0 = y0;
+                if (x1 > t->sdx1) t->sdx1 = x1;
+                if (y1 > t->sdy1) t->sdy1 = y1;
+            }
+            want_pipe = dk->native == PS2_VK_NATIVE_SUN_GHOST_SUB
+                      ? rn_sun_sub_pipe : rn_sun_pipe;
+            if (want_pipe != cur_pipe) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, want_pipe);
+                cur_pipe = want_pipe;
+            }
+            if (dk->tex != cur_tex) {
+                VkDescriptorSet sets[2];
+                sets[0] = textures[dk->tex].set;
+                sets[1] = use_vis ? rn_vis_set : white_set;
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                        rn_sun_layout, 0, 2, sets, 0, NULL);
+                cur_tex = dk->tex;
+            }
+            memset(&spc, 0, sizeof spc);
+            spc.inv_size[0] = 2.0f / (float)rt_w;
+            spc.inv_size[1] = 2.0f / (float)rt_h;
+            spc.tex_size[0] = dk->tex_w > 0.0f ? dk->tex_w : 1.0f;
+            spc.tex_size[1] = dk->tex_h > 0.0f ? dk->tex_h : 1.0f;
+            spc.pass = dk->native;
+            spc.wrap = dk->wrap;
+            spc.point = dk->npoint;
+            spc.use_vis = (u32)use_vis;
+            vkCmdPushConstants(cmd, rn_sun_layout,
+                               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof spc, &spc);
+            vkCmdDraw(cmd, dk->count, 1, dk->first, 0);
+            stat_native_draws++;
         }
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                          d->native == PS2_VK_NATIVE_SUN_GHOST_SUB ? rn_sun_sub_pipe : rn_sun_pipe);
-        {   VkDescriptorSet sets[2];
-            VkDeviceSize zero = 0;
-            sets[0] = textures[d->tex].set;
-            sets[1] = use_vis ? rn_vis_set : white_set;
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                    rn_sun_layout, 0, 2, sets, 0, NULL);
-            vkCmdBindVertexBuffers(cmd, 0, 1, &fr->vbuf, &zero);
-        }
-        memset(&spc, 0, sizeof spc);
-        spc.inv_size[0] = 2.0f / (float)rt_w;
-        spc.inv_size[1] = 2.0f / (float)rt_h;
-        spc.tex_size[0] = d->tex_w > 0.0f ? d->tex_w : 1.0f;
-        spc.tex_size[1] = d->tex_h > 0.0f ? d->tex_h : 1.0f;
-        spc.pass = d->native;
-        spc.wrap = d->wrap;
-        spc.point = d->npoint;
-        spc.use_vis = (u32)use_vis;
-        vkCmdPushConstants(cmd, rn_sun_layout,
-                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                           0, sizeof spc, &spc);
-        vkCmdDraw(cmd, d->count, 1, d->first, 0);
         vkCmdEndRendering(cmd);
-        stat_native_draws++;
+        barrier(cmd, t->color, VK_IMAGE_ASPECT_COLOR_BIT,
+                sun_layout, sun_layout,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
     }
 }
 
@@ -4900,7 +4942,7 @@ static void ov_compose(VkCommandBuffer cmd, vk_frame *fr) {
             rt_color_write_layout(),
             VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
+            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
     ov_comp.layout = rt_color_write_layout();
     if (ov_comp.dlayout != rt_depth_write_layout()) {
         barrier(cmd, ov_comp.depth, VK_IMAGE_ASPECT_DEPTH_BIT, ov_comp.dlayout,
@@ -5622,11 +5664,25 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
         }
 
         if (d->native && d->native != PS2_VK_NATIVE_2D && d->native != PS2_VK_NATIVE_MESH) {
+            u32 d_zrt = d->zrt < RT_SLOTS ? d->zrt : d->rt;
+            u32 batch_n = 1u;
             if (clip_open) {
                 colclip_resolve(cmd, &rts[cur_rt], &rts[cur_zrt]);
                 clip_open = 0;
             }
-            native_pass(cmd, fr, d);
+            while (i + batch_n < rep_ndraws) {
+                const vk_draw *dj = &rep_draws[i + batch_n];
+                u32 dj_zrt = dj->zrt < RT_SLOTS ? dj->zrt : dj->rt;
+                if (!dj->native || dj->native == PS2_VK_NATIVE_2D
+                    || dj->native == PS2_VK_NATIVE_MESH)
+                    break;
+                if (dj->rt != d->rt || dj_zrt != d_zrt || dj->nsun_z != d->nsun_z
+                    || memcmp(dj->nbox, d->nbox, sizeof(d->nbox)) != 0)
+                    break;
+                batch_n++;
+            }
+            native_pass_batch(cmd, fr, d, batch_n);
+            i += batch_n - 1u;
             end_active_rendering(cmd);
             cur_rt = -1;
             cur_zrt = -1;
