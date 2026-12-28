@@ -2486,7 +2486,7 @@ void ps2_ui_mobile_draw_library(const ps2_ui_viewport *vp_ptr) {
                     c_acc_dim = ImVec4(0.102f, 0.353f, 0.224f, 1.00f);
                     c_btn_txt = ImVec4(0.03f, 0.08f, 0.05f, 1.0f);
                 } else if (std::strcmp(en.title_id, "SLUS-21346") == 0) {
-                    c_card_bg = ImVec4(0.106f, 0.090f, 0.055f, 1.00f);
+                    c_card_bg = ImVec4(0.180f, 0.035f, 0.055f, 1.00f); /* dark crimson */
                     c_border  = ImVec4(0.478f, 0.380f, 0.114f, 0.85f);
                     c_accent  = ImVec4(0.957f, 0.784f, 0.200f, 1.00f);
                     c_acc_dim = ImVec4(0.314f, 0.247f, 0.059f, 1.00f);
