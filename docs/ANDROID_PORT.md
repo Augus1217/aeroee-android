@@ -101,7 +101,7 @@ cd android
 - **Settings & Disc Pointer (Internal):** `/data/data/com.aeroee.android/files/` (`ac5_settings.ini`, `disc_path.txt`)
 - **Per-Title ELF & JIT Caches (Cache, auto-migrated for `SLUS-20851`):** `/data/data/com.aeroee.android/cache/<title_id>/` (`ps2_image.bin`, `ps2_image.meta`, `arm64_cache.bin`)
 - **Shared Pipeline Cache (Cache):** `/data/data/com.aeroee.android/cache/` (`ac5_pipelines.cache`, `ac5_pipelines.keys` — `AC5PIPE4`)
-- **ISO / CHD / Disc, Shared Memory Card, Per-Title HUD & Layouts (External):** `/sdcard/Android/data/com.aeroee.android/files/` (`ac5.iso`, `ac5.chd`, `titles/<title_id>/hud_layout.ini`, `saves/card0.ps2mc` storing both `BASLUS-20851*` and `BASLUS-21346*`, `saves/backups/card0_YYYYMMDD_HHMMSS.ps2mc`, `touch_layout.ini`, `ui_theme.ini` v3, `mods/` *(active on `-Pps2Cleanroom=OFF` builds)*)
+- **ISO / CHD / Disc, Shared Memory Card, Per-Title HUD & Layouts (External):** `/sdcard/Android/data/com.aeroee.android/files/` (`ac5.iso`, `ac5.chd`, `titles/<title_id>/hud_layout.ini`, `saves/card0.ps2mc` storing both `BASLUS-20851*` and `BASLUS-21346*`, `save_backups/card0_YYYYMMDD_HHMMSS.ps2mc` kept outside `saves/` so `RecompSaveDoor` syncs only active memory cards, `touch_layout.ini`, `ui_theme.ini` v3, `mods/` *(active on `-Pps2Cleanroom=OFF` builds)*)
 - **Android Launcher & TV Support:** Supports Android TV (`LEANBACK_LAUNCHER` + `tv_banner.xml`) and Android-only RecompLauncher save-sync via `RecompSaveDoor` (`{applicationId}.recompsaves` exposing `{external}/saves`, plus `RECOMPLAUNCHER=1` launch extra).
 
 ### In-App PS2 Save Import, Auto-Backup & `.psu` Export
@@ -109,7 +109,7 @@ cd android
 - Manage Slot 1 saves directly in **Settings -> Quick -> SAVES & MEMORY CARD** (`Import Save (.ps2 / .psu)`, `Export Save (.psu)`, and `Backup Memory Card`).
 - Supports PCSX2/ARMSX2 `.ps2`/`.mcd`/`.bin` memory card images (plain and ECC) as well as EMS `.psu` single-save containers via Android SAF (`ACTION_OPEN_DOCUMENT` / `ACTION_CREATE_DOCUMENT`).
 - Opening a save displays the **`Import PS2 Save?`** preview modal with decoded Shift-JIS `icon.sys` titles, automatic NTSC-U (`BASLUS-20851*`) recommendation, PAL (`BESLES-53020`) / JP (`BISLPS-25418`) region mismatch warnings, and Slot 1 overwrite warnings.
-- Before modifying Slot 1, the runtime guards against open guest memory card handles, automatically creates a timestamped backup under `{external}/saves/backups/card0_YYYYMMDD_HHMMSS.ps2mc`, updates the live card in RAM, and commits `saves/card0.ps2mc` atomically (`.tmp` + `fsync` + `rename`).
+- Before modifying Slot 1, the runtime guards against open guest memory card handles, automatically creates a timestamped backup under `{external}/save_backups/card0_YYYYMMDD_HHMMSS.ps2mc` (kept outside `{external}/saves/` so cloud sync stays clean), updates the live card in RAM, and commits `saves/card0.ps2mc` atomically (`.tmp` + `fsync` + `rename`).
 - For headless verification and automation, use `AGENT_CMD mc status|backup|export|inspect` (file paths are restricted to `{external}/saves/`).
 
 ---

@@ -377,6 +377,15 @@ static const char *mc_save_root(void) {
     return (root && *root) ? root : "saves";
 }
 
+static void mc_backup_dir(char *out, size_t cap) {
+    const char *bdir = getenv("PS2_SAVE_BACKUP_DIR");
+    if (bdir && *bdir) {
+        snprintf(out, cap, "%s", bdir);
+    } else {
+        snprintf(out, cap, "%s/backups", mc_save_root());
+    }
+}
+
 static int mc_is_safe_name(const char *name) {
     if (!name || !name[0]) return 0;
     if (!strcmp(name, ".") || !strcmp(name, "..")) return 0;
@@ -396,13 +405,12 @@ static int mc_tod_is_zero(const u8 t[8]) {
     return 1;
 }
 
-static int count_backup_files(const char *save_root) {
+static int count_backup_files(void) {
 #ifdef _WIN32
-    (void)save_root;
     return 0;
 #else
     char bdir[1100];
-    snprintf(bdir, sizeof(bdir), "%s/backups", save_root);
+    mc_backup_dir(bdir, sizeof(bdir));
     DIR *d = opendir(bdir);
     if (!d) return 0;
     int count = 0;
@@ -434,9 +442,8 @@ static int backup_card_locked(mc_card *c, char *out_path, size_t out_cap,
         return -1;
     }
 
-    const char *root = mc_save_root();
     char bdir[1100];
-    snprintf(bdir, sizeof(bdir), "%s/backups", root);
+    mc_backup_dir(bdir, sizeof(bdir));
     ps2_mkdir_p(bdir);
 
     time_t now = time(NULL);
@@ -529,7 +536,7 @@ void ps2_mc_free_dir_payload(ps2_mc_dir_payload *dir) {
 int ps2_memcard_list_dirs(int port, ps2_mc_slot_dir_info *out, int max_out, int *out_backup_count) {
     if (port < 0 || port > 1) return -1;
     pthread_mutex_lock(&g_mc_lock);
-    if (out_backup_count) *out_backup_count = count_backup_files(mc_save_root());
+    if (out_backup_count) *out_backup_count = count_backup_files();
     if (load_card(port) != 0) {
         pthread_mutex_unlock(&g_mc_lock);
         return -1;

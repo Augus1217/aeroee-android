@@ -637,6 +637,35 @@ void ps2_android_init_paths(void) {
     ps2_mkdir_p(buf);
     setenv("PS2_SAVE_DIR", buf, 0);
 
+    snprintf(buf, sizeof buf, "%s/save_backups", g_external_dir);
+    setenv("PS2_SAVE_BACKUP_DIR", buf, 0);
+
+    /* Migrate legacy {external}/saves/backups -> {external}/save_backups so
+     * RecompSaveDoor only syncs active memory card files. */
+    {
+        char old_bdir[1100], new_bdir[1100];
+        snprintf(old_bdir, sizeof old_bdir, "%s/saves/backups", g_external_dir);
+        snprintf(new_bdir, sizeof new_bdir, "%s/save_backups", g_external_dir);
+        DIR *bd = opendir(old_bdir);
+        if (bd) {
+            int moved = 0;
+            struct dirent *de;
+            while ((de = readdir(bd)) != NULL) {
+                if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+                ps2_mkdir_p(new_bdir);
+                char src[1360], dst[1360];
+                snprintf(src, sizeof src, "%s/%s", old_bdir, de->d_name);
+                snprintf(dst, sizeof dst, "%s/%s", new_bdir, de->d_name);
+                if (!file_exists(dst) && rename(src, dst) == 0) moved++;
+            }
+            closedir(bd);
+            rmdir(old_bdir); /* removes legacy dir only if now empty */
+            if (moved > 0) {
+                ps2_log("android: migrated %d legacy save backup(s) -> %s", moved, new_bdir);
+            }
+        }
+    }
+
     snprintf(buf, sizeof buf, "%s/mods", g_external_dir);
     ps2_mkdir_p(buf);
     setenv("PS2_MOD_DIR", buf, 0);

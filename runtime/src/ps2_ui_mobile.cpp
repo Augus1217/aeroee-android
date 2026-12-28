@@ -624,7 +624,7 @@ void mobile_tab_quick(const ps2_ui_viewport &vp) {
                 if (bpath[0]) {
                     const char *base = std::strrchr(bpath, '/');
                     char msg[256];
-                    std::snprintf(msg, sizeof(msg), "Backup saved: saves/backups/%s", base ? base + 1 : bpath);
+                    std::snprintf(msg, sizeof(msg), "Backup saved: save_backups/%s", base ? base + 1 : bpath);
                     ps2_mc_import_set_last_status(1, msg);
                 } else {
                     ps2_mc_import_set_last_status(1, "No memory card file on disk yet to back up.");
@@ -643,7 +643,7 @@ void mobile_tab_quick(const ps2_ui_viewport &vp) {
             ImGui::TextWrapped("%s", last_msg);
             ImGui::PopStyleColor();
         }
-        mobile_hint("Import PCSX2/ARMSX2 .ps2/.mcd cards (plain or ECC) or .psu saves safely. An automatic backup is created in saves/backups/ before any overwrite.");
+        mobile_hint("Import PCSX2/ARMSX2 .ps2/.mcd cards (plain or ECC) or .psu saves safely. An automatic backup is created in save_backups/ before any overwrite.");
 
         ps2_mc_preview_state pv;
         ps2_mc_import_get_preview(&pv);
