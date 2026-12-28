@@ -26,6 +26,9 @@ void ps2_finish(const char *why);
 #include <sched.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include <sys/resource.h>
+#endif
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -216,6 +219,19 @@ static int run_pending_vblanks(int owner) {
     return did;
 }
 
+static u64 mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
+}
+
+#ifdef __ANDROID__
+static u64 ee_adpf_field_start_ns = 0;
+static u64 ee_adpf_idle_ns = 0;
+static int64_t ee_adpf_prev_ns = 0;
+static u64 ee_adpf_last_missed = 0;
+#endif
+
 static void yield_to_scheduler(int self) {
     for (;;) {
         int next;
@@ -251,7 +267,17 @@ static void yield_to_scheduler(int self) {
             clock_gettime(CLOCK_REALTIME, &ts);
             ts.tv_nsec += 50000000L; /* 50 ms safety fallback; vb_wait_signal wakes immediately */
             if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+#ifdef __ANDROID__
+            {
+                u64 idle_t0 = mono_ns();
+                pthread_cond_timedwait(&threads[self].cv, &ee_lock, &ts);
+                u64 idle_t1 = mono_ns();
+                if (idle_t1 > idle_t0)
+                    __atomic_fetch_add(&ee_adpf_idle_ns, idle_t1 - idle_t0, __ATOMIC_RELAXED);
+            }
+#else
             pthread_cond_timedwait(&threads[self].cv, &ee_lock, &ts);
+#endif
             if (idle_waiter_tid == self) {
                 idle_waiter_tid = TID_NONE;
                 __atomic_store_n(&ee_idle_hint, 0, __ATOMIC_RELEASE);
@@ -1106,6 +1132,40 @@ int ps2_kernel_defer_rpc_end(u32 fn, u32 arg, u32 gp) {
     return 1;
 }
 
+int ps2_kernel_io_begin(void) {
+    int self = self_tid;
+    if (in_intr || self < 0 || self >= PS2_MAX_THREADS) return 0;
+    pthread_mutex_lock(&ee_lock);
+    if (current_tid != self || kernel_exit_requested) {
+        pthread_mutex_unlock(&ee_lock);
+        return 0;
+    }
+    threads[self].status = THS_WAIT;
+    current_tid = TID_NONE;
+    release_token(self);
+    pthread_mutex_unlock(&ee_lock);
+    return 1;
+}
+
+void ps2_kernel_io_end(int released) {
+    int self = self_tid;
+    if (!released || in_intr || self < 0 || self >= PS2_MAX_THREADS) return;
+    pthread_mutex_lock(&ee_lock);
+    threads[self].status = THS_READY;
+    mark_sched_dirty();
+    if (current_tid == TID_NONE) {
+        current_tid = self;
+        threads[self].status = THS_RUN;
+    } else {
+        if (idle_waiter_tid >= 0 && idle_waiter_tid < PS2_MAX_THREADS)
+            pthread_cond_signal(&threads[idle_waiter_tid].cv);
+        yield_to_scheduler(self);
+        threads[self].status = THS_RUN;
+        current_tid = self;
+    }
+    pthread_mutex_unlock(&ee_lock);
+}
+
 static void run_deferred_rpc(void) {
     unsigned n = ndeferred_rpc;
     for (unsigned i = 0; i < n; i++) {
@@ -1146,6 +1206,26 @@ static void deliver_vblank(void) {
     run_dmac_completions();
     run_deferred_rpc();
     vblank_delivered++;
+#ifdef __ANDROID__
+    {
+        u64 now_ns = mono_ns();
+        u64 idle_ns = __atomic_exchange_n(&ee_adpf_idle_ns, 0ull, __ATOMIC_ACQ_REL);
+        if (ee_adpf_field_start_ns != 0 && now_ns >= ee_adpf_field_start_ns) {
+            u64 wall_ns = now_ns - ee_adpf_field_start_ns;
+            int64_t active_ns = (wall_ns > idle_ns) ? (int64_t)(wall_ns - idle_ns) : 0LL;
+            int pend = __atomic_load_n(&vblank_pending, __ATOMIC_RELAXED);
+            u64 missed_now = __atomic_load_n(&vblank_missed, __ATOMIC_RELAXED);
+            if (pend >= 1 || missed_now != ee_adpf_last_missed || wall_ns >= 20000000ull) {
+                ee_adpf_last_missed = missed_now;
+                if (active_ns < 20000000LL) active_ns = 20000000LL;
+            }
+            int64_t report_ns = active_ns > ee_adpf_prev_ns ? active_ns : ee_adpf_prev_ns;
+            ee_adpf_prev_ns = active_ns;
+            ps2_android_adpf_note_ee_ns(report_ns);
+        }
+        ee_adpf_field_start_ns = now_ns;
+    }
+#endif
     {
         static int checked, want;
         if (!checked) {
@@ -1298,12 +1378,6 @@ static void report_stall(u64 fields, unsigned secs) {
 
 #define FIELD_NS 16683333ull
 
-static u64 mono_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
-}
-
 static void sleep_until(u64 deadline) {
     for (;;) {
         u64 now = mono_ns();
@@ -1353,6 +1427,7 @@ static void *vblank_timer(void *unused) {
     (void)unused;
 #ifdef __ANDROID__
     pthread_setname_np(pthread_self(), "ac5_vblank");
+    setpriority(PRIO_PROCESS, 0, -8);
 #endif
 #ifdef _WIN32
     field_timer = CreateWaitableTimerExW(NULL, NULL,
@@ -1370,6 +1445,10 @@ static void *vblank_timer(void *unused) {
             { __atomic_fetch_add(&vblank_pending, 1, __ATOMIC_SEQ_CST); vb_wait_signal(); }
         else
             __atomic_fetch_add(&vblank_missed, 1, __ATOMIC_RELAXED);
+#ifdef __ANDROID__
+        if (__atomic_load_n(&vblank_pending, __ATOMIC_RELAXED) >= 2)
+            ps2_android_adpf_note_ee_ns(22000000LL);
+#endif
         __atomic_fetch_add(&vblank_generated, 1, __ATOMIC_RELAXED);
         now = __atomic_load_n(&vblank_delivered, __ATOMIC_RELAXED);
         if (now != last_seen) {
@@ -1439,8 +1518,17 @@ void ps2_kernel_wait_vblank(u64 max_ns) {
     ts.tv_sec += (time_t)(max_ns / 1000000000ull);
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
     pthread_mutex_lock(&vb_wait_lock);
-    if (!__atomic_load_n(&vblank_pending, __ATOMIC_RELAXED))
+    if (!__atomic_load_n(&vblank_pending, __ATOMIC_RELAXED)) {
+#ifdef __ANDROID__
+        u64 idle_t0 = mono_ns();
         pthread_cond_timedwait(&vb_wait_cv, &vb_wait_lock, &ts);
+        u64 idle_t1 = mono_ns();
+        if (idle_t1 > idle_t0)
+            __atomic_fetch_add(&ee_adpf_idle_ns, idle_t1 - idle_t0, __ATOMIC_RELAXED);
+#else
+        pthread_cond_timedwait(&vb_wait_cv, &vb_wait_lock, &ts);
+#endif
+    }
     pthread_mutex_unlock(&vb_wait_lock);
 }
 
@@ -1544,6 +1632,7 @@ void ps2_kernel_init(void) {
 void ps2_kernel_attach_main_thread(void) {
     self_tid = 0;
 #ifdef __ANDROID__
+    setpriority(PRIO_PROCESS, 0, -4);
     if (!vblank_running) {
         vblank_running = 1;
         pthread_create(&vblank_th, NULL, vblank_timer, NULL);

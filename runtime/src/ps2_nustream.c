@@ -14,9 +14,11 @@
 #define NUSTREAM_STREAM_THRESH (256u << 10)
 #ifdef __ANDROID__
 #define NUSTREAM_WIN_BYTES     (512u << 10)
-#define NUSTREAM_CHD_WIN_BYTES (64u << 10)
+#define NUSTREAM_CHD_WIN_BYTES (512u << 10)
+#define NUSTREAM_PF_CHUNK      (128u << 10)
 #else
 #define NUSTREAM_WIN_BYTES     (128u << 10)
+#define NUSTREAM_PF_CHUNK      (64u << 10)
 #endif
 
 static u32 nustream_refill_bytes(void) {
@@ -35,6 +37,11 @@ typedef struct {
     u32 file_span;
     u8 *win;
     u32 win_off, win_len;
+    u8 *win_next;
+    u32 next_off, next_len, next_want_off;
+    int next_pending;
+    u64 gen;
+    u32 atomic_pos, atomic_ended;
     u32 bytes, channels, interleave, pitch, voice[2], paused;
     s32 loop;
     u64 phase;
@@ -46,6 +53,138 @@ typedef struct {
 } nu_stream;
 static nu_stream streams[8];
 static pthread_mutex_t stream_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static pthread_mutex_t aud_pf_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  aud_pf_cv   = PTHREAD_COND_INITIALIZER;
+static pthread_t       aud_pf_thread;
+static int             aud_pf_started;
+static int             aud_pf_kick;
+static int             aud_pf_busy;
+static u8             *aud_pf_buf;
+
+static inline void nustream_publish_status(nu_stream *s) {
+    u32 pos = s->ended ? ~0u : (u32)((s->phase >> 12) / 28 * 16 * s->channels);
+    __atomic_store_n(&s->atomic_pos, pos, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->atomic_ended, s->ended, __ATOMIC_RELEASE);
+}
+
+static void aud_pf_wake(void) {
+    pthread_mutex_lock(&aud_pf_lock);
+    aud_pf_kick = 1;
+    pthread_cond_signal(&aud_pf_cv);
+    pthread_mutex_unlock(&aud_pf_lock);
+}
+
+static void *nustream_prefetch_worker(void *unused) {
+    (void)unused;
+#ifdef __ANDROID__
+    pthread_setname_np(pthread_self(), "ac5_aud_prefetch");
+#endif
+    for (;;) {
+        pthread_mutex_lock(&aud_pf_lock);
+        while (!aud_pf_kick)
+            pthread_cond_wait(&aud_pf_cv, &aud_pf_lock);
+        aud_pf_kick = 0;
+        aud_pf_busy = 1;
+        pthread_mutex_unlock(&aud_pf_lock);
+
+        for (;;) {
+            u32 slot = 8u, want_off = 0u, want_len = 0u;
+            const ps2_disc_file *f = NULL;
+            u64 base = 0u, gen = 0u;
+
+            pthread_mutex_lock(&stream_lock);
+            for (u32 i = 0; i < 8u; i++) {
+                nu_stream *s = &streams[i];
+                if (s->ready && s->file && s->win_next && s->next_pending) {
+                    u32 avail = s->next_want_off < s->file_span
+                              ? s->file_span - s->next_want_off : 0u;
+                    u32 cap = nustream_refill_bytes();
+                    s->next_pending = 0;
+                    if (avail >= 16u) {
+                        slot = i;
+                        f = s->file;
+                        base = s->file_base;
+                        want_off = s->next_want_off;
+                        want_len = avail < cap ? avail : cap;
+                        gen = s->gen;
+                        break;
+                    }
+                }
+            }
+            pthread_mutex_unlock(&stream_lock);
+
+            if (slot >= 8u) {
+                pthread_mutex_lock(&aud_pf_lock);
+                if (aud_pf_kick) {
+                    aud_pf_kick = 0;
+                    pthread_mutex_unlock(&aud_pf_lock);
+                    continue;
+                }
+                aud_pf_busy = 0;
+                pthread_cond_broadcast(&aud_pf_cv);
+                pthread_mutex_unlock(&aud_pf_lock);
+                break;
+            }
+
+            u32 done = 0u;
+            while (done < want_len) {
+                u32 take = want_len - done;
+                if (take > NUSTREAM_PF_CHUNK) take = NUSTREAM_PF_CHUNK;
+                int got = ps2_vfs_read(f, base + want_off + done, take, aud_pf_buf + done);
+                if (got <= 0) break;
+                done += (u32)got;
+                if ((u32)got < take) break;
+            }
+
+            if (done >= 16u) {
+                pthread_mutex_lock(&stream_lock);
+                nu_stream *s = &streams[slot];
+                if (s->ready && s->file == f && s->gen == gen && s->win_next) {
+                    memcpy(s->win_next, aud_pf_buf, done);
+                    s->next_off = want_off;
+                    s->next_len = done;
+                }
+                pthread_mutex_unlock(&stream_lock);
+            }
+        }
+    }
+    return NULL;
+}
+
+static void aud_pf_ensure_started(void) {
+    u32 cap = nustream_refill_bytes();
+    pthread_mutex_lock(&aud_pf_lock);
+    if (!aud_pf_started) {
+        aud_pf_buf = (u8 *)malloc(cap);
+        if (aud_pf_buf) {
+            if (pthread_create(&aud_pf_thread, NULL, nustream_prefetch_worker, NULL) == 0) {
+                pthread_detach(aud_pf_thread);
+                aud_pf_started = 1;
+            } else {
+                free(aud_pf_buf);
+                aud_pf_buf = NULL;
+            }
+        }
+    }
+    pthread_mutex_unlock(&aud_pf_lock);
+}
+
+void ps2_nustream_prefetch_invalidate(void) {
+    pthread_mutex_lock(&stream_lock);
+    for (u32 i = 0; i < 8u; i++) {
+        streams[i].gen++;
+        streams[i].file = NULL;
+        streams[i].next_pending = 0;
+        streams[i].next_len = 0u;
+    }
+    pthread_mutex_unlock(&stream_lock);
+
+    pthread_mutex_lock(&aud_pf_lock);
+    while (aud_pf_busy)
+        pthread_cond_wait(&aud_pf_cv, &aud_pf_lock);
+    pthread_mutex_unlock(&aud_pf_lock);
+}
 
 static u32 disk_offset(const nu_stream *s, u32 byte, u32 ch) {
     return byte / s->interleave * s->interleave * s->channels
@@ -60,6 +199,7 @@ void ps2_nustream_command(u32 cmd, const u32 *a, const char *name) {
     u32 slot = a[0];
     u8 *data = NULL;
     u8 *win = NULL;
+    u8 *win_next = NULL;
     const ps2_disc_file *sfile = NULL;
     u64 sbase = 0;
     u32 sspan = 0, swin_len = 0;
@@ -85,6 +225,8 @@ void ps2_nustream_command(u32 cmd, const u32 *a, const char *name) {
                         sbase = (u64)a[6] + 2048;
                         sspan = span;
                         swin_len = pre;
+                        win_next = (u8 *)malloc(win_cap);
+                        if (win_next) aud_pf_ensure_started();
                     } else {
                         free(win);
                         win = NULL;
@@ -106,9 +248,13 @@ void ps2_nustream_command(u32 cmd, const u32 *a, const char *name) {
     pthread_mutex_lock(&stream_lock);
     if (cmd == 2) {
         for (u32 i = 0; i < 8; i++) {
+            u64 g = streams[i].gen + 1u;
             free(streams[i].data);
             free(streams[i].win);
+            free(streams[i].win_next);
             memset(&streams[i], 0, sizeof streams[i]);
+            streams[i].gen = g;
+            nustream_publish_status(&streams[i]);
         }
     } else if (slot < 8) {
         nu_stream *s = &streams[slot];
@@ -116,24 +262,37 @@ void ps2_nustream_command(u32 cmd, const u32 *a, const char *name) {
         case 10: if (s->ready) s->playing = 1; break;
         case 6: s->voice[0] = a[1]; s->voice[1] = a[2]; break;
         case 7:
-            free(s->data); free(s->win);
+            free(s->data); free(s->win); free(s->win_next);
+            s->gen++;
             s->data = data;
             s->file = sfile; s->file_base = sbase; s->file_span = sspan;
             s->win = win; s->win_off = 0; s->win_len = swin_len;
+            s->win_next = win_next; s->next_off = 0; s->next_len = 0;
+            s->next_want_off = 0; s->next_pending = 0;
             s->bytes = candidate.bytes; s->channels = candidate.channels;
             s->interleave = candidate.interleave; s->pitch = candidate.pitch;
             s->phase = 0; s->block = ~0u; s->ended = s->playing = 0;
             s->mixed = s->audible = 0;
             s->ready = (data != NULL || win != NULL);
             memset(s->h1, 0, sizeof s->h1); memset(s->h2, 0, sizeof s->h2);
+            nustream_publish_status(s);
+            if (s->win_next && s->file && s->win_len < s->file_span && aud_pf_started) {
+                s->next_want_off = s->win_len;
+                s->next_pending = 1;
+                aud_pf_wake();
+            }
             break;
         case 8: s->loop = (s32)a[1]; break;
         case 11:
+            s->gen++;
             s->playing = s->ready = 0;
             free(s->data); s->data = NULL;
             free(s->win); s->win = NULL;
+            free(s->win_next); s->win_next = NULL;
             s->file = NULL; s->file_base = 0; s->file_span = 0;
             s->win_off = 0; s->win_len = 0;
+            s->next_off = 0; s->next_len = 0; s->next_want_off = 0; s->next_pending = 0;
+            nustream_publish_status(s);
             break;
         case 13: s->paused = a[1] != 0; break;
         case 15: s->paused = 0; s->loop = -1; break;
@@ -226,11 +385,14 @@ int ps2_nustream_file_selftest(const char *disc) {
 }
 
 void ps2_nustream_status(u32 slot, u32 *position, u32 *ended) {
-    pthread_mutex_lock(&stream_lock);
+    if (slot >= 8u) {
+        *position = ~0u;
+        *ended = 1u;
+        return;
+    }
     nu_stream *s = &streams[slot];
-    *position = s->ended ? ~0u : (u32)((s->phase >> 12) / 28 * 16 * s->channels);
-    *ended = s->ended;
-    pthread_mutex_unlock(&stream_lock);
+    *position = __atomic_load_n(&s->atomic_pos, __ATOMIC_ACQUIRE);
+    *ended = __atomic_load_n(&s->atomic_ended, __ATOMIC_ACQUIRE);
 }
 
 void ps2_nustream_report(u32 slot) {
@@ -256,19 +418,53 @@ u64 ps2_nustream_voice_mask(void) {
 static const u8 *stream_get_block(nu_stream *s, u32 off, u8 scratch[16]) {
     if (s->data) return s->data + off;
     if (s->win && s->file && off + 16u <= s->file_span) {
-        if (off < s->win_off || off + 16u > s->win_off + s->win_len) {
+        if (off >= s->win_off && off + 16u <= s->win_off + s->win_len) {
+            if (s->win_next && aud_pf_started && !s->next_pending
+                && (off - s->win_off) >= (s->win_len >> 1)) {
+                u32 n_off = s->win_off + s->win_len;
+                if (n_off < s->file_span && !(s->next_len > 0u && s->next_off == n_off)) {
+                    s->next_want_off = n_off;
+                    s->next_pending = 1;
+                    aud_pf_wake();
+                }
+            }
+            return s->win + (off - s->win_off);
+        }
+        if (s->win_next && s->next_len > 0u
+            && off >= s->next_off && off + 16u <= s->next_off + s->next_len) {
+            u8 *old = s->win;
+            s->win = s->win_next;
+            s->win_next = old;
+            s->win_off = s->next_off;
+            s->win_len = s->next_len;
+            s->next_off = 0u;
+            s->next_len = 0u;
+            if (aud_pf_started && s->win_off + s->win_len < s->file_span) {
+                s->next_want_off = s->win_off + s->win_len;
+                s->next_pending = 1;
+                aud_pf_wake();
+            }
+            return s->win + (off - s->win_off);
+        }
+        {
             u32 avail = s->file_span - off;
             u32 refill = nustream_refill_bytes();
             u32 want = avail < refill ? avail : refill;
             if (want >= 16u && read_bytes(s->file, s->file_base + off, want, s->win)) {
                 s->win_off = off;
                 s->win_len = want;
-            } else {
-                memset(scratch, 0, 16);
-                return scratch;
+                s->next_len = 0u;
+                s->next_pending = 0;
+                if (s->win_next && aud_pf_started && s->win_off + s->win_len < s->file_span) {
+                    s->next_want_off = s->win_off + s->win_len;
+                    s->next_pending = 1;
+                    aud_pf_wake();
+                }
+                return s->win;
             }
+            memset(scratch, 0, 16);
+            return scratch;
         }
-        return s->win + (off - s->win_off);
     }
     memset(scratch, 0, 16);
     return scratch;
@@ -318,6 +514,7 @@ void ps2_nustream_mix(s16 *out, u32 frames, const s16 volumes[48][2]) {
             }
             s->phase += s->pitch;
         }
+        nustream_publish_status(s);
     }
     pthread_mutex_unlock(&stream_lock);
 }

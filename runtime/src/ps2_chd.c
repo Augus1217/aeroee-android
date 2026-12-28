@@ -19,10 +19,10 @@
 
 #define CHD_ISO_SECTOR     2048u
 #define CHD_PVD_LSN        16u
-#define CHD_CACHE_TARGET   (4u << 20)
+#define CHD_CACHE_TARGET   (8u << 20)
 #define CHD_CACHE_MIN      16u
-#define CHD_CACHE_MAX      256u
-#define CHD_READAHEAD_BUDGET (1u << 20)
+#define CHD_CACHE_MAX      512u
+#define CHD_READAHEAD_BUDGET (2u << 20)
 
 typedef struct {
     int fd;

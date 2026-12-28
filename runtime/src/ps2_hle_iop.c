@@ -14,9 +14,11 @@
 #include "ps2_vfs.h"
 #include "ps2_perf.h"
 #include "ps2_title_profile.h"
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 void ps2_nufile_register(void);
 u64  ps2_kernel_vblank_count(void);
@@ -159,12 +161,276 @@ typedef struct {
     int used;
     const ps2_disc_file *f;
     u64 pos;
+    u64 last_read_end;
 } nufile_fd;
 
 static nufile_fd nufile_fds[NUFILE_MAX_FD];
 static u64 nufile_calls, nufile_bytes;
+static u64 nufile_perf_reads, nufile_perf_async, nufile_perf_pf_hits;
+static u64 nufile_perf_total_ns, nufile_perf_max_ns;
+static u64 nufile_last_done_ns;
+static int nufile_io_active;
 static u32 nufile_seen[64];
 static unsigned nufile_nseen;
+
+#define NUFILE_PREFETCH_CAP      (2u << 20)
+#define NUFILE_PREFETCH_CHUNK    (128u << 10)
+#define NUFILE_PREFETCH_MIN_READ (64u << 10)
+
+static pthread_mutex_t pf_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  pf_cv   = PTHREAD_COND_INITIALIZER;
+static pthread_t       pf_thread;
+static int             pf_started;
+static int             pf_busy;
+static const ps2_disc_file *pf_file;
+static u64             pf_pos;
+static u32             pf_len;
+static u32             pf_target;
+static u64             pf_gen;
+static u8             *pf_buf;
+static u8             *pf_tmp;
+
+static void *nufile_prefetch_thread(void *unused) {
+    (void)unused;
+#ifdef __ANDROID__
+    pthread_setname_np(pthread_self(), "ac5_io_prefetch");
+#endif
+    for (;;) {
+        const ps2_disc_file *f;
+        u64 off, gen;
+        u32 take;
+        int got;
+
+        pthread_mutex_lock(&pf_lock);
+        while (!pf_file || pf_len >= pf_target)
+            pthread_cond_wait(&pf_cv, &pf_lock);
+        f = pf_file;
+        off = pf_pos + (u64)pf_len;
+        take = pf_target - pf_len;
+        if (take > NUFILE_PREFETCH_CHUNK) take = NUFILE_PREFETCH_CHUNK;
+        gen = pf_gen;
+        pf_busy = 1;
+        pthread_mutex_unlock(&pf_lock);
+
+        got = ps2_vfs_read(f, off, take, pf_tmp);
+
+        pthread_mutex_lock(&pf_lock);
+        pf_busy = 0;
+        if (gen == pf_gen && pf_file == f && off == pf_pos + (u64)pf_len) {
+            if (got > 0 && pf_len + (u32)got <= NUFILE_PREFETCH_CAP) {
+                memcpy(pf_buf + pf_len, pf_tmp, (size_t)got);
+                pf_len += (u32)got;
+            }
+            if (got < (int)take)
+                pf_target = pf_len;
+        }
+        pthread_cond_broadcast(&pf_cv);
+        pthread_mutex_unlock(&pf_lock);
+    }
+    return NULL;
+}
+
+static int nufile_prefetch_ensure_started(void) {
+    int ok = 0;
+    pthread_mutex_lock(&pf_lock);
+    if (pf_started) {
+        ok = (pf_buf != NULL && pf_tmp != NULL);
+        pthread_mutex_unlock(&pf_lock);
+        return ok;
+    }
+    pf_buf = (u8 *)malloc(NUFILE_PREFETCH_CAP);
+    pf_tmp = (u8 *)malloc(NUFILE_PREFETCH_CHUNK);
+    if (pf_buf && pf_tmp) {
+        if (pthread_create(&pf_thread, NULL, nufile_prefetch_thread, NULL) == 0) {
+            pthread_detach(pf_thread);
+            pf_started = 1;
+            ok = 1;
+        } else {
+            free(pf_buf); pf_buf = NULL;
+            free(pf_tmp); pf_tmp = NULL;
+        }
+    } else {
+        free(pf_buf); pf_buf = NULL;
+        free(pf_tmp); pf_tmp = NULL;
+    }
+    pthread_mutex_unlock(&pf_lock);
+    return ok;
+}
+
+void ps2_nufile_prefetch_invalidate(void) {
+    pthread_mutex_lock(&pf_lock);
+    pf_gen++;
+    pf_file = NULL;
+    pf_len = 0;
+    pf_target = 0;
+    while (pf_busy)
+        pthread_cond_wait(&pf_cv, &pf_lock);
+    pthread_mutex_unlock(&pf_lock);
+}
+
+static void nufile_prefetch_invalidate_if_match(const ps2_disc_file *f) {
+    if (!f) return;
+    pthread_mutex_lock(&pf_lock);
+    if (pf_file == f) {
+        pf_gen++;
+        pf_file = NULL;
+        pf_len = 0;
+        pf_target = 0;
+        while (pf_busy)
+            pthread_cond_wait(&pf_cv, &pf_lock);
+    }
+    pthread_mutex_unlock(&pf_lock);
+}
+
+int ps2_nufile_io_inflight(void) {
+    return __atomic_load_n(&nufile_io_active, __ATOMIC_RELAXED) > 0;
+}
+
+static u64 nufile_mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
+}
+
+s64 ps2_nufile_last_read_ago_ms(void) {
+    u64 last = __atomic_load_n(&nufile_last_done_ns, __ATOMIC_RELAXED);
+    if (!last) return -1;
+    u64 now = nufile_mono_ns();
+    return now >= last ? (s64)((now - last) / 1000000ull) : 0;
+}
+
+void ps2_nufile_perf_reset(void) {
+    __atomic_store_n(&nufile_perf_reads, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&nufile_perf_async, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&nufile_perf_pf_hits, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&nufile_perf_total_ns, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&nufile_perf_max_ns, 0ull, __ATOMIC_RELAXED);
+}
+
+void ps2_nufile_perf_snapshot(u64 *reads, u64 *async_releases,
+                              u64 *prefetch_hits,
+                              double *total_ms, double *max_ms) {
+    if (reads) *reads = __atomic_load_n(&nufile_perf_reads, __ATOMIC_RELAXED);
+    if (async_releases) *async_releases = __atomic_load_n(&nufile_perf_async, __ATOMIC_RELAXED);
+    if (prefetch_hits) *prefetch_hits = __atomic_load_n(&nufile_perf_pf_hits, __ATOMIC_RELAXED);
+    if (total_ms) *total_ms = (double)__atomic_load_n(&nufile_perf_total_ns, __ATOMIC_RELAXED) / 1e6;
+    if (max_ms) *max_ms = (double)__atomic_load_n(&nufile_perf_max_ns, __ATOMIC_RELAXED) / 1e6;
+}
+
+/* Perform larger disc reads outside the EE cooperative token, mirroring IOP parallelism. */
+static int nufile_read_to_guest(const ps2_disc_file *f, u64 pos, u32 len,
+                                u32 guest_buf, int sequential) {
+    u64 t0 = nufile_mono_ns();
+    u32 done = 0u;
+    int hit = 0;
+    int total_got = 0;
+
+    if (len >= NUFILE_PREFETCH_MIN_READ && pf_started) {
+        pthread_mutex_lock(&pf_lock);
+        if (pf_file == f && pos >= pf_pos && pos < pf_pos + (u64)pf_target) {
+            while (pf_file == f && pos >= pf_pos
+                   && (pos - pf_pos) + (u64)len > (u64)pf_len
+                   && pf_len < pf_target) {
+                pthread_mutex_unlock(&pf_lock);
+                __atomic_fetch_add(&nufile_io_active, 1, __ATOMIC_RELAXED);
+                int rel = ps2_kernel_io_begin();
+                if (rel) __atomic_fetch_add(&nufile_perf_async, 1ull, __ATOMIC_RELAXED);
+                pthread_mutex_lock(&pf_lock);
+                if (pf_file == f && pos >= pf_pos
+                    && (pos - pf_pos) + (u64)len > (u64)pf_len
+                    && pf_len < pf_target) {
+                    pthread_cond_wait(&pf_cv, &pf_lock);
+                }
+                pthread_mutex_unlock(&pf_lock);
+                ps2_kernel_io_end(rel);
+                __atomic_fetch_sub(&nufile_io_active, 1, __ATOMIC_RELAXED);
+                pthread_mutex_lock(&pf_lock);
+            }
+            if (pf_file == f && pos >= pf_pos && pos < pf_pos + (u64)pf_len) {
+                u32 off_in = (u32)(pos - pf_pos);
+                u32 avail = pf_len - off_in;
+                u32 take = avail < len ? avail : len;
+                ps2_put_mem(guest_buf, pf_buf + off_in, (size_t)take);
+                done = take;
+                hit = 1;
+                __atomic_fetch_add(&nufile_perf_pf_hits, 1ull, __ATOMIC_RELAXED);
+            }
+        }
+        pthread_mutex_unlock(&pf_lock);
+    }
+
+    if (done >= len) {
+        total_got = (int)done;
+    } else if (len - done <= 4096u) {
+        __atomic_fetch_add(&nufile_io_active, 1, __ATOMIC_RELAXED);
+        int got = ps2_vfs_read_guest(f, pos + done, len - done, guest_buf + done);
+        __atomic_fetch_sub(&nufile_io_active, 1, __ATOMIC_RELAXED);
+        total_got = got > 0 ? (int)done + got : (int)done;
+    } else {
+        u32 rem = len - done;
+        u32 cap = rem < (512u << 10) ? rem : (512u << 10);
+        u8 *tmp = (u8 *)malloc(cap);
+        if (!tmp) {
+            __atomic_fetch_add(&nufile_io_active, 1, __ATOMIC_RELAXED);
+            int got = ps2_vfs_read_guest(f, pos + done, rem, guest_buf + done);
+            __atomic_fetch_sub(&nufile_io_active, 1, __ATOMIC_RELAXED);
+            total_got = got > 0 ? (int)done + got : (int)done;
+        } else {
+            while (done < len) {
+                u32 take = (len - done) < cap ? (len - done) : cap;
+                __atomic_fetch_add(&nufile_io_active, 1, __ATOMIC_RELAXED);
+                int rel = ps2_kernel_io_begin();
+                int got = ps2_vfs_read(f, pos + done, take, tmp);
+                ps2_kernel_io_end(rel);
+                __atomic_fetch_sub(&nufile_io_active, 1, __ATOMIC_RELAXED);
+                if (rel) __atomic_fetch_add(&nufile_perf_async, 1ull, __ATOMIC_RELAXED);
+                if (got <= 0) break;
+                ps2_put_mem(guest_buf + done, tmp, (size_t)got);
+                done += (u32)got;
+                if ((u32)got < take) break;
+            }
+            free(tmp);
+            total_got = (int)done;
+        }
+    }
+
+    if (len >= NUFILE_PREFETCH_MIN_READ && (sequential || hit)
+        && total_got > 0 && pos + (u64)total_got < (u64)f->size
+        && nufile_prefetch_ensure_started()) {
+        u64 next_pos = pos + (u64)total_got;
+        u64 remain_file = (u64)f->size - next_pos;
+        u32 want = remain_file < NUFILE_PREFETCH_CAP ? (u32)remain_file : NUFILE_PREFETCH_CAP;
+        pthread_mutex_lock(&pf_lock);
+        if (pf_file == f && next_pos >= pf_pos && next_pos < pf_pos + (u64)pf_len) {
+            u32 slide = (u32)(next_pos - pf_pos);
+            u32 keep = pf_len - slide;
+            if (keep > 0u && slide > 0u)
+                memmove(pf_buf, pf_buf + slide, keep);
+            pf_pos = next_pos;
+            pf_len = keep;
+            pf_target = want;
+        } else {
+            pf_gen++;
+            pf_file = f;
+            pf_pos = next_pos;
+            pf_len = 0u;
+            pf_target = want;
+        }
+        pthread_cond_broadcast(&pf_cv);
+        pthread_mutex_unlock(&pf_lock);
+    }
+
+    u64 done_ns = nufile_mono_ns();
+    u64 dt = done_ns - t0;
+    __atomic_store_n(&nufile_last_done_ns, done_ns, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&nufile_perf_reads, 1ull, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&nufile_perf_total_ns, dt, __ATOMIC_RELAXED);
+    u64 prev_max = __atomic_load_n(&nufile_perf_max_ns, __ATOMIC_RELAXED);
+    while (dt > prev_max && !__atomic_compare_exchange_n(
+               &nufile_perf_max_ns, &prev_max, dt, 1,
+               __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    return total_got;
+}
 
 static int nufile_first(u32 fno) {
     for (unsigned i = 0; i < nufile_nseen; i++)
@@ -220,13 +486,19 @@ static int nufile_rpc_inner(ps2_ctx *ctx, u32 fno, u32 send, int ssize,
         nufile_fds[fd].used = 1;
         nufile_fds[fd].f = f;
         nufile_fds[fd].pos = 0;
+        nufile_fds[fd].last_read_end = ~0ull;
         ps2_log("nufile: open '%s' -> fd %d (%u bytes)", name, fd, f->size);
         ps2_w32(recv, (u32)fd);
         return 0;
     }
     case 2: {
         u32 fd = ps2_r32(send + 0x08);
-        if (fd < NUFILE_MAX_FD) nufile_fds[fd].used = 0;
+        if (fd < NUFILE_MAX_FD && nufile_fds[fd].used) {
+            nufile_prefetch_invalidate_if_match(nufile_fds[fd].f);
+            nufile_fds[fd].used = 0;
+            nufile_fds[fd].f = NULL;
+            nufile_fds[fd].last_read_end = ~0ull;
+        }
         ps2_w32(recv, 0);
         return 0;
     }
@@ -235,15 +507,17 @@ static int nufile_rpc_inner(ps2_ctx *ctx, u32 fno, u32 send, int ssize,
         u32 fd  = ps2_r32(send + 0x08);
         u32 buf = ps2_r32(send + 0x0C);
         u32 len = ps2_r32(send + 0x10);
-        int got;
+        int got, sequential;
         if (fd >= NUFILE_MAX_FD || !nufile_fds[fd].used) {
             ps2_log("nufile: read on bad handle %u", fd);
             ps2_w32(recv, (u32)-1);
             return 0;
         }
-        got = ps2_vfs_read_guest(nufile_fds[fd].f, nufile_fds[fd].pos, len, buf);
+        sequential = (nufile_fds[fd].last_read_end == nufile_fds[fd].pos);
+        got = nufile_read_to_guest(nufile_fds[fd].f, nufile_fds[fd].pos, len, buf, sequential);
         if (got < 0) got = 0;
         nufile_fds[fd].pos += (u64)got;
+        nufile_fds[fd].last_read_end = nufile_fds[fd].pos;
         nufile_bytes += (u64)got;
         if (ps2_verbose)
             ps2_log("nufile: read fd %u %u bytes -> %08X (%d, pos now %llu)",
@@ -270,6 +544,7 @@ static int nufile_rpc_inner(ps2_ctx *ctx, u32 fno, u32 send, int ssize,
         if (pos < 0) { ps2_w32(recv, (u32)-1); return 0; }
         if (pos > size) pos = size;
         nufile_fds[fd].pos = pos;
+        nufile_fds[fd].last_read_end = ~0ull;
         if (ps2_verbose)
             ps2_log("nufile: seek fd %u to %llu (off=%d whence=%u of %llu)",
                     fd, (unsigned long long)pos, off, whence,
@@ -302,7 +577,7 @@ static int nufile_rpc_inner(ps2_ctx *ctx, u32 fno, u32 send, int ssize,
             ps2_w32(recv, (u32)-1);
             return 0;
         }
-        got = ps2_vfs_read_guest(f, 0, size ? size : f->size, buf);
+        got = nufile_read_to_guest(f, 0, size ? size : f->size, buf, 0);
         if (got < 0) got = 0;
         nufile_bytes += (u64)got;
         ps2_log("nufile: load '%s' (%u of %u bytes) -> %08X", name,

@@ -40,6 +40,7 @@ void ps2_gfxq_mmio(u32 addr, u32 val);
 void ps2_gfxq_tag(u32 kind, u32 a, u32 b);
 void ps2_gfxq_intent(const u8 *rec, u32 len);
 int  ps2_gfxq_field(void);
+int  ps2_gfxq_is_worker(void);
 
 #ifdef __cplusplus
 }

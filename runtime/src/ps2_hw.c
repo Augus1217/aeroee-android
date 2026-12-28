@@ -24,6 +24,7 @@ void ps2_vif_fbrst(int which, u32 val);
 void ps2_vif_note_tag(int ch, u32 tadr, u32 tag_lo, u32 tag_hi);
 void ps2_intc_raise(int irq);
 u32  ps2_ipu_read32(u32 addr);
+u64  ps2_ipu_read64(u32 addr);
 void ps2_ipu_write32(u32 addr, u32 value);
 void ps2_ipu_dma_in(const void *qw, u32 n);
 void ps2_ipu_dma_out(void *dst, u32 n);
@@ -51,6 +52,7 @@ static u32 intc_stat, intc_mask;
 
 void ps2_kernel_poll_vblank(void);
 void ps2_kernel_wait_vblank(u64 max_ns);
+void ps2_loop_service(void);
 
 static u32 intc_stat_read(u32 stat_now);
 
@@ -998,6 +1000,14 @@ static void dma_ipu_out_advance(void) {
     if (!(dma[3].chcr & 0x100u) || dma[3].qwc) return;
     dma[3].chcr &= ~0x100u;
     d_stat |= 1u << 3;
+    {
+        static int in_dmac3_srv;
+        if (!in_dmac3_srv) {
+            in_dmac3_srv = 1;
+            ps2_loop_service();
+            in_dmac3_srv = 0;
+        }
+    }
 }
 
 void ps2_dmac_ipu_out_history(void) {
@@ -1114,8 +1124,53 @@ static int dma_channel_of(u32 a) {
     }
 }
 
+static void dma_ch_write(int ch, u32 a, u32 v) {
+    switch (a & 0xFFu) {
+    case 0x00:
+        if (dma[ch].chcr & 0x100u)
+            dma[ch].chcr = (dma[ch].chcr & ~0x100u) | (v & 0x100u);
+        else
+            dma[ch].chcr = v;
+        v = dma[ch].chcr;
+        if (ch == 4) ch4_log_push(v);
+        if (ch == 4) {
+            static unsigned seen;
+            if (seen < 12u) {
+                seen++;
+                ps2_log("dma4: CHCR write #%u = %08X  mod=%u str=%u "
+                        "madr=%08X qwc=%u tadr=%08X", seen, v,
+                        (v >> 2) & 3u, (v >> 8) & 1u,
+                        dma[4].madr, dma[4].qwc, dma[4].tadr);
+            }
+        }
+        if (v & 0x100u) dma_start(ch);
+        return;
+    case 0x10: dma[ch].madr = v; return;
+    case 0x20: dma[ch].qwc = v; return;
+    case 0x30: dma[ch].tadr = v; return;
+    case 0x40: dma[ch].asr0 = v; return;
+    case 0x50: dma[ch].asr1 = v; return;
+    case 0x80: dma[ch].sadr = v; return;
+    default: return;
+    }
+}
+
 static u32 hw_read32(u32 a) {
     int ch;
+    if ((a & 0xFFFFFFC0u) == 0x10002000u) return ps2_ipu_read32(a);
+    if ((a & 0xFFFFF800u) == 0x1000B000u) {
+        ch = (a & 0x400u) ? 4 : 3;
+        switch (a & 0xFFu) {
+        case 0x00: return dma[ch].chcr;
+        case 0x10: return dma[ch].madr;
+        case 0x20: return dma[ch].qwc;
+        case 0x30: return dma[ch].tadr;
+        case 0x40: return dma[ch].asr0;
+        case 0x50: return dma[ch].asr1;
+        case 0x80: return dma[ch].sadr;
+        default: return 0;
+        }
+    }
     switch (a) {
     case 0x10000000u: case 0x10000800u: case 0x10001000u: case 0x10001800u: {
         int t = (int)((a >> 11) & 3u);
@@ -1173,6 +1228,11 @@ static u32 hw_read32(u32 a) {
 
 static void hw_write32(u32 a, u32 v) {
     int ch;
+    if ((a & 0xFFFFFFC0u) == 0x10002000u) { ps2_ipu_write32(a, v); return; }
+    if ((a & 0xFFFFF800u) == 0x1000B000u) {
+        dma_ch_write((a & 0x400u) ? 4 : 3, a, v);
+        return;
+    }
     switch (a) {
     case 0x10000000u: case 0x10000800u: case 0x10001000u: case 0x10001800u: {
         int t = (int)((a >> 11) & 3u);
@@ -1219,34 +1279,7 @@ static void hw_write32(u32 a, u32 v) {
         ps2_cap_vif_word(1, v); ps2_gfxq_vif_word(1, v); return; }
     ch = dma_channel_of(a);
     if (ch >= 0) {
-        switch (a & 0xFFu) {
-        case 0x00:
-            if (dma[ch].chcr & 0x100u)
-                dma[ch].chcr = (dma[ch].chcr & ~0x100u) | (v & 0x100u);
-            else
-                dma[ch].chcr = v;
-            v = dma[ch].chcr;
-            if (ch == 4) ch4_log_push(v);
-            if (ch == 4) {
-                static unsigned seen;
-                if (seen < 12u) {
-                    seen++;
-                    ps2_log("dma4: CHCR write #%u = %08X  mod=%u str=%u "
-                            "madr=%08X qwc=%u tadr=%08X", seen, v,
-                            (v >> 2) & 3u, (v >> 8) & 1u,
-                            dma[4].madr, dma[4].qwc, dma[4].tadr);
-                }
-            }
-            if (v & 0x100u) dma_start(ch);
-            return;
-        case 0x10: dma[ch].madr = v; return;
-        case 0x20: dma[ch].qwc = v; return;
-        case 0x30: dma[ch].tadr = v; return;
-        case 0x40: dma[ch].asr0 = v; return;
-        case 0x50: dma[ch].asr1 = v; return;
-        case 0x80: dma[ch].sadr = v; return;
-        default: return;
-        }
+        dma_ch_write(ch, a, v);
     }
 }
 
@@ -1266,7 +1299,7 @@ static u32 intc_stat_read(u32 stat_now) {
     if (!enabled) return stat_now;
     if (stat_now & 4u) { reads = 0; spinning = 0; return stat_now; }
     if (spinning) {
-        ps2_kernel_wait_vblank(2000000ull);
+        ps2_kernel_wait_vblank(16000000ull);
         ps2_kernel_poll_vblank();
         if (intc_stat & 4u) { reads = 0; spinning = 0; }
         return intc_stat;
@@ -1287,6 +1320,7 @@ u32 ps2_mmio_r32(u32 a) {
 
 u64 ps2_mmio_r64(u32 a) {
     if (a >= 0x12000000u && a < 0x12002000u) return ps2_gs_priv_read(a);
+    if ((a & 0xFFFFFFC0u) == 0x10002000u) return ps2_ipu_read64(a);
     return (u64)hw_read32(a) | ((u64)hw_read32(a + 4) << 32);
 }
 
@@ -1393,9 +1427,43 @@ void ps2_gs_priv_write(u32 addr, u64 val) {
     ps2_gfxq_gs_priv(addr, val);
 }
 
+static u64 gs_csr_read(void) {
+    static u32 reads;
+    static u64 window_ns;
+    static int spinning, enabled = -1;
+    if (ps2_gfxq_is_worker()) return gs_csr;
+    ps2_kernel_poll_vblank();
+    if (enabled < 0) {
+        const char *e = getenv("PS2_VSYNC_SLEEP");
+        enabled = !(e && *e == '0');
+    }
+    if (!enabled || (gs_csr & GS_CSR_VSINT)) {
+        reads = 0;
+        spinning = 0;
+        return gs_csr;
+    }
+    if (spinning) {
+        ps2_kernel_wait_vblank(16000000ull);
+        ps2_kernel_poll_vblank();
+        if (gs_csr & GS_CSR_VSINT) {
+            reads = 0;
+            spinning = 0;
+        }
+        return gs_csr;
+    }
+    if (++reads < 64u) return gs_csr;
+    {
+        u64 now = host_ns();
+        if (window_ns && now - window_ns < 250000ull) spinning = 1;
+        window_ns = now;
+        reads = 0;
+    }
+    return gs_csr;
+}
+
 u64 ps2_gs_priv_read(u32 addr) {
     u32 idx = (addr & 0x1FF0u) >> 4;
-    if (addr == 0x12001000u) return gs_csr;
+    if (addr == 0x12001000u) return gs_csr_read();
     if (addr == 0x12001010u) return gs_imr;
     return gs_priv_ee[idx & 0x1FFu];
 }

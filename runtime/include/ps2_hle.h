@@ -70,7 +70,11 @@ void ps2_nusndstr_report(void);
 
 void ps2_ipu_init(void);
 u32  ps2_ipu_read32(u32 addr);
+u64  ps2_ipu_read64(u32 addr);
 void ps2_ipu_write32(u32 addr, u32 value);
+void ps2_ipu_perf_reset(void);
+void ps2_ipu_perf_snapshot(u64 *starves, u64 *retries, u64 *pulls);
+u64  ps2_ipu_starve_count(void);
 void ps2_ipu_dma_in(const void *qw, u32 n);
 void ps2_ipu_dma_out(void *dst, u32 n);
 u32  ps2_ipu_in_space(void);
@@ -114,6 +118,15 @@ void ps2_state_dump_numbered(const char *note);
 #define PS2_COP0_STATUS_BOOT 0x70000001u
 
 int  ps2_kernel_defer_rpc_end(u32 fn, u32 arg, u32 gp);
+int  ps2_kernel_io_begin(void);
+void ps2_kernel_io_end(int released);
+void ps2_nufile_perf_reset(void);
+void ps2_nufile_perf_snapshot(u64 *reads, u64 *async_releases,
+                              u64 *prefetch_hits,
+                              double *total_ms, double *max_ms);
+void ps2_nufile_prefetch_invalidate(void);
+int  ps2_nufile_io_inflight(void);
+s64  ps2_nufile_last_read_ago_ms(void);
 
 #ifdef __cplusplus
 }

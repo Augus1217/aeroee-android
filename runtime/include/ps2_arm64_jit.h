@@ -31,6 +31,13 @@ typedef struct ps2_jit_prof_t {
     u64 preempt_calls;
     u64 unaligned_calls;
     u64 slow_mem_calls;
+    u64 slow_mem_kseg;
+    u64 slow_mem_gs_csr;
+    u64 slow_mem_intc;
+    u64 slow_mem_ipu;
+    u64 slow_mem_dmac;
+    u64 slow_mem_timer;
+    u64 slow_mem_other;
     u64 div_calls;
     u64 fp_helper_calls;
     u64 fclamp_slow_calls;

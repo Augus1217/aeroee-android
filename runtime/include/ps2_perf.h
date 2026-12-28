@@ -105,6 +105,8 @@ void ps2_perf_note_rn3d(void);
 void ps2_perf_note_ipu_mb(uint32_t count);
 void ps2_perf_get_game_state(ps2_game_state_t *out);
 int  ps2_perf_ipu_active(void);
+void ps2_gs_fmv_perf_reset(void);
+void ps2_gs_fmv_perf_snapshot(uint64_t *frames, uint64_t *drops_gt2, uint32_t *max_gap);
 
 void ps2_vk_perf_set(int on, int reset);
 void ps2_vk_perf_snapshot(ps2_vk_perf_t *out);

@@ -537,22 +537,32 @@ void ps2_get_str(u32 addr, char *dst, size_t cap) {
 
 void ps2_put_mem(u32 addr, const void *src, size_t n) {
     const u8 *s = (const u8 *)src;
-    u8 *p = ps2_pt[addr >> PS2_PAGE_BITS];
-    if (p && ((addr & PS2_PAGE_MASK) + n) <= PS2_PAGE_SIZE) {
-        memcpy(p + (addr & PS2_PAGE_MASK), s, n);
-        return;
+    while (n) {
+        u32 off = addr & PS2_PAGE_MASK;
+        size_t chunk = PS2_PAGE_SIZE - off;
+        u8 *p = ps2_pt[addr >> PS2_PAGE_BITS];
+        if (chunk > n) chunk = n;
+        if (p) memcpy(p + off, s, chunk);
+        else for (size_t i = 0; i < chunk; i++) ps2_w8(addr + (u32)i, s[i]);
+        addr += (u32)chunk;
+        s += chunk;
+        n -= chunk;
     }
-    for (size_t i = 0; i < n; i++) ps2_w8(addr + (u32)i, s[i]);
 }
 
 void ps2_get_mem(void *dst, u32 addr, size_t n) {
     u8 *d = (u8 *)dst;
-    u8 *p = ps2_pt[addr >> PS2_PAGE_BITS];
-    if (p && ((addr & PS2_PAGE_MASK) + n) <= PS2_PAGE_SIZE) {
-        memcpy(d, p + (addr & PS2_PAGE_MASK), n);
-        return;
+    while (n) {
+        u32 off = addr & PS2_PAGE_MASK;
+        size_t chunk = PS2_PAGE_SIZE - off;
+        u8 *p = ps2_pt[addr >> PS2_PAGE_BITS];
+        if (chunk > n) chunk = n;
+        if (p) memcpy(d, p + off, chunk);
+        else for (size_t i = 0; i < chunk; i++) d[i] = ps2_r8(addr + (u32)i);
+        addr += (u32)chunk;
+        d += chunk;
+        n -= chunk;
     }
-    for (size_t i = 0; i < n; i++) d[i] = ps2_r8(addr + (u32)i);
 }
 
 int ps2_verbose;

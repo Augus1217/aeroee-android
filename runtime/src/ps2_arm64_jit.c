@@ -4,6 +4,7 @@
  */
 
 #include "ps2_arm64_jit.h"
+#include "ps2_hle.h"
 
 #if defined(__aarch64__)
 
@@ -95,7 +96,7 @@ _Static_assert(sizeof(ps2_cpu.vu0_flags[0]) == 4u, "vu0_flags element must be 4 
 #define JIT_PREEMPT_BUDGET 2048u
 
 #define AC5_JIT_MAGIC   0x4A354341u /* "AC5J" LE */
-#define AC5_JIT_VERSION 14u
+#define AC5_JIT_VERSION 15u
 
 enum jit_stub_id {
     STUB_MEM_R8S = 0,
@@ -127,6 +128,7 @@ enum jit_stub_id {
     STUB_FDIV,
     STUB_FSQRT,
     STUB_FRSQRT,
+    STUB_QFSRV,
     JIT_STUB_COUNT
 };
 
@@ -316,6 +318,13 @@ static struct {
     u64 preempt_calls;
     u64 unaligned_calls;
     u64 slow_mem_calls;
+    u64 slow_mem_kseg;
+    u64 slow_mem_gs_csr;
+    u64 slow_mem_intc;
+    u64 slow_mem_ipu;
+    u64 slow_mem_dmac;
+    u64 slow_mem_timer;
+    u64 slow_mem_other;
     u64 div_calls;
     u64 fp_helper_calls;
     u64 fclamp_slow_calls;
@@ -458,16 +467,51 @@ static void mmi_bucket_name(u32 b, char out[20]) {
 
 /* ---- Helper Wrappers Exposed Through x22 ---- */
 
-static u8   h_r8(u32 a) { JIT_PROF_INC(slow_mem_calls); return ps2_r8(a); }
-static u16  h_r16(u32 a) { JIT_PROF_INC(slow_mem_calls); return ps2_r16(a); }
-static u32  h_r32(u32 a) { JIT_PROF_INC(slow_mem_calls); return ps2_r32(a); }
-static u64  h_r64(u32 a) { JIT_PROF_INC(slow_mem_calls); return ps2_r64(a); }
-static void h_r128(ps2_reg128 *d, u32 a) { JIT_PROF_INC(slow_mem_calls); ps2_r128(d, a); }
-static void h_w8(u32 a, u8 v) { JIT_PROF_INC(slow_mem_calls); ps2_w8(a, v); }
-static void h_w16(u32 a, u16 v) { JIT_PROF_INC(slow_mem_calls); ps2_w16(a, v); }
-static void h_w32(u32 a, u32 v) { JIT_PROF_INC(slow_mem_calls); ps2_w32(a, v); }
-static void h_w64(u32 a, u64 v) { JIT_PROF_INC(slow_mem_calls); ps2_w64(a, v); }
-static void h_w128(u32 a, const ps2_reg128 *v) { JIT_PROF_INC(slow_mem_calls); ps2_w128(a, v); }
+static inline void jit_prof_note_slow_mem(u32 a) {
+    if (PS2_LIKELY(!atomic_load_explicit(&g_prof_active, memory_order_relaxed))) return;
+    __atomic_fetch_add(&g_prof.slow_mem_calls, 1ull, __ATOMIC_RELAXED);
+    if ((a & 0xDE000000u) == 0x80000000u)
+        __atomic_fetch_add(&g_prof.slow_mem_kseg, 1ull, __ATOMIC_RELAXED);
+    else if (a == 0x12001000u)
+        __atomic_fetch_add(&g_prof.slow_mem_gs_csr, 1ull, __ATOMIC_RELAXED);
+    else if (a == 0x1000F000u || a == 0x1000F010u)
+        __atomic_fetch_add(&g_prof.slow_mem_intc, 1ull, __ATOMIC_RELAXED);
+    else if ((a >= 0x10002000u && a < 0x10002040u) || (a >= 0x10007000u && a < 0x10007020u))
+        __atomic_fetch_add(&g_prof.slow_mem_ipu, 1ull, __ATOMIC_RELAXED);
+    else if (a >= 0x10008000u && a <= 0x1000E060u)
+        __atomic_fetch_add(&g_prof.slow_mem_dmac, 1ull, __ATOMIC_RELAXED);
+    else if (a >= 0x10000000u && a < 0x10002000u)
+        __atomic_fetch_add(&g_prof.slow_mem_timer, 1ull, __ATOMIC_RELAXED);
+    else
+        __atomic_fetch_add(&g_prof.slow_mem_other, 1ull, __ATOMIC_RELAXED);
+}
+
+static u8   h_r8(u32 a) { jit_prof_note_slow_mem(a); return ps2_r8(a); }
+static u16  h_r16(u32 a) { jit_prof_note_slow_mem(a); return ps2_r16(a); }
+static u32  h_r32(u32 a) {
+    jit_prof_note_slow_mem(a);
+    if ((a & 0xFFFFFFC0u) == 0x10002000u) return ps2_ipu_read32(a);
+    return ps2_r32(a);
+}
+static u64  h_r64(u32 a) {
+    jit_prof_note_slow_mem(a);
+    if ((a & 0xFFFFFFC0u) == 0x10002000u) return ps2_ipu_read64(a);
+    return ps2_r64(a);
+}
+static void h_r128(ps2_reg128 *d, u32 a) { jit_prof_note_slow_mem(a); ps2_r128(d, a); }
+static void h_w8(u32 a, u8 v) { jit_prof_note_slow_mem(a); ps2_w8(a, v); }
+static void h_w16(u32 a, u16 v) { jit_prof_note_slow_mem(a); ps2_w16(a, v); }
+static void h_w32(u32 a, u32 v) {
+    jit_prof_note_slow_mem(a);
+    if ((a & 0xFFFFFFC0u) == 0x10002000u) { ps2_ipu_write32(a, v); return; }
+    ps2_w32(a, v);
+}
+static void h_w64(u32 a, u64 v) {
+    jit_prof_note_slow_mem(a);
+    if ((a & 0xFFFFFFC0u) == 0x10002000u) { ps2_ipu_write32(a, (u32)v); return; }
+    ps2_w64(a, v);
+}
+static void h_w128(u32 a, const ps2_reg128 *v) { jit_prof_note_slow_mem(a); ps2_w128(a, v); }
 
 static u32  h_lwl(u32 a, u32 old) { JIT_PROF_INC(unaligned_calls); return ps2_lwl(a, old); }
 static u32  h_lwr(u32 a, u32 old) { JIT_PROF_INC(unaligned_calls); return ps2_lwr(a, old); }
@@ -1554,7 +1598,8 @@ fallback_cop2:
     emit_call_helper(b, OFF_H(exec_cop2));
 }
 
-static void emit_mmi_insn(a64_buf *b, u32 pc, u32 w) {
+static void emit_mmi_insn(jit_emit_ctx *j, u32 pc, u32 w) {
+    a64_buf *b = &j->hot;
     int rs = (int)((w >> 21) & 0x1Fu);
     int rt = (int)((w >> 16) & 0x1Fu);
     int rd = (int)((w >> 11) & 0x1Fu);
@@ -1653,6 +1698,27 @@ static void emit_mmi_insn(a64_buf *b, u32 pc, u32 w) {
             case 0x1A: a64_zip2_v(b, 0, 0, 1, 0); break;    /* PEXTUB */
             }
             a64_str_q(b, 0, REG_CTX, OFF_R(rd));
+            return;
+        }
+        if (sa == 0x1Bu) { /* QFSRV */
+            if (rd == 0) return;
+            if (rt == 0) {
+                a64_mov_reg(b, 1, A64_X0, A64_XZR);
+                a64_mov_reg(b, 1, A64_X1, A64_XZR);
+            } else {
+                a64_ldr_x(b, A64_X0, REG_CTX, OFF_R(rt));
+                a64_ldr_x(b, A64_X1, REG_CTX, OFF_R(rt) + 8u);
+            }
+            if (rs == 0) {
+                a64_mov_reg(b, 1, A64_X2, A64_XZR);
+                a64_mov_reg(b, 1, A64_X3, A64_XZR);
+            } else {
+                a64_ldr_x(b, A64_X2, REG_CTX, OFF_R(rs));
+                a64_ldr_x(b, A64_X3, REG_CTX, OFF_R(rs) + 8u);
+            }
+            emit_stub_call(j, 0, STUB_QFSRV);
+            a64_str_x(b, A64_X0, REG_CTX, OFF_R(rd));
+            a64_str_x(b, A64_X1, REG_CTX, OFF_R(rd) + 8u);
             return;
         }
     } else if (funct == 0x09u) { /* MMI2 */
@@ -2132,7 +2198,7 @@ static void emit_single_insn(jit_emit_ctx *j, u32 pc, u32 w, u32 *ee_slots) {
         return;
     case 0x1Au: emit_unaligned_load64(j, rs, simm, rt, 0); return;  /* LDL */
     case 0x1Bu: emit_unaligned_load64(j, rs, simm, rt, 1); return;  /* LDR */
-    case 0x1Cu: emit_mmi_insn(b, pc, w); return;                    /* MMI */
+    case 0x1Cu: emit_mmi_insn(j, pc, w); return;                    /* MMI */
     case 0x1Eu: emit_load_mem(j, rs, simm, rt, 16, 0, 0, 0); return; /* LQ */
     case 0x1Fu: emit_store_mem(j, rs, simm, rt, 16, 0, 0); return;   /* SQ */
     case 0x20u: emit_load_mem(j, rs, simm, rt, 1, 1, 0, 0); return;  /* LB */
@@ -3232,6 +3298,51 @@ static int emit_page0_trampoline(u8 *rx_arena, u8 *rw_arena, size_t page_sz,
         a64_stp_pre(&b, A64_X29, A64_X30, A64_SP, -16);
         emit_call_helper(&b, OFF_H(frsqrt));
         a64_ldp_post(&b, A64_X29, A64_X30, A64_SP, 16);
+        a64_ret(&b);
+    }
+
+    /* STUB_QFSRV: x0=rt.ud[0], x1=rt.ud[1], x2=rs.ud[0], x3=rs.ud[1]
+     * Returns x0=out.ud[0], x1=out.ud[1]. Clobbers x4..x7. */
+    out_stubs->off[STUB_QFSRV] = b.len * 4u;
+    {
+        a64_ldr_w(&b, A64_X4, REG_CTX, OFF_SA);
+        a64_ubfx(&b, 0, A64_X4, A64_X4, 0u, 7u);
+        u32 br_zero = a64_cbz(&b, 0, A64_X4, 0);
+        a64_cmp_imm(&b, 0, A64_X4, 64u);
+        u32 br_lt64 = a64_b_cond(&b, A64_LO, 0);
+        u32 br_eq64 = a64_b_cond(&b, A64_EQ, 0);
+
+        /* sa > 64: s = sa - 64 in 1..63 */
+        a64_sub_imm(&b, 0, A64_X4, A64_X4, 64u, 0);
+        a64_mov_imm32(&b, A64_X5, 64u);
+        a64_sub_reg(&b, 0, A64_X5, A64_X5, A64_X4);
+        a64_lsrv(&b, 1, A64_X6, A64_X1, A64_X4);
+        a64_lslv(&b, 1, A64_X7, A64_X2, A64_X5);
+        a64_orr_reg(&b, 1, A64_X0, A64_X6, A64_X7);
+        a64_lsrv(&b, 1, A64_X6, A64_X2, A64_X4);
+        a64_lslv(&b, 1, A64_X7, A64_X3, A64_X5);
+        a64_orr_reg(&b, 1, A64_X1, A64_X6, A64_X7);
+        a64_ret(&b);
+
+        /* sa == 64 */
+        a64_patch_b_cond(&b, br_eq64, b.len);
+        a64_mov_reg(&b, 1, A64_X0, A64_X1);
+        a64_mov_reg(&b, 1, A64_X1, A64_X2);
+        a64_ret(&b);
+
+        /* 1 <= sa < 64 */
+        a64_patch_b_cond(&b, br_lt64, b.len);
+        a64_mov_imm32(&b, A64_X5, 64u);
+        a64_sub_reg(&b, 0, A64_X5, A64_X5, A64_X4);
+        a64_lsrv(&b, 1, A64_X6, A64_X0, A64_X4);
+        a64_lslv(&b, 1, A64_X7, A64_X1, A64_X5);
+        a64_orr_reg(&b, 1, A64_X0, A64_X6, A64_X7);
+        a64_lsrv(&b, 1, A64_X6, A64_X1, A64_X4);
+        a64_lslv(&b, 1, A64_X7, A64_X2, A64_X5);
+        a64_orr_reg(&b, 1, A64_X1, A64_X6, A64_X7);
+
+        /* sa == 0 / done */
+        a64_patch_cbz(&b, br_zero, b.len);
         a64_ret(&b);
     }
 
@@ -4564,6 +4675,34 @@ int ps2_arm64_jit_selftest(void) {
                                BASE, BASE + 0xC00u, NULL, 0, NULL, 0, arena, arena_cap, page_sz, &test_stubs);
     }
 
+    /* Test 12: QFSRV page-0 leaf stub across sa = 0..127, rd == 0, and aliasing */
+    {
+        ps2_ctx init;
+        memset(&init, 0, sizeof init);
+        init.r[8].ud[0]  = 0x0123456789ABCDEFull;
+        init.r[8].ud[1]  = 0xFEDCBA9876543210ull;
+        init.r[9].ud[0]  = 0x1122334455667788ull;
+        init.r[9].ud[1]  = 0x99AABBCCDDEEFF00ull;
+        static const u32 k_sa[] = { 0u, 1u, 7u, 8u, 31u, 32u, 63u, 64u, 65u, 95u, 96u, 127u };
+        for (unsigned ti = 0; ti < (unsigned)(sizeof(k_sa) / sizeof(k_sa[0])); ti++) {
+            u32 p[8];
+            unsigned k = 0;
+            init.sa = k_sa[ti];
+            init.r[10].ud[0] = 0xDEADBEEFCAFEBABEull;
+            init.r[10].ud[1] = 0x0F0E0D0C0B0A0908ull;
+            p[k++] = E_MMI(8, 9, 10, 0x1B, 0x28);   /* QFSRV t2, t0, t1 */
+            p[k++] = E_MMI(8, 9, 0, 0x1B, 0x28);    /* QFSRV zero, t0, t1 */
+            p[k++] = E_MMI(10, 10, 10, 0x1B, 0x28); /* QFSRV t2, t2, t2 (aliasing) */
+            p[k++] = E_MMI(0, 9, 11, 0x1B, 0x28);   /* QFSRV t3, zero, t1 */
+            p[k++] = E_MMI(8, 0, 12, 0x1B, 0x28);   /* QFSRV t4, t0, zero */
+            p[k++] = E_R(31, 0, 0, 0, 0x08);        /* JR ra */
+            p[k++] = 0x00000000u;                   /* NOP */
+            fails += run_diff_test("qfsrv", p, k, BASE, &init,
+                                   BASE, BASE + 0x400u, NULL, 0, NULL, 0,
+                                   arena, arena_cap, page_sz, &test_stubs);
+        }
+    }
+
 #undef E_R
 #undef E_I
 #undef E_J
@@ -4804,6 +4943,13 @@ void ps2_arm64_jit_prof_snapshot(ps2_jit_prof_t *out) {
     out->preempt_calls     = __atomic_load_n(&g_prof.preempt_calls, __ATOMIC_RELAXED);
     out->unaligned_calls   = __atomic_load_n(&g_prof.unaligned_calls, __ATOMIC_RELAXED);
     out->slow_mem_calls    = __atomic_load_n(&g_prof.slow_mem_calls, __ATOMIC_RELAXED);
+    out->slow_mem_kseg     = __atomic_load_n(&g_prof.slow_mem_kseg, __ATOMIC_RELAXED);
+    out->slow_mem_gs_csr   = __atomic_load_n(&g_prof.slow_mem_gs_csr, __ATOMIC_RELAXED);
+    out->slow_mem_intc     = __atomic_load_n(&g_prof.slow_mem_intc, __ATOMIC_RELAXED);
+    out->slow_mem_ipu      = __atomic_load_n(&g_prof.slow_mem_ipu, __ATOMIC_RELAXED);
+    out->slow_mem_dmac     = __atomic_load_n(&g_prof.slow_mem_dmac, __ATOMIC_RELAXED);
+    out->slow_mem_timer    = __atomic_load_n(&g_prof.slow_mem_timer, __ATOMIC_RELAXED);
+    out->slow_mem_other    = __atomic_load_n(&g_prof.slow_mem_other, __ATOMIC_RELAXED);
     out->div_calls         = __atomic_load_n(&g_prof.div_calls, __ATOMIC_RELAXED);
     out->fp_helper_calls   = __atomic_load_n(&g_prof.fp_helper_calls, __ATOMIC_RELAXED);
     out->fclamp_slow_calls = __atomic_load_n(&g_prof.fclamp_slow_calls, __ATOMIC_RELAXED);

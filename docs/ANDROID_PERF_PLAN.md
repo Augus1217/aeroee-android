@@ -343,6 +343,27 @@ Completed multi-wave optimization of **`SLUS-21346`** on both **Xiaomi Pad 7 (`8
 | Stage 1 | Pad 7 (`3200×2136`) | W2C (pre-`present_fast`) | `60.07` | `13.504` (`10.544` / `2.961`) | `0` | `518.93` | `4,738` / `160.50` |
 | Stage 1 | Pad 7 (`3200×2136`) | **W3.5 (`present_fast.frag`)** | **`59.97`** | **`11.112`** (`10.480` / **`0.633`**, **`-78.6%`**) | **`0`** | **`451.61`** | `2,560` / `107.64` |
 
+### 11.1 Shared Engine Core FMV Real-Time & A/V Sync Overhaul (Stages 1–5)
+
+Root-cause overhaul of the shared Android Engine Core eliminating `SLUS-21346` Opening FMV video slowdown and audio desync on both Mali and Adreno with zero title-specific hacks:
+
+- **IPU & JIT Fast Paths:** 2D ARM64 NEON IDCT (4×4 transpose row + col), direct zero-copy `u8 -> RGBA32` NEON CSC, O(1) VLC LUTs, slim `snap_save`/`snap_restore`, 7-test NEON selftest, streaming `toIPU` refill inside `bit_peek()` & `FDEC`/`VDEC` fast-path (preserving `in_len` on `snap_restore()`), `ps2_ipu_read64()`, `STUB_QFSRV` leaf stub (`AC5_JIT_VERSION = 15u`, Test 12), direct `0x10002000..0x1000203F` IPU fast-path in `ps2_arm64_jit.c`, fast-path IPU/DMAC ch3/ch4 dispatch + `gs_csr_read()` VSync sleep + `16 ms` VBlank wait timeout + immediate `ps2_loop_service()` on `DMAC ch3` in `ps2_hw.c`, and 7-region `slow_mem_regions` profiler.
+- **Zero-Swizzle FMV Upload:** NEON `fmv_lin_append_ct32` (`vld4q_u8`/`vqaddq_u8`/`vst4q_u8`) skipping redundant `gs_vram` scalar swizzle on verified linear CT32 strip uploads (`ps2_gs.c`), plus `fmv_cadence` and `fmv-drop:` diagnostic telemetry (`io_inflight`, `nufile_ago`, `ee_ms`, `vb_miss`, `ipu_starves`).
+- **Async Prefetched Disc I/O:** Released the cooperative EE token around `nufile` reads `> 4 KB` (`ps2_kernel_io_begin()`/`end()`), added a `2 MB` sequential `ac5_io_prefetch` worker (`128 KB` chunks, invalidated in `ps2_vfs_close()`), bumped `ps2_chd.c` cache to `8 MB` (`16–512` slots) / `2 MB` read-ahead, and converted `ps2_put_mem()`/`ps2_get_mem()` (`ps2_core.c`) from byte-by-byte fallback (`> 4 KB`) to page-chunked `memcpy`.
+- **Lock-Free Double-Buffered Audio Streaming:** Upgraded `ps2_nustream.c` to `512 KB × 2` double-buffered background `ac5_aud_prefetch` (both ISO and CHD, eliminating the periodic `312`-field / `5.20 s` `stream_lock` CHD decompress stall on 14T) and lock-free atomic `ps2_nustream_status()`.
+- **Scheduler, ADPF & Dynamic CPU Affinity:** Bypassed MediaTek PowerHAL ADPF (`ro.soc.manufacturer=Mediatek` / `ro.hardware=mt*`) to eliminate sticky `uclamp.max = 147–196/1024` throttling while keeping Qualcomm ADPF active, raised `ac5_ee_main` (`nice -4`, `prio 116`) and `ac5_vblank` (`nice -8`, `prio 112`), and added dynamic runtime CPU topology affinity (`android_pin_perf_thread_locked()` supporting both 3-tier big.LITTLE+Prime and 2-tier cpusets where LITTLE cores are already excluded).
+
+#### Table 11C — Stage 5 Verified Opening FMV Hardware Telemetry (`10s` `bench`, `2x`, `app-benchmark.apk` `6,017,703` B)
+
+| Device / Title | `fmv_cadence` (`frames` / `drops_gt2` / `max_gap`) | `rp_begins` / FMV FPS | `ac5_ee_main` | `ac5_gfxq` / `worker_active_ms` | `io_perf.max_ms` | `fmv-drop:` log |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Xiaomi Pad 7** (`Adreno 732`, `.iso`) — `SLUS-21346` | `305` / **`0`** / **`2`** | `306` / **`29.98 fps`** | `50.36%` *(from `65.17%`)* | `2.74%` / `269.64 ms` *(from `928.53 ms`)* | **`0.24 ms`** *(from `23.72 ms`)* | **`0`** (`67+ s` active) |
+| **Xiaomi 14T** (`Mali-G615`, `.chd`) — `SLUS-21346` | `304` / **`0`** / **`2`** | `305` / **`30.07 fps`** | `42.99%` *(from `59.48%`)* | `2.46%` / `284.70 ms` | **`0.96 ms`** *(from `43.48 ms`)* | `1` *(pre-bench; `0` in `107+ s` S4)* |
+| **Xiaomi 14T** (`Mali-G615`, `.iso`) — `SLUS-20851` *(reg)* | `304` / **`0`** / **`2`** | `305` / **`30.07 fps`** | `57.57%` | `1.58%` / `149.92 ms` | `0.00 ms` | **`0`** (clean VFS switch) |
+
+- Pad 7 pinned cleanly: `ee -> cpu7 (0x80)`, `gfxq/render -> cpu3..6 (0x78)`, `rc=0`. 14T confirmed `adpf: disabled on MediaTek PowerHAL`, `uclamp.max = 1024`, `prio = 116/112`, `gfxq/render -> 0x70`, `ee -> 0x80 (rc=0)` (note HyperOS resets `ac5_ee_main` back to `0-7` when `cpu7` parks at `400 MHz`).
+- User visually and audibly confirmed **100% real-time, audio-synced FMV playback** on both devices.
+
 ---
 
 ## 12. Next-Session Optimization & Bugfix Roadmap (Prioritized)
@@ -352,14 +373,14 @@ Completed multi-wave optimization of **`SLUS-21346`** on both **Xiaomi Pad 7 (`8
 - Pass 6G Android ADPF (`APerformanceHintManager`, API 33+ via `dlsym`) + MediaTek `uclamp.max` critical-path fix (Wave 1 / 2C).
 - Adreno 732 `gpu_upscale_ms` at `3200×2136` via `present_fast.frag` (`2.961 -> 0.633 ms`, `-78.6%`, Wave 3.5).
 - `SLUS-21346` native sun occlusion & lens ghosts (`rn-sun`, `15` hooks, `0x003FF000u` ghost CLUT, Wave 3).
+- **`SLUS-21346` FMV Audio Desync & Video Slowdown (Stages 1–5):** Fixed in shared Engine Core (IPU NEON/streaming, `AC5_JIT_VERSION = 15u`, async prefetched `nufile`, page-chunked `ps2_put_mem`, lock-free double-buffered `nustream`, MediaTek ADPF bypass, thread priorities, dynamic CPU topology affinity). Verified `drops_gt2 = 0` on both devices + `SLUS-20851` regression pass; user confirmed real-time A/V sync.
 
 ### User-Reported `SLUS-21346` Known Issues (Next-Session QA / Bugfix Targets)
 1. **P0 — `SLUS-21346` Post-Mission / Crash Replay Direction Snapping:** Aircraft snaps direction unexpectedly during post-mission/crash replays. Likely the same IEEE-754 RN quaternion SLERP `+1 ULP > 1.0f` / `acosf` domain overshoot already fixed for `SLUS-20851` (`0x00310450`, `0x0032A808`, `0x00372570`) — locate and port the equivalent hooks to `SLUS-21346`.
 2. **P0 — `SLUS-21346` Intermittent Aircraft Physics Glitches:** Aircraft occasionally shifts/teleports unexpectedly without corresponding player input. Audit EE JIT / COP1 / VU0 precision and math helpers in `SLUS-21346` flight physics.
 3. **P0 — `SLUS-21346` Close-Range Terrain Corruption on Adreno GPUs:** Terrain occasionally corrupts when approached closely on Adreno devices (not observed on Mali during testing). Investigate Adreno-specific `rn_vp_terrain.c` clipping, Vulkan DATE RP-split/barriers, or texture cache behavior.
-4. **P1 — `SLUS-21346` FMV Audio Desync & Video Slowdown:** Port `ps2_ipu.c` from scalar double IDCT to fast integer/NEON IDCT and audit IPU + `ps2_nustream.c` / CHD audio-video sync pacing.
-5. **P1 — `SLUS-21346` Intermittent Subtitle Corruption:** Occasional corrupted/glitched subtitle rendering. Audit `ps2_gs.c` TRX verify-skip and CLUT invalidation on dynamic font/subtitle pages.
+4. **P1 — `SLUS-21346` Intermittent Subtitle Corruption:** Occasional corrupted/glitched subtitle rendering. Audit `ps2_gs.c` TRX verify-skip and CLUT invalidation on dynamic font/subtitle pages.
 
 ### Remaining Performance & Parity Targets
-6. **P1 — `SLUS-20851` Mali-G615 Mission Stage 5 Remaining ~3.5 ms GPU Gap & RSS:** Audit `SLUS-20851` `SNAP_SELF` / `selfreads` (`~12/f`), remaining `Span #048` (`2.817 ms`), `rt9` (`0.743 ms`), `Span #008` (`0.684 ms`), and Mali texture RSS (`~1.2 GB` in heavy scenes).
-7. **P2 — Optional EE JIT Power/Thermal Polish, Parity & Release:** Lower integer `DIV`/`DIVU` (`div_calls: 408k–537k`) and `CTC2`/`VOPMULA`/`VOPMSUB` (`cop2_calls: 616k`); run Mission 2+ QA for unimplemented VU1 microprograms (`3AA410`, `3ACFE0`, `3AE110`, `3BC600`); advance `SLUS-21346` Tier 2/3 feature parity; complete Phase 5 mid-range preset calibration and sustained thermal/LMK soak tests.
+5. **P1 — `SLUS-20851` Mali-G615 Mission Stage 5 Remaining ~3.5 ms GPU Gap & RSS:** Audit `SLUS-20851` `SNAP_SELF` / `selfreads` (`~12/f`), remaining `Span #048` (`2.817 ms`), `rt9` (`0.743 ms`), `Span #008` (`0.684 ms`), and Mali texture RSS (`~1.2 GB` in heavy scenes).
+6. **P2 — Optional EE JIT Power/Thermal Polish, Parity & Release:** Lower integer `DIV`/`DIVU` (`div_calls: 408k–537k`), `SLUS-20851` FMV `timer` MMIO polls (`32.8M/10s`), and `CTC2`/`VOPMULA`/`VOPMSUB` (`cop2_calls: 616k`); run Mission 2+ QA for unimplemented VU1 microprograms (`3AA410`, `3ACFE0`, `3AE110`, `3BC600`); advance `SLUS-21346` Tier 2/3 feature parity; complete Phase 5 mid-range preset calibration and sustained thermal/LMK soak tests.

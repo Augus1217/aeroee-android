@@ -11,6 +11,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#define IPU_HAS_NEON 1
+#else
+#define IPU_HAS_NEON 0
+#endif
 
 #define IPU_BCLR   0u
 #define IPU_IDEC   1u
@@ -44,7 +50,7 @@ static u32 ipu_th0, ipu_th1;
 static s32 dc_pred[3];
 
 static u64 stat_cmd[16], stat_mb, stat_err;
-static u64 stat_starve, stat_resume;
+static u64 stat_starve, stat_resume, stat_retry, stat_pull;
 
 typedef struct {
     u64 in_bit;
@@ -55,7 +61,9 @@ typedef struct {
     s32 dc_pred[3];
     u8  iq_intra[64], iq_noni[64];
     u16 vq[16];
-    u64 stat_cmd[16], stat_mb, stat_err;
+    u32 cmd_code;
+    u64 saved_stat_cmd;
+    u64 stat_mb, stat_err;
 } ipu_snap;
 
 static ipu_snap cmd_snap;
@@ -69,31 +77,38 @@ static u32 ipu_need_qw;
 
 #define IPU_BP_MAX_QW 18u
 
-static void snap_save(ipu_snap *k) {
+static void snap_save(ipu_snap *k, u32 code) {
     k->in_bit = in_bit; k->in_len = in_len;
     k->out_len = out_len; k->out_pos = out_pos;
     k->ipu_data = ipu_data; k->ipu_cbp = ipu_cbp;
     k->ipu_th0 = ipu_th0; k->ipu_th1 = ipu_th1;
     k->ipu_scd = ipu_scd; k->ipu_ecd = ipu_ecd;
     memcpy(k->dc_pred, dc_pred, sizeof dc_pred);
-    memcpy(k->iq_intra, iq_intra_raster, sizeof iq_intra_raster);
-    memcpy(k->iq_noni, iq_noni_raster, sizeof iq_noni_raster);
-    memcpy(k->vq, vq_clut, sizeof vq_clut);
-    memcpy(k->stat_cmd, stat_cmd, sizeof stat_cmd);
+    if (code == IPU_SETIQ) {
+        memcpy(k->iq_intra, iq_intra_raster, sizeof iq_intra_raster);
+        memcpy(k->iq_noni, iq_noni_raster, sizeof iq_noni_raster);
+    } else if (code == IPU_SETVQ) {
+        memcpy(k->vq, vq_clut, sizeof vq_clut);
+    }
+    k->cmd_code = code;
+    k->saved_stat_cmd = (code < 16u) ? stat_cmd[code] : 0u;
     k->stat_mb = stat_mb; k->stat_err = stat_err;
 }
 
 static void snap_restore(const ipu_snap *k) {
-    in_bit = k->in_bit; in_len = k->in_len;
+    in_bit = k->in_bit; /* preserve in_len so pulled dma[4] quadwords remain buffered */
     out_len = k->out_len; out_pos = k->out_pos;
     ipu_data = k->ipu_data; ipu_cbp = k->ipu_cbp;
     ipu_th0 = k->ipu_th0; ipu_th1 = k->ipu_th1;
     ipu_scd = k->ipu_scd; ipu_ecd = k->ipu_ecd;
     memcpy(dc_pred, k->dc_pred, sizeof dc_pred);
-    memcpy(iq_intra_raster, k->iq_intra, sizeof iq_intra_raster);
-    memcpy(iq_noni_raster, k->iq_noni, sizeof iq_noni_raster);
-    memcpy(vq_clut, k->vq, sizeof vq_clut);
-    memcpy(stat_cmd, k->stat_cmd, sizeof stat_cmd);
+    if (k->cmd_code == IPU_SETIQ) {
+        memcpy(iq_intra_raster, k->iq_intra, sizeof iq_intra_raster);
+        memcpy(iq_noni_raster, k->iq_noni, sizeof iq_noni_raster);
+    } else if (k->cmd_code == IPU_SETVQ) {
+        memcpy(vq_clut, k->vq, sizeof vq_clut);
+    }
+    if (k->cmd_code < 16u) stat_cmd[k->cmd_code] = k->saved_stat_cmd;
     stat_mb = k->stat_mb; stat_err = k->stat_err;
 }
 
@@ -101,6 +116,21 @@ static void in_reserve(u32 n) {
     u32 cap;
     u8 *p;
     if (in_buf && in_len + n <= in_cap) return;
+    if (in_buf && !ipu_cmd_active) {
+        u32 qw = (u32)(in_bit >> 7);
+        if (qw >= 8u) {
+            u32 drop = qw * 16u;
+            if (drop > in_len) drop = in_len;
+            if (drop == in_len) {
+                in_len = 0;
+            } else {
+                memmove(in_buf, in_buf + drop, in_len - drop);
+                in_len -= drop;
+            }
+            in_bit -= (u64)drop * 8u;
+            if (in_len + n <= in_cap) return;
+        }
+    }
     cap = in_cap ? in_cap : 1u << 16;
     while (cap < in_len + n) cap *= 2u;
     p = (u8 *)realloc(in_buf, cap);
@@ -115,8 +145,13 @@ static void in_compact(void) {
     if (ipu_starved) return;
     if (qw < 8u) return;
     drop = qw * 16u;
-    if (drop > in_len) drop = in_len;
-    if (in_len - drop > 65536u && qw < 256u) return;
+    if (drop >= in_len) {
+        drop = in_len;
+        in_len = 0;
+        in_bit -= (u64)drop * 8u;
+        return;
+    }
+    if (qw < 512u && !(in_len > 65536u && qw >= 256u)) return;
     if (in_buf && in_len > drop)
         memmove(in_buf, in_buf + drop, in_len - drop);
     in_len -= drop;
@@ -139,6 +174,16 @@ static u32 bit_peek(u32 n) {
         memcpy(&raw, in_buf + byte, 8);
         raw = __builtin_bswap64(raw);
         return (u32)((raw << sh) >> (64u - n));
+    }
+    if (ipu_cmd_active && !ipu_starved) {
+        ps2_dmac_ipu_pull();
+        __atomic_fetch_add(&stat_pull, 1ull, __ATOMIC_RELAXED);
+        if (byte + 8u <= in_len) {
+            u64 raw;
+            memcpy(&raw, in_buf + byte, 8);
+            raw = __builtin_bswap64(raw);
+            return (u32)((raw << sh) >> (64u - n));
+        }
     }
     v = 0;
     for (i = 0; i < 5; i++)
@@ -167,7 +212,7 @@ static void align_to_start_code(void) {
 
 static void out_reset(void) { out_len = out_pos = 0; }
 
-static void out_push(const void *p, u32 n) {
+static u8 *out_reserve_write(u32 n) {
     if (n > UINT32_MAX - out_len) ps2_fatal("IPU output size overflow");
     if (out_len + n > out_cap) {
         if (!out_cap) out_cap = 1u << 20;
@@ -179,13 +224,18 @@ static void out_push(const void *p, u32 n) {
         if (!grown) ps2_fatal("IPU output allocation failed");
         out_buf = grown;
     }
-    memcpy(out_buf + out_len, p, n);
+    u8 *dst = out_buf + out_len;
     out_len += n;
+    return dst;
+}
+
+static void out_push(const void *p, u32 n) {
+    memcpy(out_reserve_write(n), p, n);
 }
 
 typedef struct { const char *bits; s16 a; } vlc_str;
 typedef struct { u32 code; u8 len; s16 a; } vlc_ent;
-typedef struct { vlc_ent *e; unsigned n; u8 maxlen; } vlc_tab;
+typedef struct { vlc_ent *e; unsigned n; u8 maxlen; s16 *lut_val; u8 *lut_len; } vlc_tab;
 
 static vlc_ent *vlc_build(const vlc_str *s, unsigned n) {
     vlc_ent *e = (vlc_ent *)malloc(sizeof(vlc_ent) * n);
@@ -202,16 +252,33 @@ static vlc_ent *vlc_build(const vlc_str *s, unsigned n) {
     return e;
 }
 
-static int vlc_get(const vlc_tab *t, s32 *out) {
-    u32 win = bit_peek(t->maxlen);
-    unsigned i;
-    for (i = 0; i < t->n; i++)
-        if ((win >> (t->maxlen - t->e[i].len)) == t->e[i].code) {
-            bit_skip(t->e[i].len);
-            *out = t->e[i].a;
-            return 1;
+static void vlc_build_lut(vlc_tab *t) {
+    u32 size = 1u << t->maxlen;
+    t->lut_val = (s16 *)calloc(size, sizeof(s16));
+    t->lut_len = (u8 *)calloc(size, sizeof(u8));
+    if (!t->lut_val || !t->lut_len) ps2_fatal("IPU VLC LUT allocation failed");
+    for (unsigned i = 0; i < t->n; i++) {
+        u32 len = t->e[i].len;
+        u32 shift = (u32)t->maxlen - len;
+        u32 base = t->e[i].code << shift;
+        u32 span = 1u << shift;
+        s16 val = t->e[i].a;
+        for (u32 j = 0; j < span; j++) {
+            if (!t->lut_len[base + j]) {
+                t->lut_val[base + j] = val;
+                t->lut_len[base + j] = (u8)len;
+            }
         }
-    return 0;
+    }
+}
+
+static inline int vlc_get(const vlc_tab *t, s32 *out) {
+    u32 win = bit_peek(t->maxlen);
+    u8 len = t->lut_len[win];
+    if (!len) return 0;
+    bit_skip(len);
+    *out = t->lut_val[win];
+    return 1;
 }
 
 static const vlc_str s_mbai[] = {
@@ -318,6 +385,7 @@ static void tables_init(void) {
             for (j = 0; j < all[i]->n; j++)
                 if (all[i]->e[j].len > m) m = all[i]->e[j].len;
             all[i]->maxlen = m;
+            vlc_build_lut(all[i]);
         }
     }
 
@@ -353,7 +421,11 @@ static const u8 qscale_nonlin[32] = {
 static void idct_init(void) {
 }
 
-static void idct_8x8(const s16 *in, s16 *out, int lo, int hi) {
+#if IPU_HAS_NEON
+static int ipu_neon_ok = 1;
+#endif
+
+static void idct_8x8_scalar(const s16 *in, s16 *out, int lo, int hi) {
     enum { W1 = 2841, W2 = 2676, W3 = 2408, W5 = 1609, W6 = 1108, W7 = 565 };
     int work[64];
     int i, nonzero = 0;
@@ -462,6 +534,183 @@ static void idct_8x8(const s16 *in, s16 *out, int lo, int hi) {
     }
 }
 
+#if IPU_HAS_NEON
+static inline void transpose_4x4_s32(int32x4_t *r0, int32x4_t *r1,
+                                     int32x4_t *r2, int32x4_t *r3) {
+    int32x4_t t0 = vtrn1q_s32(*r0, *r1);
+    int32x4_t t1 = vtrn2q_s32(*r0, *r1);
+    int32x4_t t2 = vtrn1q_s32(*r2, *r3);
+    int32x4_t t3 = vtrn2q_s32(*r2, *r3);
+    *r0 = vreinterpretq_s32_s64(vzip1q_s64(vreinterpretq_s64_s32(t0), vreinterpretq_s64_s32(t2)));
+    *r1 = vreinterpretq_s32_s64(vzip1q_s64(vreinterpretq_s64_s32(t1), vreinterpretq_s64_s32(t3)));
+    *r2 = vreinterpretq_s32_s64(vzip2q_s64(vreinterpretq_s64_s32(t0), vreinterpretq_s64_s32(t2)));
+    *r3 = vreinterpretq_s32_s64(vzip2q_s64(vreinterpretq_s64_s32(t1), vreinterpretq_s64_s32(t3)));
+}
+
+static void idct_8x8_neon(const s16 *in, s16 *out, int lo, int hi) {
+    enum { W1 = 2841, W2 = 2676, W3 = 2408, W5 = 1609, W6 = 1108, W7 = 565 };
+    int work[64];
+    int i;
+    int16x8_t nz = vdupq_n_s16(0);
+    for (i = 0; i < 64; i += 8) {
+        int16x8_t v = vld1q_s16(in + i);
+        if (i == 0) v = vsetq_lane_s16(0, v, 0);
+        nz = vorrq_s16(nz, v);
+    }
+    if (vmaxvq_u16(vreinterpretq_u16_s16(nz)) == 0u) {
+        int dc = (in[0] + 4) >> 3;
+        if (dc < lo) dc = lo;
+        if (dc > hi) dc = hi;
+        int16x8_t vd = vdupq_n_s16((s16)dc);
+        for (i = 0; i < 64; i += 8) vst1q_s16(out + i, vd);
+        return;
+    }
+
+    const int32x4_t v_lo   = vdupq_n_s32(lo);
+    const int32x4_t v_hi   = vdupq_n_s32(hi);
+    const int32x4_t v_4    = vdupq_n_s32(4);
+    const int32x4_t v_128  = vdupq_n_s32(128);
+    const int32x4_t v_8192 = vdupq_n_s32(8192);
+
+    /* Vectorized 8-row pass (4 rows per iteration via 4x4 transpose). */
+    for (int half = 0; half < 2; half++) {
+        const s16 *src = in + half * 32;
+        int *dst = work + half * 32;
+        int16x8_t vr0 = vld1q_s16(src + 0);
+        int16x8_t vr1 = vld1q_s16(src + 8);
+        int16x8_t vr2 = vld1q_s16(src + 16);
+        int16x8_t vr3 = vld1q_s16(src + 24);
+
+        int32x4_t c0 = vmovl_s16(vget_low_s16(vr0));
+        int32x4_t c1 = vmovl_s16(vget_low_s16(vr1));
+        int32x4_t c2 = vmovl_s16(vget_low_s16(vr2));
+        int32x4_t c3 = vmovl_s16(vget_low_s16(vr3));
+        transpose_4x4_s32(&c0, &c1, &c2, &c3);
+
+        int32x4_t c4 = vmovl_s16(vget_high_s16(vr0));
+        int32x4_t c5 = vmovl_s16(vget_high_s16(vr1));
+        int32x4_t c6 = vmovl_s16(vget_high_s16(vr2));
+        int32x4_t c7 = vmovl_s16(vget_high_s16(vr3));
+        transpose_4x4_s32(&c4, &c5, &c6, &c7);
+
+        int32x4_t x0 = vaddq_s32(vshlq_n_s32(c0, 11), v_128);
+        int32x4_t x1 = vshlq_n_s32(c4, 11);
+        int32x4_t x2 = c6;
+        int32x4_t x3 = c2;
+        int32x4_t x4 = c1;
+        int32x4_t x5 = c7;
+        int32x4_t x6 = c5;
+        int32x4_t x7 = c3;
+        int32x4_t x8, t;
+
+        x8 = vmulq_n_s32(vaddq_s32(x4, x5), W7);
+        x4 = vaddq_s32(x8, vmulq_n_s32(x4, W1 - W7));
+        x5 = vsubq_s32(x8, vmulq_n_s32(x5, W1 + W7));
+
+        x8 = vmulq_n_s32(vaddq_s32(x6, x7), W3);
+        x6 = vsubq_s32(x8, vmulq_n_s32(x6, W3 - W5));
+        x7 = vsubq_s32(x8, vmulq_n_s32(x7, W3 + W5));
+
+        x8 = vaddq_s32(x0, x1);
+        x0 = vsubq_s32(x0, x1);
+
+        x1 = vmulq_n_s32(vaddq_s32(x3, x2), W6);
+        x2 = vsubq_s32(x1, vmulq_n_s32(x2, W2 + W6));
+        x3 = vaddq_s32(x1, vmulq_n_s32(x3, W2 - W6));
+
+        x1 = vaddq_s32(x4, x6);
+        x4 = vsubq_s32(x4, x6);
+        x6 = vaddq_s32(x5, x7);
+        x5 = vsubq_s32(x5, x7);
+        x7 = vaddq_s32(x8, x3);
+        x8 = vsubq_s32(x8, x3);
+        x3 = vaddq_s32(x0, x2);
+        x0 = vsubq_s32(x0, x2);
+
+        t  = vaddq_s32(x4, x5);
+        x4 = vshrq_n_s32(vaddq_s32(vmulq_n_s32(vsubq_s32(x4, x5), 181), v_128), 8);
+        x2 = vshrq_n_s32(vaddq_s32(vmulq_n_s32(t, 181), v_128), 8);
+
+        int32x4_t o0 = vshrq_n_s32(vaddq_s32(x7, x1), 8);
+        int32x4_t o1 = vshrq_n_s32(vaddq_s32(x3, x2), 8);
+        int32x4_t o2 = vshrq_n_s32(vaddq_s32(x0, x4), 8);
+        int32x4_t o3 = vshrq_n_s32(vaddq_s32(x8, x6), 8);
+        int32x4_t o4 = vshrq_n_s32(vsubq_s32(x8, x6), 8);
+        int32x4_t o5 = vshrq_n_s32(vsubq_s32(x0, x4), 8);
+        int32x4_t o6 = vshrq_n_s32(vsubq_s32(x3, x2), 8);
+        int32x4_t o7 = vshrq_n_s32(vsubq_s32(x7, x1), 8);
+
+        transpose_4x4_s32(&o0, &o1, &o2, &o3);
+        vst1q_s32(dst + 0,  o0);
+        vst1q_s32(dst + 8,  o1);
+        vst1q_s32(dst + 16, o2);
+        vst1q_s32(dst + 24, o3);
+
+        transpose_4x4_s32(&o4, &o5, &o6, &o7);
+        vst1q_s32(dst + 4,  o4);
+        vst1q_s32(dst + 12, o5);
+        vst1q_s32(dst + 20, o6);
+        vst1q_s32(dst + 28, o7);
+    }
+
+    for (i = 0; i < 8; i += 4) {
+        int32x4_t x0 = vaddq_s32(vshlq_n_s32(vld1q_s32(work + i), 8), v_8192);
+        int32x4_t x1 = vshlq_n_s32(vld1q_s32(work + 32 + i), 8);
+        int32x4_t x2 = vld1q_s32(work + 48 + i);
+        int32x4_t x3 = vld1q_s32(work + 16 + i);
+        int32x4_t x4 = vld1q_s32(work + 8 + i);
+        int32x4_t x5 = vld1q_s32(work + 56 + i);
+        int32x4_t x6 = vld1q_s32(work + 40 + i);
+        int32x4_t x7 = vld1q_s32(work + 24 + i);
+        int32x4_t x8, t;
+
+        x8 = vaddq_s32(vmulq_n_s32(vaddq_s32(x4, x5), W7), v_4);
+        x4 = vshrq_n_s32(vaddq_s32(x8, vmulq_n_s32(x4, W1 - W7)), 3);
+        x5 = vshrq_n_s32(vsubq_s32(x8, vmulq_n_s32(x5, W1 + W7)), 3);
+
+        x8 = vaddq_s32(vmulq_n_s32(vaddq_s32(x6, x7), W3), v_4);
+        x6 = vshrq_n_s32(vsubq_s32(x8, vmulq_n_s32(x6, W3 - W5)), 3);
+        x7 = vshrq_n_s32(vsubq_s32(x8, vmulq_n_s32(x7, W3 + W5)), 3);
+
+        x8 = vaddq_s32(x0, x1);
+        x0 = vsubq_s32(x0, x1);
+
+        x1 = vaddq_s32(vmulq_n_s32(vaddq_s32(x3, x2), W6), v_4);
+        x2 = vshrq_n_s32(vsubq_s32(x1, vmulq_n_s32(x2, W2 + W6)), 3);
+        x3 = vshrq_n_s32(vaddq_s32(x1, vmulq_n_s32(x3, W2 - W6)), 3);
+
+        x1 = vaddq_s32(x4, x6);
+        x4 = vsubq_s32(x4, x6);
+        x6 = vaddq_s32(x5, x7);
+        x5 = vsubq_s32(x5, x7);
+        x7 = vaddq_s32(x8, x3);
+        x8 = vsubq_s32(x8, x3);
+        x3 = vaddq_s32(x0, x2);
+        x0 = vsubq_s32(x0, x2);
+
+        t  = vaddq_s32(x4, x5);
+        x4 = vshrq_n_s32(vaddq_s32(vmulq_n_s32(vsubq_s32(x4, x5), 181), v_128), 8);
+        x2 = vshrq_n_s32(vaddq_s32(vmulq_n_s32(t, 181), v_128), 8);
+
+        vst1_s16(out + i,      vmovn_s32(vmaxq_s32(vminq_s32(vshrq_n_s32(vaddq_s32(x7, x1), 14), v_hi), v_lo)));
+        vst1_s16(out + 8 + i,  vmovn_s32(vmaxq_s32(vminq_s32(vshrq_n_s32(vaddq_s32(x3, x2), 14), v_hi), v_lo)));
+        vst1_s16(out + 16 + i, vmovn_s32(vmaxq_s32(vminq_s32(vshrq_n_s32(vaddq_s32(x0, x4), 14), v_hi), v_lo)));
+        vst1_s16(out + 24 + i, vmovn_s32(vmaxq_s32(vminq_s32(vshrq_n_s32(vaddq_s32(x8, x6), 14), v_hi), v_lo)));
+        vst1_s16(out + 32 + i, vmovn_s32(vmaxq_s32(vminq_s32(vshrq_n_s32(vsubq_s32(x8, x6), 14), v_hi), v_lo)));
+        vst1_s16(out + 40 + i, vmovn_s32(vmaxq_s32(vminq_s32(vshrq_n_s32(vsubq_s32(x0, x4), 14), v_hi), v_lo)));
+        vst1_s16(out + 48 + i, vmovn_s32(vmaxq_s32(vminq_s32(vshrq_n_s32(vsubq_s32(x3, x2), 14), v_hi), v_lo)));
+        vst1_s16(out + 56 + i, vmovn_s32(vmaxq_s32(vminq_s32(vshrq_n_s32(vsubq_s32(x7, x1), 14), v_hi), v_lo)));
+    }
+}
+#endif
+
+static void idct_8x8(const s16 *in, s16 *out, int lo, int hi) {
+#if IPU_HAS_NEON
+    if (ipu_neon_ok) { idct_8x8_neon(in, out, lo, hi); return; }
+#endif
+    idct_8x8_scalar(in, out, lo, hi);
+}
+
 #define IPU_CTRL_RW  0x07FF0000u
 
 #define CTRL_IDP(c)  (((c) >> 16) & 3u)
@@ -486,7 +735,7 @@ static int decode_block(s16 *out, int cc, int intra, u32 qsc) {
     const u8 *scan = CTRL_AS(ipu_ctrl) ? scan_alt : scan_zigzag;
     const u8 *w = intra ? iq_intra_raster : iq_noni_raster;
     u32 qs = quant_scale(qsc);
-    int n = 0, sum = 0, i;
+    int n = 0, sum = 0, has_ac = 0;
     int use15 = intra && CTRL_IVF(ipu_ctrl);
     const s16 *lut = use15 ? dct_lut15 : dct_lut14;
     const u8  *llen = use15 ? dct_len15 : dct_len14;
@@ -516,6 +765,7 @@ static int decode_block(s16 *out, int cc, int intra, u32 qsc) {
                 if (f > 2047) f = 2047;
                 if (f < -2048) f = -2048;
                 coef[p] = (s16)f;
+                if (p && f) has_ac = 1;
                 sum += f;
             }
             n = 1;
@@ -557,13 +807,34 @@ static int decode_block(s16 *out, int cc, int intra, u32 qsc) {
         if (f > 2047) f = 2047;
         if (f < -2048) f = -2048;
         coef[p] = (s16)f;
+        if (p && f) has_ac = 1;
         sum += f;
         n++;
     }
 
-    if (!CTRL_MP1(ipu_ctrl) && !(sum & 1)) coef[63] ^= 1;
+    if (!CTRL_MP1(ipu_ctrl) && !(sum & 1)) {
+        coef[63] ^= 1;
+        if (coef[63]) has_ac = 1;
+    }
 
-    idct_8x8(coef, out, intra ? 0 : -256, intra ? 255 : 255);
+    {
+        int lo = intra ? 0 : -256;
+        int hi = 255;
+        if (!has_ac) {
+            int dc = (coef[0] + 4) >> 3;
+            if (dc < lo) dc = lo;
+            if (dc > hi) dc = hi;
+#if IPU_HAS_NEON
+            int16x8_t vd = vdupq_n_s16((s16)dc);
+            for (int i = 0; i < 64; i += 8) vst1q_s16(out + i, vd);
+#else
+            s16 d = (s16)dc;
+            for (int i = 0; i < 64; i++) out[i] = d;
+#endif
+            return 1;
+        }
+        idct_8x8(coef, out, lo, hi);
+    }
     return 1;
 }
 
@@ -581,12 +852,21 @@ static int decode_macroblock(s16 *y, s16 *cb, s16 *cr, int intra, u32 cbp,
                              u32 qsc, int field) {
     s16 blk[64];
     int b;
-    memset(y, 0, 256 * sizeof(s16));
-    memset(cb, 0, 64 * sizeof(s16));
-    memset(cr, 0, 64 * sizeof(s16));
     for (b = 0; b < 6; b++) {
         int coded = (cbp >> (5 - b)) & 1u;
-        if (!coded) continue;
+        if (!coded) {
+            if (b < 4) {
+                int x = (b & 1) * 8;
+                int line0 = (b >> 1);
+                for (int r = 0; r < 8; r++) {
+                    int line = field ? (r * 2 + line0) : (line0 * 8 + r);
+                    memset(y + line * 16 + x, 0, 8 * sizeof(s16));
+                }
+            } else {
+                memset(b == 4 ? cb : cr, 0, 64 * sizeof(s16));
+            }
+            continue;
+        }
         if (!decode_block(blk, b < 4 ? 0 : (b == 4 ? 1 : 2), intra, qsc))
             return 0;
         if (b < 4) put_luma(y, blk, b, field);
@@ -662,15 +942,162 @@ static u32 vq_index(u16 c) {
     return (u32)best;
 }
 
+#if IPU_HAS_NEON
+static void csc_mb_rgba32_neon(const s16 *y, const s16 *cb, const s16 *cr,
+                               u32 *rgb, int sgn) {
+    const int32x4_t v_0   = vdupq_n_s32(0);
+    const int32x4_t v_1   = vdupq_n_s32(1);
+    const int32x4_t v_16  = vdupq_n_s32(16);
+    const int32x4_t v_128 = vdupq_n_s32(128);
+    const int32x4_t v_255 = vdupq_n_s32(255);
+    const int32x4_t v_th0 = vdupq_n_s32((int)ipu_th0);
+    const int32x4_t v_th1 = vdupq_n_s32((int)ipu_th1);
+    const uint32x4_t v_a0  = vdupq_n_u32(0x00000000u);
+    const uint32x4_t v_a40 = vdupq_n_u32(0x40000000u);
+    const uint32x4_t v_a80 = vdupq_n_u32(0x80000000u);
+    const uint32x4_t v_x80 = vdupq_n_u32(sgn ? 0x80u : 0x00u);
+
+    for (int cy = 0; cy < 8; cy++) {
+        for (int cx = 0; cx < 8; cx += 4) {
+            int32x4_t cb1 = vsubq_s32(vmovl_s16(vld1_s16(cb + cy * 8 + cx)), v_128);
+            int32x4_t cr1 = vsubq_s32(vmovl_s16(vld1_s16(cr + cy * 8 + cx)), v_128);
+
+            int32x4_t cr4 = vshrq_n_s32(vmulq_n_s32(cr1, 0x0cc), 6);
+            int32x4_t cr5 = vshrq_n_s32(vmulq_n_s32(cr1, 0x068), 6);
+            int32x4_t cb4 = vshrq_n_s32(vmulq_n_s32(cb1, 0x032), 6);
+            int32x4_t cb5 = vshrq_n_s32(vmulq_n_s32(cb1, 0x102), 6);
+
+            int32x4x2_t cr4z = vzipq_s32(cr4, cr4);
+            int32x4x2_t cr5z = vzipq_s32(cr5, cr5);
+            int32x4x2_t cb4z = vzipq_s32(cb4, cb4);
+            int32x4x2_t cb5z = vzipq_s32(cb5, cb5);
+
+            for (int dy = 0; dy < 2; dy++) {
+                int ry = cy * 2 + dy;
+                const s16 *yr = y + ry * 16 + cx * 2;
+                u32 *orow = rgb + ry * 16 + cx * 2;
+                for (int hx = 0; hx < 2; hx++) {
+                    int32x4_t yv = vmovl_s16(vld1_s16(yr + hx * 4));
+                    int32x4_t y3 = vshrq_n_s32(vmulq_n_s32(vsubq_s32(yv, v_16), 0x095), 6);
+
+                    int32x4_t r = vshrq_n_s32(vaddq_s32(vaddq_s32(y3, cr4z.val[hx]), v_1), 1);
+                    int32x4_t g = vshrq_n_s32(vaddq_s32(vsubq_s32(vsubq_s32(y3, cb4z.val[hx]), cr5z.val[hx]), v_1), 1);
+                    int32x4_t b = vshrq_n_s32(vaddq_s32(vaddq_s32(y3, cb5z.val[hx]), v_1), 1);
+
+                    r = vmaxq_s32(vminq_s32(r, v_255), v_0);
+                    g = vmaxq_s32(vminq_s32(g, v_255), v_0);
+                    b = vmaxq_s32(vminq_s32(b, v_255), v_0);
+
+                    uint32x4_t lt0 = vandq_u32(vandq_u32(vcltq_s32(r, v_th0), vcltq_s32(g, v_th0)), vcltq_s32(b, v_th0));
+                    uint32x4_t lt1 = vandq_u32(vandq_u32(vcltq_s32(r, v_th1), vcltq_s32(g, v_th1)), vcltq_s32(b, v_th1));
+
+                    uint32x4_t ru = vbicq_u32(vreinterpretq_u32_s32(r), lt0);
+                    uint32x4_t gu = vbicq_u32(vreinterpretq_u32_s32(g), lt0);
+                    uint32x4_t bu = vbicq_u32(vreinterpretq_u32_s32(b), lt0);
+                    uint32x4_t au = vbslq_u32(lt0, v_a0, vbslq_u32(lt1, v_a40, v_a80));
+
+                    if (sgn) {
+                        ru = veorq_u32(ru, v_x80);
+                        gu = veorq_u32(gu, v_x80);
+                        bu = veorq_u32(bu, v_x80);
+                    }
+
+                    uint32x4_t px = vorrq_u32(
+                        vorrq_u32(ru, vshlq_n_u32(gu, 8)),
+                        vorrq_u32(vshlq_n_u32(bu, 16), au));
+                    vst1q_u32(orow + hx * 4, px);
+                }
+            }
+        }
+    }
+}
+static void csc_mb_u8_rgba32_neon(const u8 *src, u32 *rgb) {
+    const u8 *y8  = src;
+    const u8 *cb8 = src + 256u;
+    const u8 *cr8 = src + 320u;
+    const int32x4_t v_0   = vdupq_n_s32(0);
+    const int32x4_t v_1   = vdupq_n_s32(1);
+    const int32x4_t v_16  = vdupq_n_s32(16);
+    const int32x4_t v_128 = vdupq_n_s32(128);
+    const int32x4_t v_255 = vdupq_n_s32(255);
+    const int32x4_t v_th0 = vdupq_n_s32((int)ipu_th0);
+    const int32x4_t v_th1 = vdupq_n_s32((int)ipu_th1);
+    const uint32x4_t v_a0  = vdupq_n_u32(0x00000000u);
+    const uint32x4_t v_a40 = vdupq_n_u32(0x40000000u);
+    const uint32x4_t v_a80 = vdupq_n_u32(0x80000000u);
+
+    for (int cy = 0; cy < 8; cy++) {
+        uint16x8_t cb16 = vmovl_u8(vld1_u8(cb8 + cy * 8));
+        uint16x8_t cr16 = vmovl_u8(vld1_u8(cr8 + cy * 8));
+
+        for (int half = 0; half < 2; half++) {
+            int32x4_t cb1 = vsubq_s32(vreinterpretq_s32_u32(
+                half ? vmovl_u16(vget_high_u16(cb16)) : vmovl_u16(vget_low_u16(cb16))), v_128);
+            int32x4_t cr1 = vsubq_s32(vreinterpretq_s32_u32(
+                half ? vmovl_u16(vget_high_u16(cr16)) : vmovl_u16(vget_low_u16(cr16))), v_128);
+
+            int32x4_t cr4 = vshrq_n_s32(vmulq_n_s32(cr1, 0x0cc), 6);
+            int32x4_t cr5 = vshrq_n_s32(vmulq_n_s32(cr1, 0x068), 6);
+            int32x4_t cb4 = vshrq_n_s32(vmulq_n_s32(cb1, 0x032), 6);
+            int32x4_t cb5 = vshrq_n_s32(vmulq_n_s32(cb1, 0x102), 6);
+
+            int32x4x2_t cr4z = vzipq_s32(cr4, cr4);
+            int32x4x2_t cr5z = vzipq_s32(cr5, cr5);
+            int32x4x2_t cb4z = vzipq_s32(cb4, cb4);
+            int32x4x2_t cb5z = vzipq_s32(cb5, cb5);
+
+            for (int dy = 0; dy < 2; dy++) {
+                int ry = cy * 2 + dy;
+                uint16x8_t y16 = vmovl_u8(vld1_u8(y8 + ry * 16 + half * 8));
+                u32 *orow = rgb + ry * 16 + half * 8;
+                for (int hx = 0; hx < 2; hx++) {
+                    int32x4_t yv = vreinterpretq_s32_u32(
+                        hx ? vmovl_u16(vget_high_u16(y16)) : vmovl_u16(vget_low_u16(y16)));
+                    int32x4_t y3 = vshrq_n_s32(vmulq_n_s32(vsubq_s32(yv, v_16), 0x095), 6);
+
+                    int32x4_t r = vshrq_n_s32(vaddq_s32(vaddq_s32(y3, cr4z.val[hx]), v_1), 1);
+                    int32x4_t g = vshrq_n_s32(vaddq_s32(vsubq_s32(vsubq_s32(y3, cb4z.val[hx]), cr5z.val[hx]), v_1), 1);
+                    int32x4_t b = vshrq_n_s32(vaddq_s32(vaddq_s32(y3, cb5z.val[hx]), v_1), 1);
+
+                    r = vmaxq_s32(vminq_s32(r, v_255), v_0);
+                    g = vmaxq_s32(vminq_s32(g, v_255), v_0);
+                    b = vmaxq_s32(vminq_s32(b, v_255), v_0);
+
+                    uint32x4_t lt0 = vandq_u32(vandq_u32(vcltq_s32(r, v_th0), vcltq_s32(g, v_th0)), vcltq_s32(b, v_th0));
+                    uint32x4_t lt1 = vandq_u32(vandq_u32(vcltq_s32(r, v_th1), vcltq_s32(g, v_th1)), vcltq_s32(b, v_th1));
+
+                    uint32x4_t ru = vbicq_u32(vreinterpretq_u32_s32(r), lt0);
+                    uint32x4_t gu = vbicq_u32(vreinterpretq_u32_s32(g), lt0);
+                    uint32x4_t bu = vbicq_u32(vreinterpretq_u32_s32(b), lt0);
+                    uint32x4_t au = vbslq_u32(lt0, v_a0, vbslq_u32(lt1, v_a40, v_a80));
+
+                    uint32x4_t px = vorrq_u32(
+                        vorrq_u32(ru, vshlq_n_u32(gu, 8)),
+                        vorrq_u32(vshlq_n_u32(bu, 16), au));
+                    vst1q_u32(orow + hx * 4, px);
+                }
+            }
+        }
+    }
+}
+#endif
+
 static void emit_rgb(const s16 *y, const s16 *cb, const s16 *cr,
                      int ofm, int dte, int sgn) {
     u32 rgb[256];
     int j, i;
-    for (j = 0; j < 16; j++)
-        for (i = 0; i < 16; i++) {
-            int c = (j >> 1) * 8 + (i >> 1);
-            rgb[j * 16 + i] = csc_pixel(y[j * 16 + i], cb[c], cr[c], sgn);
-        }
+#if IPU_HAS_NEON
+    if (ipu_neon_ok) {
+        csc_mb_rgba32_neon(y, cb, cr, rgb, sgn);
+    } else
+#endif
+    {
+        for (j = 0; j < 16; j++)
+            for (i = 0; i < 16; i++) {
+                int c = (j >> 1) * 8 + (i >> 1);
+                rgb[j * 16 + i] = csc_pixel(y[j * 16 + i], cb[c], cr[c], sgn);
+            }
+    }
     if (!ofm) {
         out_push(rgb, sizeof rgb);
     } else {
@@ -829,13 +1256,22 @@ static void cmd_csc(u32 opt) {
     out_reset();
     if ((in_bit & 7u) == 0 && (in_bit >> 3) + mbc * 384u <= in_len) {
         const u8 *src = in_buf + (in_bit >> 3);
-        for (m = 0; m < mbc; m++, src += 384u) {
-            s16 y[256], cb[64], cr[64];
-            int i;
-            for (i = 0; i < 256; i++) y[i] = (s16)src[i];
-            for (i = 0; i < 64; i++)  cb[i] = (s16)src[256u + i];
-            for (i = 0; i < 64; i++)  cr[i] = (s16)src[320u + i];
-            emit_rgb(y, cb, cr, ofm, dte, 0);
+#if IPU_HAS_NEON
+        if (!ofm && ipu_neon_ok && mbc > 0u) {
+            u32 *dst = (u32 *)out_reserve_write(mbc * 1024u);
+            for (m = 0; m < mbc; m++, src += 384u, dst += 256u)
+                csc_mb_u8_rgba32_neon(src, dst);
+        } else
+#endif
+        {
+            for (m = 0; m < mbc; m++, src += 384u) {
+                s16 y[256], cb[64], cr[64];
+                int i;
+                for (i = 0; i < 256; i++) y[i] = (s16)src[i];
+                for (i = 0; i < 64; i++)  cb[i] = (s16)src[256u + i];
+                for (i = 0; i < 64; i++)  cr[i] = (s16)src[320u + i];
+                emit_rgb(y, cb, cr, ofm, dte, 0);
+            }
         }
         in_bit += (u64)mbc * 384u * 8u;
     } else {
@@ -967,12 +1403,31 @@ static void cmd_log_report(void) {
 }
 
 static void ipu_command(u32 cmd) {
+    u32 code = cmd >> 28;
+    u32 opt = cmd & 0x0FFFFFFFu;
+    /* Fast path for non-producing FDEC/VDEC when sufficient bits are buffered. */
+    if ((code == IPU_FDEC || code == IPU_VDEC) && !ipu_pending && tables_ready) {
+        u32 fb = opt & 0x3Fu;
+        if (bit_avail() < fb + 32u) {
+            ps2_dmac_ipu_pull();
+            __atomic_fetch_add(&stat_pull, 1ull, __ATOMIC_RELAXED);
+        }
+        if (bit_avail() >= fb + 32u) {
+            ipu_starved = 0;
+            ipu_need_qw = 0;
+            ipu_scd = ipu_ecd = 0;
+            stat_cmd[code]++;
+            if (code == IPU_FDEC) cmd_fdec(fb);
+            else cmd_vdec((opt >> 26) & 3u, fb);
+            return;
+        }
+    }
     cmd_log_push(cmd);
     ipu_pending = 0;
     ipu_in_command = 1;
     for (;;) {
         u32 before;
-        snap_save(&cmd_snap);
+        snap_save(&cmd_snap, code);
         ipu_starved = 0;
         ipu_need_qw = 0;
         ipu_cmd_active = 1;
@@ -1000,6 +1455,7 @@ static void ipu_command(u32 cmd) {
         ipu_pending = 1;
         before = in_len;
         ps2_dmac_ipu_pull();
+        __atomic_fetch_add(&stat_pull, 1ull, __ATOMIC_RELAXED);
         if (in_len == before) {
             if (!ipu_said_eos) {
                 u32 chcr, madr, qwc, tadr;
@@ -1018,11 +1474,12 @@ static void ipu_command(u32 cmd) {
             }
             break;
         }
+        __atomic_fetch_add(&stat_retry, 1ull, __ATOMIC_RELAXED);
     }
     ipu_in_command = 0;
     ipu_pending_cmd = cmd;
     ipu_pending = 1;
-    stat_starve++;
+    __atomic_fetch_add(&stat_starve, 1ull, __ATOMIC_RELAXED);
     if (stat_starve == 1) {
         static const char *nm[10] = { "BCLR", "IDEC", "BDEC", "VDEC", "FDEC",
                                       "SETIQ", "SETVQ", "CSC", "PACK",
@@ -1049,6 +1506,112 @@ void ps2_ipu_init(void) {
     int i;
     idct_init();
     tables_init();
+#if IPU_HAS_NEON
+    {
+        static int neon_tested;
+        if (!neon_tested) {
+            int fail = 0;
+            s16 blk[64], ref[64], got[64];
+            neon_tested = 1;
+            /* 1. DC-only */
+            memset(blk, 0, sizeof blk);
+            blk[0] = 1024;
+            idct_8x8_scalar(blk, ref, 0, 255);
+            idct_8x8_neon(blk, got, 0, 255);
+            if (memcmp(ref, got, sizeof ref) != 0) fail |= 1;
+            /* 2. Sparse */
+            memset(blk, 0, sizeof blk);
+            blk[0] = 512; blk[1] = -300; blk[8] = 215; blk[19] = -140; blk[63] = 1;
+            idct_8x8_scalar(blk, ref, -256, 255);
+            idct_8x8_neon(blk, got, -256, 255);
+            if (memcmp(ref, got, sizeof ref) != 0) fail |= 2;
+            /* 3. Dense */
+            for (i = 0; i < 64; i++) blk[i] = (s16)((i * 73 - 1000) % 511 - 255);
+            idct_8x8_scalar(blk, ref, 0, 255);
+            idct_8x8_neon(blk, got, 0, 255);
+            if (memcmp(ref, got, sizeof ref) != 0) fail |= 4;
+            /* 4. Extreme [-2048, 2047] */
+            for (i = 0; i < 64; i++) blk[i] = (s16)((i & 1) ? -2048 : 2047);
+            idct_8x8_scalar(blk, ref, -256, 255);
+            idct_8x8_neon(blk, got, -256, 255);
+            if (memcmp(ref, got, sizeof ref) != 0) fail |= 8;
+            /* 5. CSC edge values (sgn=0/1, th0=16, th1=64) */
+            {
+                static const s16 k_y[5] = { 0, 16, 128, 235, 255 };
+                static const s16 k_c[3] = { 0, 128, 255 };
+                s16 ym[256], cbm[64], crm[64];
+                u32 rgb_ref[256], rgb_got[256];
+                u32 saved_th0 = ipu_th0, saved_th1 = ipu_th1;
+                ipu_th0 = 16; ipu_th1 = 64;
+                for (i = 0; i < 256; i++) ym[i] = k_y[i % 5];
+                for (i = 0; i < 64; i++) { cbm[i] = k_c[i % 3]; crm[i] = k_c[(i / 3) % 3]; }
+                for (int sgn = 0; sgn <= 1; sgn++) {
+                    for (int j = 0; j < 16; j++)
+                        for (i = 0; i < 16; i++) {
+                            int c = (j >> 1) * 8 + (i >> 1);
+                            rgb_ref[j * 16 + i] = csc_pixel(ym[j * 16 + i], cbm[c], crm[c], sgn);
+                        }
+                    csc_mb_rgba32_neon(ym, cbm, crm, rgb_got, sgn);
+                    if (memcmp(rgb_ref, rgb_got, sizeof rgb_ref) != 0) fail |= (16 << sgn);
+                }
+                ipu_th0 = saved_th0; ipu_th1 = saved_th1;
+            }
+            /* 6. Direct u8 -> RGBA32 CSC edge values */
+            {
+                static const u8 k_yu[5] = { 0, 16, 128, 235, 255 };
+                static const u8 k_cu[3] = { 0, 128, 255 };
+                u8 mb_u8[384];
+                u32 rgb_ref[256], rgb_got[256];
+                u32 saved_th0 = ipu_th0, saved_th1 = ipu_th1;
+                ipu_th0 = 16; ipu_th1 = 64;
+                for (i = 0; i < 256; i++) mb_u8[i] = k_yu[i % 5];
+                for (i = 0; i < 64; i++) {
+                    mb_u8[256 + i] = k_cu[i % 3];
+                    mb_u8[320 + i] = k_cu[(i / 3) % 3];
+                }
+                for (int j = 0; j < 16; j++)
+                    for (i = 0; i < 16; i++) {
+                        int c = (j >> 1) * 8 + (i >> 1);
+                        rgb_ref[j * 16 + i] = csc_pixel(mb_u8[j * 16 + i],
+                                                        mb_u8[256 + c],
+                                                        mb_u8[320 + c], 0);
+                    }
+                csc_mb_u8_rgba32_neon(mb_u8, rgb_got);
+                if (memcmp(rgb_ref, rgb_got, sizeof rgb_ref) != 0) fail |= 64;
+                ipu_th0 = saved_th0; ipu_th1 = saved_th1;
+            }
+            /* 7. VLC LUT matches linear prefix search */
+            {
+                const vlc_tab *check[5] = { &t_cbp, &t_mbai, &t_motion, &t_dc_lum, &t_dc_chr };
+                for (int ti = 0; ti < 5; ti++) {
+                    const vlc_tab *t = check[ti];
+                    u32 sz = 1u << t->maxlen;
+                    for (u32 w = 0; w < sz; w++) {
+                        u8 exp_len = 0;
+                        s16 exp_val = 0;
+                        for (unsigned ei = 0; ei < t->n; ei++) {
+                            if ((w >> (t->maxlen - t->e[ei].len)) == t->e[ei].code) {
+                                exp_len = t->e[ei].len;
+                                exp_val = t->e[ei].a;
+                                break;
+                            }
+                        }
+                        if (t->lut_len[w] != exp_len || (exp_len && t->lut_val[w] != exp_val)) {
+                            fail |= 128;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (fail) {
+                ipu_neon_ok = 0;
+                ps2_log("ipu: neon selftest FAILED (mask=0x%x), falling back to scalar", fail);
+            } else {
+                ps2_log("ipu: neon selftest PASSED");
+            }
+        }
+    }
+#endif
     in_len = 0; in_bit = 0;
     out_reset();
     ipu_ctrl = 0; ipu_data = 0; ipu_cbp = 0;
@@ -1059,7 +1622,7 @@ void ps2_ipu_init(void) {
     memset(vq_clut, 0, sizeof vq_clut);
     memset(stat_cmd, 0, sizeof stat_cmd);
     stat_mb = stat_err = 0;
-    stat_starve = stat_resume = 0;
+    stat_starve = stat_resume = stat_retry = stat_pull = 0;
     ipu_pending = 0; ipu_pending_cmd = 0;
     ipu_starved = 0; ipu_cmd_active = 0;
 }
@@ -1079,9 +1642,28 @@ static u32 ipu_bp_reg(void) {
     return (u32)(in_bit & 0x7Full) | (ifc << 8) | (fp << 16);
 }
 
+void ps2_ipu_perf_reset(void) {
+    __atomic_store_n(&stat_starve, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&stat_retry, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&stat_pull, 0ull, __ATOMIC_RELAXED);
+}
+
+void ps2_ipu_perf_snapshot(u64 *starves, u64 *retries, u64 *pulls) {
+    if (starves) *starves = __atomic_load_n(&stat_starve, __ATOMIC_RELAXED);
+    if (retries) *retries = __atomic_load_n(&stat_retry, __ATOMIC_RELAXED);
+    if (pulls)   *pulls   = __atomic_load_n(&stat_pull, __ATOMIC_RELAXED);
+}
+
+u64 ps2_ipu_starve_count(void) {
+    return __atomic_load_n(&stat_starve, __ATOMIC_RELAXED);
+}
+
 static u32 ipu_ctrl_reg(void) {
-    u32 ifc = (ipu_bp_reg() >> 8) & 0xFu;
-    u32 ofc = (out_len - out_pos) / 16u;
+    u32 qw = (u32)(in_bit >> 7);
+    u32 have = in_len >> 4;
+    u32 held = have > qw ? have - qw : 0u;
+    u32 ifc = held > 15u ? 15u : held;
+    u32 ofc = (out_len - out_pos) >> 4;
     if (ofc > 15u) ofc = 15u;
     return ifc | (ofc << 4) | ((ipu_cbp & 0x3Fu) << 8)
          | ((u32)ipu_ecd << 14) | ((u32)ipu_scd << 15)
@@ -1100,6 +1682,16 @@ u32 ps2_ipu_read32(u32 a) {
     case 0x30: return bit_peek(32);
     case 0x34: return (ipu_pending || bit_avail() < 32u) ? 0x80000000u : 0u;
     default: return 0;
+    }
+}
+
+u64 ps2_ipu_read64(u32 a) {
+    switch (a & 0x3Cu) {
+    case 0x00: return (u64)ipu_data | (ipu_pending ? (1ull << 63) : 0ull);
+    case 0x10: return (u64)ipu_ctrl_reg();
+    case 0x20: return (u64)ipu_bp_reg();
+    case 0x30: return (u64)bit_peek(32) | ((ipu_pending || bit_avail() < 32u) ? (1ull << 63) : 0ull);
+    default: return (u64)ps2_ipu_read32(a) | ((u64)ps2_ipu_read32(a + 4u) << 32);
     }
 }
 

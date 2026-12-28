@@ -3,10 +3,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "ps2_android.h"
 #include "ps2_runtime.h"
 #include "ps2_capture.h"
 #include "ps2_mc_import.h"
+#include "ps2_perf.h"
 #include "ps2_settings.h"
 #ifdef PS2_ENABLE_CHD
 #include "ps2_chd.h"
@@ -31,9 +35,11 @@ extern void ps2_memcard_flush_all(void);
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/system_properties.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -1627,6 +1633,8 @@ static int64_t g_adpf_target_ns = 13333333LL;
 static _Atomic int64_t g_adpf_last_ns = 0;
 static _Atomic int64_t g_adpf_last_gfxq_ns = 0;
 static _Atomic int64_t g_adpf_last_gfxq_mono_ns = 0;
+static _Atomic int64_t g_adpf_last_ee_ns = 0;
+static _Atomic int64_t g_adpf_last_ee_mono_ns = 0;
 static _Atomic int64_t g_adpf_last_report_mono_ns = 0;
 static APerformanceHintManager *g_adpf_mgr;
 static APerformanceHintSession *g_adpf_session;
@@ -1644,6 +1652,21 @@ static int64_t adpf_mono_ns(void) {
 static void adpf_probe_locked(void) {
     if (g_adpf_probed) return;
     g_adpf_probed = 1;
+    {
+        char soc_mfr[PROP_VALUE_MAX] = { 0 };
+        char hw[PROP_VALUE_MAX] = { 0 };
+        __system_property_get("ro.soc.manufacturer", soc_mfr);
+        __system_property_get("ro.hardware", hw);
+        if (strncasecmp(soc_mfr, "mediatek", 8) == 0
+            || (hw[0] && hw[1]
+                && (hw[0] == 'm' || hw[0] == 'M')
+                && (hw[1] == 't' || hw[1] == 'T'))) {
+            ps2_log("adpf: disabled on MediaTek PowerHAL (%s/%s) to prevent sticky uclamp.max throttling",
+                    soc_mfr, hw);
+            g_adpf_supported = 0;
+            return;
+        }
+    }
     void *lib = NULL;
     adpf_get_manager_fn fn_get_mgr = (adpf_get_manager_fn)dlsym(RTLD_DEFAULT, "APerformanceHint_getManager");
     if (!fn_get_mgr) {
@@ -1667,6 +1690,160 @@ static void adpf_probe_locked(void) {
     g_adpf_supported = 1;
 }
 
+static void adpf_open_session_locked(void) {
+    if (g_adpf_session || !g_adpf_supported || !g_adpf_mgr) return;
+    int32_t list[3];
+    size_t n = 0;
+    for (int i = 0; i < 3; i++) {
+        if (g_adpf_tids[i] > 0) list[n++] = g_adpf_tids[i];
+    }
+    if (n == 0) return;
+    g_adpf_session = g_adpf_create(g_adpf_mgr, list, n, g_adpf_target_ns);
+}
+
+static int g_topo_probed;
+static int g_topo_ok;
+static cpu_set_t g_ee_mask;
+static cpu_set_t g_gfx_mask;
+static unsigned long long g_ee_bits;
+static unsigned long long g_gfx_bits;
+
+static u32 read_cpu_max_freq_khz(int cpu) {
+    char path[128];
+    char buf[64];
+    const char *names[2] = { "cpuinfo_max_freq", "scaling_max_freq" };
+    for (int k = 0; k < 2; k++) {
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/%s", cpu, names[k]);
+        FILE *fp = fopen(path, "r");
+        if (!fp) continue;
+        if (fgets(buf, sizeof buf, fp)) {
+            unsigned long v = strtoul(buf, NULL, 10);
+            fclose(fp);
+            if (v > 0ul) return (u32)v;
+        } else {
+            fclose(fp);
+        }
+    }
+    return 0u;
+}
+
+static void android_probe_cpu_topology_locked(void) {
+    if (g_topo_probed) return;
+    g_topo_probed = 1;
+    g_topo_ok = 0;
+    CPU_ZERO(&g_ee_mask);
+    CPU_ZERO(&g_gfx_mask);
+    g_ee_bits = 0ull;
+    g_gfx_bits = 0ull;
+
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+        ps2_log("perf: sched_getaffinity failed, skipping affinity");
+        return;
+    }
+
+    u32 freqs[64];
+    memset(freqs, 0, sizeof freqs);
+    int allowed_n = 0;
+    u32 min_f = 0xFFFFFFFFu, max_f = 0u;
+    for (int c = 0; c < 64; c++) {
+        if (!CPU_ISSET(c, &allowed)) continue;
+        allowed_n++;
+        u32 f = read_cpu_max_freq_khz(c);
+        freqs[c] = f;
+        if (f > 0u) {
+            if (f < min_f) min_f = f;
+            if (f > max_f) max_f = f;
+        }
+    }
+
+    if (allowed_n < 4 || max_f == 0u || max_f <= min_f) {
+        ps2_log("perf: cpu topology homogeneous/unreadable (allowed=%d min=%u max=%u kHz), skipping affinity",
+                allowed_n, min_f == 0xFFFFFFFFu ? 0u : min_f, max_f);
+        return;
+    }
+
+    cpu_set_t prime_set, big_set;
+    CPU_ZERO(&prime_set);
+    CPU_ZERO(&big_set);
+    unsigned long long prime_bits = 0ull, big_bits = 0ull;
+    int little_n = 0, big_n = 0, prime_n = 0;
+    int top_prime = -1;
+    for (int c = 0; c < 64; c++) {
+        if (!CPU_ISSET(c, &allowed) || freqs[c] == 0u) continue;
+        if (freqs[c] == max_f) {
+            CPU_SET(c, &prime_set);
+            prime_bits |= (1ull << c);
+            prime_n++;
+            top_prime = c;
+        } else if (freqs[c] > min_f) {
+            CPU_SET(c, &big_set);
+            big_bits |= (1ull << c);
+            big_n++;
+        } else {
+            little_n++;
+        }
+    }
+
+    ps2_log("perf: cpu topology allowed=%d (little=%d big=%d prime=%d, min=%u max=%u kHz)",
+            allowed_n, little_n, big_n, prime_n, min_f, max_f);
+
+    if (prime_n >= 1 && big_n >= 1) {
+        g_ee_mask = prime_set;
+        g_ee_bits = prime_bits;
+        g_gfx_mask = big_set;
+        g_gfx_bits = big_bits;
+        g_topo_ok = 1;
+    } else if (big_n == 0 && prime_n >= 1 && little_n >= 1) {
+        cpu_set_t other_set;
+        unsigned long long other_bits = 0ull;
+        CPU_ZERO(&other_set);
+        for (int c = 0; c < 64; c++) {
+            if (!CPU_ISSET(c, &allowed) || freqs[c] == 0u || freqs[c] == max_f) continue;
+            CPU_SET(c, &other_set);
+            other_bits |= (1ull << c);
+        }
+        g_ee_mask = prime_set;
+        g_ee_bits = prime_bits;
+        g_gfx_mask = other_set;
+        g_gfx_bits = other_bits;
+        g_topo_ok = 1;
+    } else if (big_n == 0 && prime_n >= 2 && top_prime >= 0) {
+        CPU_SET(top_prime, &g_ee_mask);
+        g_ee_bits = (1ull << top_prime);
+        g_gfx_mask = prime_set;
+        CPU_CLR(top_prime, &g_gfx_mask);
+        g_gfx_bits = prime_bits & ~(1ull << top_prime);
+        g_topo_ok = 1;
+    }
+}
+
+static void android_pin_perf_thread_locked(int slot, int32_t tid) {
+    android_probe_cpu_topology_locked();
+    if (!g_topo_ok) return;
+    const cpu_set_t *mask = NULL;
+    unsigned long long bits = 0ull;
+    const char *name = "unknown";
+    if (slot == PS2_ADPF_THREAD_EE) {
+        mask = &g_ee_mask;
+        bits = g_ee_bits;
+        name = "ee";
+    } else if (slot == PS2_ADPF_THREAD_GFXQ) {
+        mask = &g_gfx_mask;
+        bits = g_gfx_bits;
+        name = "gfxq";
+    } else if (slot == PS2_ADPF_THREAD_RENDER) {
+        mask = &g_gfx_mask;
+        bits = g_gfx_bits;
+        name = "render";
+    }
+    if (!mask || bits == 0ull) return;
+    int rc = sched_setaffinity(0, sizeof(*mask), mask);
+    ps2_log("perf: pinned %s (tid=%d) -> mask=0x%llx (rc=%d)",
+            name, (int)tid, bits, rc);
+}
+
 void ps2_android_adpf_register_tid(int slot) {
     if (slot < 0 || slot > 2) return;
     int32_t tid = (int32_t)syscall(SYS_gettid);
@@ -1679,6 +1856,7 @@ void ps2_android_adpf_register_tid(int slot) {
         return;
     }
     g_adpf_tids[slot] = tid;
+    android_pin_perf_thread_locked(slot, tid);
     if (!g_adpf_supported || !g_adpf_mgr) {
         pthread_mutex_unlock(&g_adpf_lock);
         return;
@@ -1726,6 +1904,10 @@ void ps2_android_adpf_report_frame_ns(int64_t actual_ns, int64_t target_ns) {
     int64_t gfxq_ts = atomic_load_explicit(&g_adpf_last_gfxq_mono_ns, memory_order_relaxed);
     if (gfxq_ns > 0 && (now - gfxq_ts) < 500000000LL && gfxq_ns > actual_ns)
         actual_ns = gfxq_ns;
+    int64_t ee_ns = atomic_load_explicit(&g_adpf_last_ee_ns, memory_order_relaxed);
+    int64_t ee_ts = atomic_load_explicit(&g_adpf_last_ee_mono_ns, memory_order_relaxed);
+    if (ee_ns > 0 && (now - ee_ts) < 500000000LL && ee_ns > actual_ns)
+        actual_ns = ee_ns;
     if (actual_ns < 500000LL) actual_ns = 500000LL;
     if (actual_ns > 100000000LL) actual_ns = 100000000LL;
     if (pthread_mutex_trylock(&g_adpf_lock) != 0) return;
@@ -1750,6 +1932,20 @@ void ps2_android_adpf_note_gfxq_ns(int64_t work_ns) {
     }
 }
 
+void ps2_android_adpf_note_ee_ns(int64_t work_ns) {
+    int64_t now = adpf_mono_ns();
+    atomic_store_explicit(&g_adpf_last_ee_ns, work_ns, memory_order_relaxed);
+    atomic_store_explicit(&g_adpf_last_ee_mono_ns, now, memory_order_relaxed);
+    if (atomic_load_explicit(&g_adpf_enabled, memory_order_relaxed) &&
+        !atomic_load_explicit(&g_adpf_paused, memory_order_relaxed)) {
+        int64_t last_rep = atomic_load_explicit(&g_adpf_last_report_mono_ns, memory_order_relaxed);
+        if (now - last_rep >= 18000000LL ||
+            (work_ns >= 18000000LL && now - last_rep >= 14000000LL)) {
+            ps2_android_adpf_report_frame_ns(work_ns, g_adpf_target_ns);
+        }
+    }
+}
+
 void ps2_android_adpf_set_paused(int paused) {
     atomic_store_explicit(&g_adpf_paused, paused ? 1 : 0, memory_order_relaxed);
 }
@@ -1760,6 +1956,7 @@ void ps2_android_adpf_set_enabled(int enabled) {
     pthread_mutex_lock(&g_adpf_lock);
     if (!en) {
         if (g_adpf_session && g_adpf_close) {
+            if (g_adpf_report) g_adpf_report(g_adpf_session, g_adpf_target_ns);
             g_adpf_close(g_adpf_session);
             g_adpf_session = NULL;
             ps2_log("adpf: disabled (session closed)");
@@ -1767,20 +1964,13 @@ void ps2_android_adpf_set_enabled(int enabled) {
     } else {
         adpf_probe_locked();
         if (!g_adpf_session && g_adpf_supported && g_adpf_mgr) {
-            int32_t list[3];
-            size_t n = 0;
-            for (int i = 0; i < 3; i++) {
-                if (g_adpf_tids[i] > 0) list[n++] = g_adpf_tids[i];
-            }
-            if (n > 0) {
-                g_adpf_session = g_adpf_create(g_adpf_mgr, list, n, g_adpf_target_ns);
-                if (g_adpf_session) {
-                    ps2_log("adpf: enabled (%zu threads: r=%d q=%d ee=%d, target=%.2fms)",
-                            n, (int)g_adpf_tids[0], (int)g_adpf_tids[1], (int)g_adpf_tids[2],
-                            (double)g_adpf_target_ns / 1e6);
-                } else {
-                    ps2_log("adpf: enable createSession failed (%zu threads)", n);
-                }
+            adpf_open_session_locked();
+            if (g_adpf_session) {
+                ps2_log("adpf: enabled (r=%d q=%d ee=%d, target=%.2fms)",
+                        (int)g_adpf_tids[0], (int)g_adpf_tids[1], (int)g_adpf_tids[2],
+                        (double)g_adpf_target_ns / 1e6);
+            } else {
+                ps2_log("adpf: enable createSession failed");
             }
         }
     }
@@ -1793,6 +1983,10 @@ int ps2_android_adpf_is_enabled(void) {
 
 int64_t ps2_android_adpf_get_last_gfxq_ns(void) {
     return atomic_load_explicit(&g_adpf_last_gfxq_ns, memory_order_relaxed);
+}
+
+int64_t ps2_android_adpf_get_last_ee_ns(void) {
+    return atomic_load_explicit(&g_adpf_last_ee_ns, memory_order_relaxed);
 }
 
 void ps2_android_adpf_get_status(int *supported, int *active,
@@ -1812,10 +2006,12 @@ void ps2_android_adpf_report_frame_ns(int64_t actual_ns, int64_t target_ns) {
     (void)actual_ns; (void)target_ns;
 }
 void ps2_android_adpf_note_gfxq_ns(int64_t work_ns) { (void)work_ns; }
+void ps2_android_adpf_note_ee_ns(int64_t work_ns) { (void)work_ns; }
 void ps2_android_adpf_set_paused(int paused) { (void)paused; }
 void ps2_android_adpf_set_enabled(int enabled) { (void)enabled; }
 int ps2_android_adpf_is_enabled(void) { return 0; }
 int64_t ps2_android_adpf_get_last_gfxq_ns(void) { return 0; }
+int64_t ps2_android_adpf_get_last_ee_ns(void) { return 0; }
 void ps2_android_adpf_get_status(int *supported, int *active,
                                  int *tid_count, int64_t *last_ns) {
     if (supported) *supported = 0;

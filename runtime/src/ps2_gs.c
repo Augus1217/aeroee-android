@@ -5,6 +5,9 @@
  */
 
 #include "ps2_runtime.h"
+#ifdef __ANDROID__
+#include "ps2_android.h"
+#endif
 extern int ps2_gif_path;
 #include "ps2_vk.h"
 #include "ps2_perf.h"
@@ -1351,18 +1354,49 @@ static u32 fmv_lin_ver = 1u;
 static int fmv_lin_cur = -1;
 static u32 fmv_lin_off;
 
+static u64 g_fmv_perf_frames;
+static u64 g_fmv_perf_drops_gt2;
+static u32 g_fmv_perf_max_gap;
+static u64 g_fmv_perf_last_field;
+static u32 g_fmv_perf_last_ver;
+static u32 g_fmv_drop_logged;
+
+void ps2_gs_fmv_perf_reset(void) {
+    __atomic_store_n(&g_fmv_perf_frames, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_fmv_perf_drops_gt2, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_fmv_perf_max_gap, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_fmv_perf_last_field, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_fmv_perf_last_ver, __atomic_load_n(&fmv_lin_ver, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_fmv_drop_logged, 0u, __ATOMIC_RELAXED);
+}
+
+void ps2_gs_fmv_perf_snapshot(uint64_t *frames, uint64_t *drops_gt2, uint32_t *max_gap) {
+    if (frames) *frames = __atomic_load_n(&g_fmv_perf_frames, __ATOMIC_RELAXED);
+    if (drops_gt2) *drops_gt2 = __atomic_load_n(&g_fmv_perf_drops_gt2, __ATOMIC_RELAXED);
+    if (max_gap) *max_gap = __atomic_load_n(&g_fmv_perf_max_gap, __ATOMIC_RELAXED);
+}
+
 static void fmv_lin_append_ct32(const u8 *src_bytes, u32 npix) {
     fmv_lin_slot *fl = &fmv_lin[fmv_lin_cur];
     if (fmv_lin_off >= fl->cap) return;
     if (npix > (fl->cap - fmv_lin_off) / 4u)
         npix = (fl->cap - fmv_lin_off) / 4u;
-    u32 *dst = (u32 *)(fl->rgba + fmv_lin_off);
-    for (u32 k = 0; k < npix; k++) {
+    u8 *dst = fl->rgba + fmv_lin_off;
+    u32 k = 0u;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    for (; k + 16u <= npix; k += 16u) {
+        uint8x16x4_t px = vld4q_u8(src_bytes + (size_t)k * 4u);
+        px.val[3] = vqaddq_u8(px.val[3], px.val[3]);
+        vst4q_u8(dst + (size_t)k * 4u, px);
+    }
+#endif
+    u32 *dst32 = (u32 *)dst;
+    for (; k < npix; k++) {
         u32 raw;
         memcpy(&raw, src_bytes + (size_t)k * 4u, 4);
         u32 a = raw >> 24;
         a = a >= 128u ? 255u : (a << 1);
-        dst[k] = (raw & 0x00FFFFFFu) | (a << 24);
+        dst32[k] = (raw & 0x00FFFFFFu) | (a << 24);
     }
     fmv_lin_off += npix * 4u;
 }
@@ -1596,8 +1630,9 @@ static void trx_begin(void) {
     }
     gs_stat_trx_fresh++;
     uprec_begin(dbp, raw_dbw, dpsm, sax, say, rrw, rrh);
-    if (trx_dpsm == PSM_CT32 && trx_dbw == 64u && trx_sax == 0u && trx_say == 0u
-        && trx_rrw == 16u && trx_rrh >= 224u && trx_rrh <= 512u && ps2_perf_ipu_active()) {
+    if (trx_dpsm == PSM_CT32 && trx_dbw >= 16u && trx_sax == 0u && trx_say == 0u
+        && trx_rrw >= 16u && trx_rrw <= 64u && trx_rrh >= 224u && trx_rrh <= 512u
+        && ps2_perf_ipu_active()) {
         u32 slot = FMV_LIN_N;
         u32 need = trx_rrw * trx_rrh * 4u;
         for (u32 k = 0; k < FMV_LIN_N; k++) {
@@ -4511,6 +4546,54 @@ int ps2_gs_present_now(void) {
     if (!ps2_vk_enabled()) return !ps2_vk_closed();
     if (!dw || dw > 2048) dw = 640;
     if (!dh || dh > 2048) dh = 448;
+    if (dh > 512u) {
+        static int logged_tall;
+        if (!logged_tall) {
+            logged_tall = 1;
+            ps2_log("gs: tall display %ux%u SMODE2=%016llX PMODE=%016llX DISP1=%016llX DISP2=%016llX",
+                    dw, dh,
+                    (unsigned long long)ps2_gs_priv_read(0x12000020u),
+                    (unsigned long long)ps2_gs_priv_read(0x12000000u),
+                    (unsigned long long)ps2_gs_priv_read(0x12000080u),
+                    (unsigned long long)ps2_gs_priv_read(0x120000A0u));
+        }
+    }
+    if (ps2_perf_ipu_active()) {
+        u32 cur_ver = __atomic_load_n(&fmv_lin_ver, __ATOMIC_RELAXED);
+        u32 prev_ver = __atomic_load_n(&g_fmv_perf_last_ver, __ATOMIC_RELAXED);
+        if (cur_ver != prev_ver) {
+            u64 last_f = __atomic_load_n(&g_fmv_perf_last_field, __ATOMIC_RELAXED);
+            u64 now_f = ps2_gs_frame_count;
+            __atomic_fetch_add(&g_fmv_perf_frames, 1ull, __ATOMIC_RELAXED);
+            if (last_f > 0u && now_f > last_f) {
+                u64 gap = now_f - last_f;
+                if (gap < 60u) {
+                    if (gap > 2u) {
+                        __atomic_fetch_add(&g_fmv_perf_drops_gt2, 1ull, __ATOMIC_RELAXED);
+                        u32 nlog = __atomic_fetch_add(&g_fmv_drop_logged, 1u, __ATOMIC_RELAXED);
+                        if (nlog < 16u) {
+                            double ee_ms = 0.0;
+#ifdef __ANDROID__
+                            ee_ms = (double)ps2_android_adpf_get_last_ee_ns() / 1e6;
+#endif
+                            ps2_log("fmv-drop: field=%llu gap=%llu io_inflight=%d nufile_ago=%lldms ee_ms=%.1f vb_miss=%llu ipu_starves=%llu",
+                                    (unsigned long long)now_f, (unsigned long long)gap,
+                                    ps2_nufile_io_inflight(),
+                                    (long long)ps2_nufile_last_read_ago_ms(),
+                                    ee_ms,
+                                    (unsigned long long)ps2_kernel_vblank_missed(),
+                                    (unsigned long long)ps2_ipu_starve_count());
+                        }
+                    }
+                    u32 prev_gap = __atomic_load_n(&g_fmv_perf_max_gap, __ATOMIC_RELAXED);
+                    if ((u32)gap > prev_gap)
+                        __atomic_store_n(&g_fmv_perf_max_gap, (u32)gap, __ATOMIC_RELAXED);
+                }
+            }
+            __atomic_store_n(&g_fmv_perf_last_field, now_f, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_fmv_perf_last_ver, cur_ver, __ATOMIC_RELAXED);
+        }
+    }
     gs_disp_base = base;
     if (PS2_ENV("PS2_TRACE_DISP")) {
         static u64 last, last2;
@@ -4738,8 +4821,26 @@ void ps2_gs_hwreg_stream(const void *data, u32 qwc) {
                 u32 total = qwc * ppq;
                 u32 idx = 0u;
                 if (total > trx_left) total = trx_left;
-                if (dpsm == PSM_CT32 && fmv_lin_cur >= 0 && total > 0u)
+                if (dpsm == PSM_CT32 && fmv_lin_cur >= 0 && total > 0u) {
                     fmv_lin_append_ct32(src, total);
+                    fmv_lin_slot *fl = &fmv_lin[fmv_lin_cur];
+                    if (fmv_lin_off <= fl->cap && trx_sax == 0u && trx_say == 0u
+                        && trx_rrw == fl->w && trx_rrh == fl->h) {
+                        u32 adv = trx_x + total;
+                        trx_y += adv / rrw;
+                        trx_x = adv % rrw;
+                        trx_left -= total;
+                        gs_stat_trxpix += total;
+                        wrote = 1u;
+                        if (!trx_left) {
+                            gs_dirty_rect(dbp, dbw, dpsm, trx_sax, trx_say, rrw, trx_rrh);
+                            fmv_lin_finish();
+                        }
+                        if (uprec_cur >= 0 && !trx_left) uprec_finish();
+                        PS2_PHASE_END(PS2_PH_TRX);
+                        return;
+                    }
+                }
                 u32 page_y = (trx_y >> trx_g.phsh) * trx_ppr;
                 u32 blk_y = ((trx_y & trx_g.phmask) >> trx_g.bhsh) * trx_g.tabcols;
                 const u16 *off_row = trx_g.off + ((trx_y & trx_g.bhmask) << trx_g.bwsh);

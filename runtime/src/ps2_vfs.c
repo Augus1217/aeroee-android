@@ -9,6 +9,7 @@
 #endif
 #include "ps2_runtime.h"
 #include "ps2_hle.h"
+#include "ps2_nustream.h"
 #include "ps2_vfs.h"
 #ifdef PS2_ENABLE_CHD
 #include "ps2_chd.h"
@@ -1442,6 +1443,8 @@ static void resolve_claims(void) {
 }
 
 void ps2_vfs_close(void) {
+    ps2_nufile_prefetch_invalidate();
+    ps2_nustream_prefetch_invalidate();
     pthread_mutex_lock(&vfs_lock);
 #ifdef PS2_ENABLE_CHD
     if (image_chd) {

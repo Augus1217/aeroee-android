@@ -456,6 +456,7 @@ void ps2_gfxq_shutdown(void) {
 }
 
 int ps2_gfxq_blocks_capture(void) { return ps2_gfxq_on; }
+int ps2_gfxq_is_worker(void) { return q_is_worker; }
 
 void ps2_gfxq_request_sync_for_capture(void) {
     if (ps2_gfxq_on)
