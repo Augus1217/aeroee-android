@@ -14,6 +14,9 @@ import android.content.pm.ApplicationInfo;
 import android.database.Cursor;
 import android.graphics.Insets;
 import android.hardware.display.DisplayManager;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -61,9 +64,26 @@ public class AeroActivity extends SDLActivity {
     private static volatile boolean sLaunchedByRecompLauncher = false;
     private BroadcastReceiver mAgentReceiver;
     private DisplayManager.DisplayListener mDisplayListener;
+    private AudioManager mAudioManager;
+    private AudioFocusRequest mAudioFocusRequest;
+    private boolean mHasAudioFocus = false;
+    private final AudioManager.OnAudioFocusChangeListener mAudioFocusListener = focusChange -> {
+        if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            mHasAudioFocus = false;
+            safeOnAudioFocusPause(true);
+        } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
+            mHasAudioFocus = true;
+            safeOnAudioFocusPause(false);
+        } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
+            mHasAudioFocus = false;
+        }
+    };
 
     private static native void nativeSetSafeInsets(int left, int top, int right, int bottom);
     private static native void nativeSetDisplayRotation(int rotation);
+    private static native void nativeOnLifecyclePause(boolean paused);
+    private static native void nativeOnAudioFocusPause(boolean paused);
+    private static native void nativeOnWindowFocusChanged(boolean hasFocus);
     private static native String nativeAgentCommand(String cmd);
     private static native void nativeOnIsoPicked(int fd, String displayName);
     private static native void nativeOnSavePicked(int fd, String displayName);
@@ -157,6 +177,56 @@ public class AeroActivity extends SDLActivity {
             nativeSetDisplayRotation(rotation);
         } catch (UnsatisfiedLinkError ignored) {
         }
+    }
+
+    private static void safeOnLifecyclePause(boolean paused) {
+        try {
+            nativeOnLifecyclePause(paused);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private static void safeOnAudioFocusPause(boolean paused) {
+        try {
+            nativeOnAudioFocusPause(paused);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private static void safeOnWindowFocusChanged(boolean hasFocus) {
+        try {
+            nativeOnWindowFocusChanged(hasFocus);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void requestGameAudioFocus() {
+        if (mHasAudioFocus) return;
+        if (mAudioManager == null) {
+            mAudioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        }
+        if (mAudioManager == null) return;
+        if (mAudioFocusRequest == null) {
+            AudioAttributes attrs = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_GAME)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build();
+            mAudioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(attrs)
+                .setAcceptsDelayedFocusGain(false)
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener(mAudioFocusListener)
+                .build();
+        }
+        int res = mAudioManager.requestAudioFocus(mAudioFocusRequest);
+        mHasAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
+    }
+
+    private void abandonGameAudioFocus() {
+        if (mAudioManager != null && mAudioFocusRequest != null) {
+            mAudioManager.abandonAudioFocusRequest(mAudioFocusRequest);
+        }
+        mHasAudioFocus = false;
     }
 
     @SuppressWarnings("deprecation")
@@ -282,6 +352,7 @@ public class AeroActivity extends SDLActivity {
         installInsetsListener();
         registerDisplayListener();
         updateDisplayRotation();
+        requestGameAudioFocus();
         registerAgentReceiver();
         applyImmersiveMode();
         dispatchIntentCommand(getIntent(), 350);
@@ -296,13 +367,27 @@ public class AeroActivity extends SDLActivity {
     }
 
     @Override
+    protected void onPause() {
+        super.onPause();
+        if (!isInMultiWindowMode()) {
+            safeOnLifecyclePause(true);
+        }
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         updateDisplayRotation();
+        safeOnLifecyclePause(false);
+        safeOnAudioFocusPause(false);
+        requestGameAudioFocus();
     }
 
     @Override
     protected void onDestroy() {
+        abandonGameAudioFocus();
+        safeOnLifecyclePause(false);
+        safeOnAudioFocusPause(false);
         if (sInstance == this) {
             sInstance = null;
         }
@@ -326,7 +411,10 @@ public class AeroActivity extends SDLActivity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        safeOnWindowFocusChanged(hasFocus);
         if (hasFocus) {
+            safeOnAudioFocusPause(false);
+            requestGameAudioFocus();
             applyImmersiveMode();
             updateDisplayRotation();
             View decor = getWindow().getDecorView();

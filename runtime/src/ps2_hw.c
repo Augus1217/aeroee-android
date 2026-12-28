@@ -69,8 +69,13 @@ static u32 intc_stat_read(u32 stat_now);
 
 static u32 timer_count[4], timer_mode[4], timer_comp[4], timer_hold[4];
 static u64 timer_last_ns[4], timer_frac[4];
+static volatile u32 timer_rebase_mask;
 static u64 timer_reads, timer_irqs;
 static u64 timer_ticks_made[4];
+
+void ps2_timers_on_resume(void) {
+    __atomic_store_n(&timer_rebase_mask, 0xFu, __ATOMIC_RELEASE);
+}
 
 static u64 host_ns(void) {
     struct timespec ts;
@@ -98,6 +103,14 @@ static void timer_sync(int ch) {
     int matched = 0, overflowed = 0, edge = 0;
 
     if (timer_last_ns[ch] == 0) timer_last_ns[ch] = now;
+    {
+        u32 rmask = __atomic_load_n(&timer_rebase_mask, __ATOMIC_ACQUIRE);
+        if (rmask & (1u << ch)) {
+            __atomic_fetch_and(&timer_rebase_mask, ~(1u << ch), __ATOMIC_ACQ_REL);
+            timer_last_ns[ch] = now;
+            return;
+        }
+    }
     {   static int det = -1;
         if (det < 0) det = getenv("PS2_TIMER_DET") ? 1 : 0;
         if (det) {
@@ -913,10 +926,12 @@ static void dma_ipu_advance(void) {
                             dma[4].madr, n, hex);
                 }
             }
-            ps2_ipu_dma_in(src, n);
+            u32 saved_pull = ipu_pull_left - n;
             dma[4].madr += n * 16u;
             dma[4].qwc -= n;
-            ipu_pull_left -= n;
+            ipu_pull_left = 0u;
+            ps2_ipu_dma_in(src, n);
+            ipu_pull_left = saved_pull;
             continue;
         }
         if (!ipu_tag_end && ((dma[4].chcr >> 2) & 3u) != 1u) {
@@ -951,6 +966,7 @@ static void dma_ipu_advance(void) {
                 ipu_tag_end = 1;
                 break;
             }
+            dma[4].chcr = (dma[4].chcr & 0x0000FFFFu) | ((u32)tag & 0xFFFF0000u);
             switch (id) {
             case 0: dma[4].madr = addr; dma[4].tadr += 16;
                     ipu_tag_end = 1; break;
@@ -964,7 +980,7 @@ static void dma_ipu_advance(void) {
                     ipu_tag_end = 1; break;
             default: dma[4].qwc = 0; ipu_tag_end = 1; break;
             }
-            if (irq) ipu_tag_end = 1;
+            if (irq && ((dma[4].chcr >> 7) & 1u)) ipu_tag_end = 1;
         }
     }
     if (!(dma[4].chcr & 0x100u)) return;
@@ -1068,7 +1084,14 @@ static void dma_start(int ch) {
     u32 mod = (chcr >> 2) & 3u;
     u32 dir = chcr & 1u;
     if (ch == 4) {
-        ipu_tag_end = 0;
+        if (mod == 1u && dma[4].qwc > 0u) {
+            u32 id  = (dma[4].chcr >> 28) & 7u;
+            u32 irq = (dma[4].chcr >> 31) & 1u;
+            u32 tie = (dma[4].chcr >> 7) & 1u;
+            ipu_tag_end = (id == 0u || id == 7u || (irq && tie)) ? 1 : 0;
+        } else {
+            ipu_tag_end = 0;
+        }
         ipu_pull_left = 8u;
         dma_ipu_advance();
         ipu_pull_left = 0u;

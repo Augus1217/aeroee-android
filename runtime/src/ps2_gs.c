@@ -1351,6 +1351,7 @@ typedef struct {
 static fmv_lin_slot fmv_lin[FMV_LIN_N];
 static u32 fmv_lin_next;
 static u32 fmv_lin_ver = 1u;
+static u32 fmv_lin_live;
 static int fmv_lin_cur = -1;
 static u32 fmv_lin_off;
 
@@ -1408,11 +1409,60 @@ static void fmv_lin_finish(void) {
         fl->epoch = gs_content_epoch(
             fl->dbp, fl->dbw, fl->dbp,
             fl->dbp + gs_page_span(&trx_g, fl->dbw, fl->w - 1u, fl->h - 1u) * GS_PAGE_BYTES);
+        if (!fl->ver) fmv_lin_live++;
         fl->ver = ++fmv_lin_ver;
         if (!fl->ver) fl->ver = ++fmv_lin_ver;
         fl->vk_ver = 0u;
     }
     fmv_lin_cur = -1;
+}
+
+static void fmv_lin_expire_slot(fmv_lin_slot *fl) {
+    if (fl->ver) {
+        fl->ver = 0u;
+        fl->vk_ver = 0u;
+        if (fmv_lin_live) fmv_lin_live--;
+    }
+}
+
+static void fmv_lin_flush_to_vram(fmv_lin_slot *fl) {
+    if (!fl || !fl->ver || !fl->rgba || !gs_vram) return;
+    gs_geom g;
+    gs_psm_geom(PSM_CT32, &g);
+    u32 dbw = fl->dbw ? fl->dbw : 64u;
+    u32 ppr = dbw / g.pw;
+    if (!ppr) ppr = 1u;
+    const u32 *src = (const u32 *)fl->rgba;
+    for (u32 y = 0; y < fl->h; y++) {
+        u32 page_y = (y >> g.phsh) * ppr;
+        const u8 *tab_r = g.tab + (size_t)((y & g.phmask) >> g.bhsh) * g.tabcols;
+        const u8 *off_r = g.off_b + ((y & g.bhmask) << g.bwsh);
+        const u32 *row = src + (size_t)y * fl->w;
+        for (u32 x = 0; x < fl->w; x++) {
+            u32 addr = fl->dbp + (page_y + (x >> g.pwsh)) * 8192u
+                     + (u32)tab_r[(x & g.pwmask) >> g.bwsh] * 256u
+                     + off_r[x & g.bwmask];
+            if (addr + 4u <= GS_VRAM_SIZE) {
+                u32 px = row[x];
+                u32 a = (px >> 24) & 0xFFu;
+                u32 ps2_a = (a + 1u) >> 1;
+                px = (px & 0x00FFFFFFu) | (ps2_a << 24);
+                memcpy(gs_vram + addr, &px, 4);
+            }
+        }
+    }
+    fmv_lin_expire_slot(fl);
+}
+
+static void uprec_invalidate_dbp(u32 dbp) {
+    if (!uprec_heads_ready) return;
+    for (s32 k = uprec_head[uprec_bucket(dbp)]; k >= 0; k = uprecs[k].next) {
+        uprec *r = &uprecs[k];
+        if (r->dbp == dbp) {
+            r->valid = 0;
+            r->lost = 1;
+        }
+    }
 }
 
 static void uprec_begin(u32 dbp, u32 dbw, u32 dpsm, u32 x, u32 y, u32 w, u32 h) {
@@ -1629,10 +1679,12 @@ static void trx_begin(void) {
         }
     }
     gs_stat_trx_fresh++;
-    uprec_begin(dbp, raw_dbw, dpsm, sax, say, rrw, rrh);
     if (trx_dpsm == PSM_CT32 && trx_dbw >= 16u && trx_sax == 0u && trx_say == 0u
         && trx_rrw >= 16u && trx_rrw <= 64u && trx_rrh >= 224u && trx_rrh <= 512u
         && ps2_perf_ipu_active()) {
+        uprec_cur = -1;
+        blk_marking = 0xFFFFFFFFu;
+        uprec_invalidate_dbp(dbp);
         u32 slot = FMV_LIN_N;
         u32 need = trx_rrw * trx_rrh * 4u;
         for (u32 k = 0; k < FMV_LIN_N; k++) {
@@ -1651,16 +1703,17 @@ static void trx_begin(void) {
             }
         }
         if (fmv_lin[slot].cap >= need) {
+            fmv_lin_expire_slot(&fmv_lin[slot]);
             fmv_lin[slot].dbp = trx_dbp;
             fmv_lin[slot].dbw = trx_dbw;
             fmv_lin[slot].dpsm = trx_dpsm;
             fmv_lin[slot].w = trx_rrw;
             fmv_lin[slot].h = trx_rrh;
-            fmv_lin[slot].ver = 0u;
-            fmv_lin[slot].vk_ver = 0u;
             fmv_lin_cur = (int)slot;
             fmv_lin_off = 0u;
         }
+    } else {
+        uprec_begin(dbp, raw_dbw, dpsm, sax, say, rrw, rrh);
     }
     gs_vram_epoch++;
     gs_dirty_rect((u32)((bbc >> 32) & 0x3FFFull) * 256u,
@@ -1750,6 +1803,22 @@ static void trx_local(void) {
     blk_marking = 0xFFFFFFFFu;
     trx_skip_slot = -1;
     fmv_lin_cur = -1;
+    if (fmv_lin_live > 0u) {
+        gs_geom sg_chk;
+        gs_psm_geom(PSM_CT32, &sg_chk);
+        for (u32 k = 0; k < FMV_LIN_N; k++) {
+            fmv_lin_slot *fl = &fmv_lin[k];
+            if (!fl->ver) continue;
+            u32 fl_thi = fl->dbp + gs_page_span(&sg_chk, fl->dbw, fl->w - 1u, fl->h - 1u) * GS_PAGE_BYTES;
+            if (gs_content_epoch(fl->dbp, fl->dbw, fl->dbp, fl_thi) > fl->epoch) {
+                fmv_lin_expire_slot(fl);
+                continue;
+            }
+            if (fl->dbp == sbp || (sbp >= fl->dbp && sbp < fl_thi)) {
+                fmv_lin_flush_to_vram(fl);
+            }
+        }
+    }
     gs_dirty_rect(dbp, dbw, dpsm, dsax, dsay, w, h);
     gs_stat_trxlocal++;
     {
@@ -2412,17 +2481,24 @@ static u32 current_texture_inner(float *out_w, float *out_h) {
     }
     texcache_misses++;
     tex_extent(t0, lod, &tbp, &tbw, &tw, &th, out_w, out_h);
-    if (psm == PSM_CT32 && (gs_prim & PRIM_FST) && tw && th && ps2_perf_ipu_active()) {
+    if (psm == PSM_CT32 && tw && th && fmv_lin_live > 0u) {
+        gs_geom g;
+        gs_psm_geom(psm, &g);
         for (u32 k = 0; k < FMV_LIN_N; k++) {
             fmv_lin_slot *fl = &fmv_lin[k];
-            if (!fl->ver || fl->dbp != tbp || fl->dbw != tbw
+            if (!fl->ver) continue;
+            u32 fl_thi = fl->dbp + gs_page_span(&g, fl->dbw, fl->w - 1u, fl->h - 1u) * GS_PAGE_BYTES;
+            if (gs_content_epoch(fl->dbp, fl->dbw, fl->dbp, fl_thi) > fl->epoch) {
+                fmv_lin_expire_slot(fl);
+                continue;
+            }
+            if (fl->dbp != tbp || fl->dbw != tbw
                 || fl->w > tw || fl->h > th || !fl->rgba)
                 continue;
-            gs_geom g;
-            gs_psm_geom(psm, &g);
-            u32 fl_thi = tbp + gs_page_span(&g, tbw, fl->w - 1u, fl->h - 1u) * GS_PAGE_BYTES;
-            if (gs_content_epoch(tbp, tbw, tbp, fl_thi) > fl->epoch)
-                continue;
+            if (!(gs_prim & PRIM_FST)) {
+                fmv_lin_flush_to_vram(fl);
+                break;
+            }
             u64 fkey = ((u64)tbp << 32) | ((u64)psm << 24) | ((u64)fl->w << 12) | fl->h;
             if (fl->vk_ver == fl->ver && ps2_vk_texture_is(fl->vk_idx, fkey, fl->ver))
                 return fl->vk_idx;
@@ -3199,6 +3275,7 @@ void ps2_gs_cap_load(const ps2_gs_capstate *st) {
     memset(texidx, 0, sizeof texidx);
     fmv_lin_cur = -1;
     fmv_lin_off = 0u;
+    fmv_lin_live = 0u;
     for (u32 k = 0; k < FMV_LIN_N; k++) {
         fmv_lin[k].ver = 0u;
         fmv_lin[k].vk_ver = 0u;

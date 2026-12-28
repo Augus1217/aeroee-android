@@ -7254,30 +7254,61 @@ static void replay_frame_inner(void) {
     }
 }
 
+#ifdef __ANDROID__
+static int g_android_in_bg = 0;
+
+static void android_on_enter_background(int allow_gpu_trim) {
+    window_minimised = 1;
+    pthread_mutex_lock(&list_lock);
+    pthread_cond_broadcast(&list_cv);
+    pthread_mutex_unlock(&list_lock);
+    if (!g_android_in_bg) {
+        extern void ps2_memcard_flush_all(void);
+        g_android_in_bg = 1;
+        ps2_android_perf_set_focused(0);
+        ps2_kernel_set_pause_reason(PS2_PAUSE_BACKGROUND, 1);
+        ps2_gyro_set_paused(1);
+        ps2_android_adpf_on_lifecycle_pause();
+        ps2_memcard_flush_all();
+    }
+    if (allow_gpu_trim && vk_ready) {
+        pthread_mutex_lock(&gpu_lock);
+        destroy_swapchain_and_surface();
+        trim_background_resources();
+        pthread_mutex_unlock(&gpu_lock);
+    }
+}
+
+static void android_on_enter_foreground(void) {
+    window_minimised = 0;
+    surface_recreate = 1;
+    swap_dirty = 1;
+    if (g_android_in_bg) {
+        g_android_in_bg = 0;
+        ps2_android_perf_set_focused(1);
+        ps2_android_perf_request_repin();
+        ps2_android_adpf_on_lifecycle_resume();
+        ps2_gyro_set_paused(0);
+        ps2_kernel_set_pause_reason(PS2_PAUSE_AUDIO_FOCUS, 0);
+        ps2_kernel_set_pause_reason(PS2_PAUSE_BACKGROUND, 0);
+    }
+}
+#endif
+
 static bool SDLCALL modal_redraw_watch(void *ud, SDL_Event *e) {
     (void)ud;
 #ifdef __ANDROID__
     if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
-        window_minimised = 1;
-        ps2_gyro_set_paused(1);
-        ps2_android_adpf_set_paused(1);
-        if (vk_ready && !in_modal_redraw && SDL_GetCurrentThreadID() == render_tid) {
-            pthread_mutex_lock(&gpu_lock);
-            destroy_swapchain_and_surface();
-            trim_background_resources();
-            pthread_mutex_unlock(&gpu_lock);
-        }
+        int allow_trim = (!in_modal_redraw && SDL_GetCurrentThreadID() == render_tid);
+        android_on_enter_background(allow_trim);
         return true;
     }
     if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
-        window_minimised = 0;
-        ps2_gyro_set_paused(0);
-        ps2_android_adpf_set_paused(0);
-        surface_recreate = 1;
-        swap_dirty = 1;
+        android_on_enter_foreground();
         return true;
     }
     if (e->type == SDL_EVENT_TERMINATING) {
+        ps2_kernel_set_pause_reason(PS2_PAUSE_BACKGROUND | PS2_PAUSE_ACTIVITY | PS2_PAUSE_AUDIO_FOCUS, 0);
         window_closed = 1;
         return true;
     }
@@ -7376,27 +7407,32 @@ static void pump_events(void) {
             if (!window_hidden) window_closed = 1;
             break;
         case SDL_EVENT_WILL_ENTER_BACKGROUND:
-            window_minimised = 1;
 #ifdef __ANDROID__
-            ps2_gyro_set_paused(1);
-            ps2_android_adpf_set_paused(1);
-            if (vk_ready) {
-                pthread_mutex_lock(&gpu_lock);
-                destroy_swapchain_and_surface();
-                trim_background_resources();
-                pthread_mutex_unlock(&gpu_lock);
-            }
+            android_on_enter_background(1);
+#else
+            window_minimised = 1;
 #endif
             break;
         case SDL_EVENT_DID_ENTER_FOREGROUND:
-            window_minimised = 0;
 #ifdef __ANDROID__
-            ps2_gyro_set_paused(0);
-            ps2_android_adpf_set_paused(0);
-            surface_recreate = 1;
-#endif
+            android_on_enter_foreground();
+#else
+            window_minimised = 0;
             swap_dirty = 1;
+#endif
             break;
+#ifdef __ANDROID__
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+            ps2_android_perf_set_focused(0);
+            ps2_android_adpf_on_lifecycle_pause();
+            break;
+        case SDL_EVENT_WINDOW_FOCUS_GAINED:
+            ps2_android_perf_set_focused(1);
+            ps2_kernel_set_pause_reason(PS2_PAUSE_AUDIO_FOCUS, 0);
+            ps2_android_perf_request_repin();
+            ps2_android_adpf_on_lifecycle_resume();
+            break;
+#endif
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
             swap_dirty = 1;
             break;
@@ -7583,10 +7619,18 @@ static int renderer_start_on_current_thread(const char *title) {
 
 static void renderer_loop_on_current_thread(void) {
     u64 last_ui_ns = 0;
+#ifdef __ANDROID__
+    uint32_t render_repin_epoch = 0u;
+    u32 render_loop_cnt = 0u;
+#endif
     for (;;) {
         struct timespec ts;
         pump_events();
         if (window_closed) break;
+#ifdef __ANDROID__
+        ps2_android_perf_check_affinity(PS2_ADPF_THREAD_RENDER, &render_repin_epoch,
+                                        (++render_loop_cnt % 120u) == 0u);
+#endif
         if (pipe_warm_n) pipe_warm_step(4000000ull);
 #ifndef __ANDROID__
         else if (npipes > pipe_saved_n && vk_mono_ns() - pipe_saved_ns > 20000000000ull)
@@ -7630,6 +7674,9 @@ static void renderer_loop_on_current_thread(void) {
 }
 
 static void renderer_stop_on_current_thread(void) {
+#ifdef __ANDROID__
+    ps2_kernel_set_pause_reason(PS2_PAUSE_BACKGROUND | PS2_PAUSE_ACTIVITY | PS2_PAUSE_AUDIO_FOCUS, 0);
+#endif
     SDL_RemoveEventWatch(modal_redraw_watch, NULL);
     if (ps2_settings_save_pending()) ps2_settings_save();
     pthread_mutex_lock(&gpu_lock);
@@ -8764,7 +8811,9 @@ int ps2_vk_present(u32 disp_x, u32 disp_y, u32 disp_w, u32 disp_h, u32 rt) {
         if (ps2_vk_lockstep) {
             while (frame_requested && renderer_running > 0 && !window_closed)
                 pthread_cond_wait(&list_cv, &list_lock);
-        } else if (pub_ndraws > 0u && ps2_perf_ipu_active() && !window_minimised) {
+        } else if (pub_ndraws > 0u && ps2_perf_ipu_active()
+                   && !window_minimised && ps2_android_perf_is_focused()
+                   && !ps2_kernel_is_paused()) {
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
             ts.tv_nsec += 50 * 1000 * 1000;
@@ -8773,7 +8822,8 @@ int ps2_vk_present(u32 disp_x, u32 disp_y, u32 disp_w, u32 disp_h, u32 rt) {
                 ts.tv_nsec -= 1000000000L;
             }
             while (frame_requested && renderer_running > 0
-                   && !window_closed && !window_minimised) {
+                   && !window_closed && !window_minimised
+                   && ps2_android_perf_is_focused() && !ps2_kernel_is_paused()) {
                 if (pthread_cond_timedwait(&list_cv, &list_lock, &ts) == ETIMEDOUT)
                     break;
             }

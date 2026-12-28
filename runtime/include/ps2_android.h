@@ -131,16 +131,34 @@ void ps2_android_get_update_info(ps2_update_info *out);
 int  ps2_android_update_available(void);
 
 enum {
+    PS2_PAUSE_BACKGROUND  = (1u << 0),
+    PS2_PAUSE_ACTIVITY    = (1u << 1),
+    PS2_PAUSE_AUDIO_FOCUS = (1u << 2)
+};
+
+void ps2_kernel_set_pause_reason(uint32_t reason_bit, int active);
+int  ps2_kernel_is_paused(void);
+void ps2_audio_set_paused(int paused);
+void ps2_timers_on_resume(void);
+
+enum {
     PS2_ADPF_THREAD_RENDER = 0,
     PS2_ADPF_THREAD_GFXQ   = 1,
     PS2_ADPF_THREAD_EE     = 2
 };
+
+void ps2_android_perf_set_focused(int focused);
+int  ps2_android_perf_is_focused(void);
+void ps2_android_perf_request_repin(void);
+void ps2_android_perf_check_affinity(int slot, uint32_t *seen_epoch, int force_check);
 
 void ps2_android_adpf_register_tid(int slot);
 void ps2_android_adpf_report_frame_ns(int64_t actual_ns, int64_t target_ns);
 void ps2_android_adpf_note_gfxq_ns(int64_t work_ns);
 void ps2_android_adpf_note_ee_ns(int64_t work_ns);
 void ps2_android_adpf_set_paused(int paused);
+void ps2_android_adpf_on_lifecycle_pause(void);
+void ps2_android_adpf_on_lifecycle_resume(void);
 void ps2_android_adpf_set_enabled(int enabled);
 int  ps2_android_adpf_is_enabled(void);
 int64_t ps2_android_adpf_get_last_gfxq_ns(void);

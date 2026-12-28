@@ -1736,6 +1736,47 @@ static cpu_set_t g_ee_mask;
 static cpu_set_t g_gfx_mask;
 static unsigned long long g_ee_bits;
 static unsigned long long g_gfx_bits;
+static atomic_uint g_perf_repin_epoch = 1u;
+static atomic_int  g_perf_focused = 1;
+static atomic_uint g_perf_repin_log_count = 0u;
+
+void ps2_android_perf_set_focused(int focused) {
+    atomic_store_explicit(&g_perf_focused, focused ? 1 : 0, memory_order_release);
+}
+
+int ps2_android_perf_is_focused(void) {
+    return atomic_load_explicit(&g_perf_focused, memory_order_acquire);
+}
+
+void ps2_android_perf_request_repin(void) {
+    atomic_fetch_add_explicit(&g_perf_repin_epoch, 1u, memory_order_release);
+}
+
+void ps2_android_perf_check_affinity(int slot, uint32_t *seen_epoch, int force_check) {
+    if (!g_topo_ok) return;
+    if (!atomic_load_explicit(&g_perf_focused, memory_order_acquire)) return;
+    if (ps2_kernel_is_paused()) return;
+    uint32_t ep = atomic_load_explicit(&g_perf_repin_epoch, memory_order_acquire);
+    if (!force_check && seen_epoch && *seen_epoch == ep) return;
+    const cpu_set_t *want = (slot == PS2_ADPF_THREAD_EE) ? &g_ee_mask : &g_gfx_mask;
+    unsigned long long want_bits = (slot == PS2_ADPF_THREAD_EE) ? g_ee_bits : g_gfx_bits;
+    if (want_bits == 0ull) return;
+    cpu_set_t cur;
+    CPU_ZERO(&cur);
+    if (sched_getaffinity(0, sizeof(cur), &cur) != 0) return;
+    if (CPU_EQUAL(&cur, want)) {
+        if (seen_epoch) *seen_epoch = ep;
+        return;
+    }
+    if (sched_setaffinity(0, sizeof(*want), want) == 0) {
+        if (seen_epoch) *seen_epoch = ep;
+        unsigned int n = atomic_fetch_add_explicit(&g_perf_repin_log_count, 1u, memory_order_relaxed);
+        if (n < 32u) {
+            ps2_log("perf: restored affinity slot=%d (tid=%d) -> mask=0x%llx",
+                    slot, (int)syscall(SYS_gettid), want_bits);
+        }
+    }
+}
 
 static u32 read_cpu_max_freq_khz(int cpu) {
     char path[128];
@@ -1979,6 +2020,68 @@ void ps2_android_adpf_set_paused(int paused) {
     atomic_store_explicit(&g_adpf_paused, paused ? 1 : 0, memory_order_relaxed);
 }
 
+void ps2_android_adpf_on_lifecycle_pause(void) {
+    atomic_store_explicit(&g_adpf_paused, 1, memory_order_release);
+    atomic_store_explicit(&g_adpf_last_ns, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_adpf_last_gfxq_ns, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_adpf_last_ee_ns, 0, memory_order_relaxed);
+    pthread_mutex_lock(&g_adpf_lock);
+    if (g_adpf_session && g_adpf_close) {
+        g_adpf_close(g_adpf_session);
+        g_adpf_session = NULL;
+    }
+    pthread_mutex_unlock(&g_adpf_lock);
+}
+
+void ps2_android_adpf_on_lifecycle_resume(void) {
+    atomic_store_explicit(&g_adpf_paused, 0, memory_order_release);
+    pthread_mutex_lock(&g_adpf_lock);
+    if (g_adpf_supported && atomic_load_explicit(&g_adpf_enabled, memory_order_relaxed)
+        && !g_adpf_session && g_adpf_mgr) {
+        adpf_open_session_locked();
+        if (g_adpf_session && g_adpf_report) {
+            g_adpf_report(g_adpf_session, g_adpf_target_ns);
+            atomic_store_explicit(&g_adpf_last_report_mono_ns, adpf_mono_ns(), memory_order_relaxed);
+        }
+    }
+    pthread_mutex_unlock(&g_adpf_lock);
+}
+
+JNIEXPORT void JNICALL
+Java_com_aeroee_android_AeroActivity_nativeOnLifecyclePause(
+    JNIEnv *env, jclass cls, jboolean paused) {
+    (void)env; (void)cls;
+    if (paused) {
+        ps2_kernel_set_pause_reason(PS2_PAUSE_ACTIVITY, 1);
+        ps2_android_adpf_on_lifecycle_pause();
+    } else {
+        ps2_android_perf_request_repin();
+        ps2_android_adpf_on_lifecycle_resume();
+        ps2_kernel_set_pause_reason(PS2_PAUSE_ACTIVITY, 0);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_aeroee_android_AeroActivity_nativeOnAudioFocusPause(
+    JNIEnv *env, jclass cls, jboolean paused) {
+    (void)env; (void)cls;
+    ps2_kernel_set_pause_reason(PS2_PAUSE_AUDIO_FOCUS, paused ? 1 : 0);
+}
+
+JNIEXPORT void JNICALL
+Java_com_aeroee_android_AeroActivity_nativeOnWindowFocusChanged(
+    JNIEnv *env, jclass cls, jboolean hasFocus) {
+    (void)env; (void)cls;
+    ps2_android_perf_set_focused(hasFocus ? 1 : 0);
+    if (hasFocus) {
+        ps2_kernel_set_pause_reason(PS2_PAUSE_AUDIO_FOCUS, 0);
+        ps2_android_perf_request_repin();
+        ps2_android_adpf_on_lifecycle_resume();
+    } else {
+        ps2_android_adpf_on_lifecycle_pause();
+    }
+}
+
 void ps2_android_adpf_set_enabled(int enabled) {
     int en = enabled ? 1 : 0;
     atomic_store_explicit(&g_adpf_enabled, en, memory_order_relaxed);
@@ -2030,6 +2133,12 @@ void ps2_android_adpf_get_status(int *supported, int *active,
     pthread_mutex_unlock(&g_adpf_lock);
 }
 #else
+void ps2_android_perf_set_focused(int focused) { (void)focused; }
+int  ps2_android_perf_is_focused(void) { return 1; }
+void ps2_android_perf_request_repin(void) {}
+void ps2_android_perf_check_affinity(int slot, uint32_t *seen_epoch, int force_check) {
+    (void)slot; (void)seen_epoch; (void)force_check;
+}
 void ps2_android_adpf_register_tid(int slot) { (void)slot; }
 void ps2_android_adpf_report_frame_ns(int64_t actual_ns, int64_t target_ns) {
     (void)actual_ns; (void)target_ns;
@@ -2037,6 +2146,8 @@ void ps2_android_adpf_report_frame_ns(int64_t actual_ns, int64_t target_ns) {
 void ps2_android_adpf_note_gfxq_ns(int64_t work_ns) { (void)work_ns; }
 void ps2_android_adpf_note_ee_ns(int64_t work_ns) { (void)work_ns; }
 void ps2_android_adpf_set_paused(int paused) { (void)paused; }
+void ps2_android_adpf_on_lifecycle_pause(void) {}
+void ps2_android_adpf_on_lifecycle_resume(void) {}
 void ps2_android_adpf_set_enabled(int enabled) { (void)enabled; }
 int ps2_android_adpf_is_enabled(void) { return 0; }
 int64_t ps2_android_adpf_get_last_gfxq_ns(void) { return 0; }

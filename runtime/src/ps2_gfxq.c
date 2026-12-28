@@ -299,6 +299,8 @@ static void *q_main(void *unused) {
     int speed_on=ps2_speed_enabled();
 #ifdef __ANDROID__
     u64 adpf_burst_t0 = 0, adpf_field_ns = 0;
+    uint32_t gfxq_repin_epoch = 0u;
+    u32 gfxq_field_cnt = 0u;
 #endif
     pthread_mutex_lock(&q_lock);
     for (;;) {
@@ -361,6 +363,8 @@ static void *q_main(void *unused) {
                 if (backlog && rep_ns < 20000000LL) rep_ns = 20000000LL;
                 ps2_android_adpf_note_gfxq_ns(rep_ns);
                 adpf_field_ns = 0;
+                ps2_android_perf_check_affinity(PS2_ADPF_THREAD_GFXQ, &gfxq_repin_epoch,
+                                                (++gfxq_field_cnt % 120u) == 0u);
             }
 #endif
             q_fields_pending--;

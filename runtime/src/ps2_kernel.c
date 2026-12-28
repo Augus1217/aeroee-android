@@ -96,6 +96,30 @@ static inline void mark_sched_dirty(void) {
 
 static __thread int self_tid = -1;
 static __thread int in_intr = 0;
+#ifdef __ANDROID__
+static __thread uint32_t ee_repin_epoch = 0u;
+#endif
+static pthread_mutex_t pause_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  pause_cv   = PTHREAD_COND_INITIALIZER;
+static volatile int    g_emu_paused = 0;
+static volatile u32    g_emu_pause_mask = 0u;
+static pthread_mutex_t vb_wait_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  vb_wait_cv = PTHREAD_COND_INITIALIZER;
+static int kernel_exit_requested;
+
+int ps2_kernel_is_paused(void) {
+    return __atomic_load_n(&g_emu_paused, __ATOMIC_ACQUIRE) != 0;
+}
+
+static void kernel_wait_if_paused(void) {
+    if (!__atomic_load_n(&g_emu_paused, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&pause_lock);
+    while (__atomic_load_n(&g_emu_paused, __ATOMIC_ACQUIRE)
+           && !__atomic_load_n(&kernel_exit_requested, __ATOMIC_ACQUIRE)) {
+        pthread_cond_wait(&pause_cv, &pause_lock);
+    }
+    pthread_mutex_unlock(&pause_lock);
+}
 static u32 intc_enabled, dmac_enabled;
 static u32 osd_param, osd_param2;
 static u32 gs_imr_shadow = 0xFF00u;
@@ -104,7 +128,6 @@ static u64 syscall_counts[300];
 static u64 unhandled_syscalls[300], unhandled_out_of_range;
 static void retire_thread_locked(int self);
 static void check_thread_termination(void);
-static int kernel_exit_requested;
 static u32 main_stack_base = 0x01F00000u, main_stack_size = 0x100000u;
 static u32 heap_base, heap_end = 0x01F00000u;
 
@@ -264,6 +287,14 @@ static void yield_to_scheduler(int self) {
                 __atomic_store_n(&ee_idle_hint, 0, __ATOMIC_RELEASE);
                 continue;
             }
+            if (__atomic_load_n(&g_emu_paused, __ATOMIC_ACQUIRE)) {
+                pthread_cond_wait(&threads[self].cv, &ee_lock);
+                if (idle_waiter_tid == self) {
+                    idle_waiter_tid = TID_NONE;
+                    __atomic_store_n(&ee_idle_hint, 0, __ATOMIC_RELEASE);
+                }
+                continue;
+            }
             clock_gettime(CLOCK_REALTIME, &ts);
             ts.tv_nsec += 50000000L; /* 50 ms safety fallback; vb_wait_signal wakes immediately */
             if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
@@ -369,6 +400,8 @@ static void *thread_trampoline(void *arg) {
         char tname[16];
         snprintf(tname, sizeof tname, "ac5_ee_t%d", self);
         pthread_setname_np(pthread_self(), tname);
+        setpriority(PRIO_PROCESS, 0, -4);
+        ps2_android_perf_check_affinity(PS2_ADPF_THREAD_EE, &ee_repin_epoch, 1);
     }
 #endif
     pthread_mutex_lock(&ee_lock);
@@ -624,9 +657,20 @@ void ps2_preempt(void) {
     if (!__atomic_load_n(&vblank_pending, __ATOMIC_RELAXED)
         && !ps2_dmac_pending()
         && !__atomic_load_n(&sched_need_check, __ATOMIC_ACQUIRE)
-        && !__atomic_load_n(&kernel_exit_requested, __ATOMIC_RELAXED)) {
+        && !__atomic_load_n(&kernel_exit_requested, __ATOMIC_RELAXED)
+        && !__atomic_load_n(&g_emu_paused, __ATOMIC_ACQUIRE)) {
+#ifdef __ANDROID__
+        ps2_android_perf_check_affinity(PS2_ADPF_THREAD_EE, &ee_repin_epoch, 0);
+#endif
         return;
     }
+    if (!in_intr && __atomic_load_n(&g_emu_paused, __ATOMIC_ACQUIRE)) {
+        kernel_wait_if_paused();
+        if (__atomic_load_n(&kernel_exit_requested, __ATOMIC_ACQUIRE)) return;
+    }
+#ifdef __ANDROID__
+    ps2_android_perf_check_affinity(PS2_ADPF_THREAD_EE, &ee_repin_epoch, 0);
+#endif
     pthread_mutex_lock(&ee_lock);
     self = self_tid;
     if (self >= 0 && current_tid == self) {
@@ -1075,6 +1119,11 @@ void ps2_syscall(ps2_ctx *ctx) {
 
     case 4:
         ps2_log("kernel: guest called _Exit(%d)", (int)A0);
+        pthread_mutex_lock(&pause_lock);
+        __atomic_store_n(&g_emu_paused, 0, __ATOMIC_RELEASE);
+        g_emu_pause_mask = 0u;
+        pthread_cond_broadcast(&pause_cv);
+        pthread_mutex_unlock(&pause_lock);
         pthread_mutex_lock(&ee_lock);
         __atomic_store_n(&kernel_exit_requested, 1, __ATOMIC_RELEASE);
         for (int i = 0; i <= max_tid; i++) {
@@ -1224,6 +1273,8 @@ static void deliver_vblank(void) {
             ps2_android_adpf_note_ee_ns(report_ns);
         }
         ee_adpf_field_start_ns = now_ns;
+        if ((vblank_delivered % 120ull) == 0ull)
+            ps2_android_perf_check_affinity(PS2_ADPF_THREAD_EE, &ee_repin_epoch, 1);
     }
 #endif
     {
@@ -1424,6 +1475,10 @@ static void *vblank_timer(void *unused) {
     u64 fns = field_ns();
     u64 deadline = mono_ns() + fns;
     unsigned quiet = 0, next_report = 5;
+#ifdef __ANDROID__
+    uint32_t vb_repin_epoch = 0u;
+    u32 vb_tick_cnt = 0u;
+#endif
     (void)unused;
 #ifdef __ANDROID__
     pthread_setname_np(pthread_self(), "ac5_vblank");
@@ -1437,7 +1492,24 @@ static void *vblank_timer(void *unused) {
 #endif
     while (vblank_running) {
         u64 now;
+        if (__atomic_load_n(&g_emu_paused, __ATOMIC_ACQUIRE)) {
+            kernel_wait_if_paused();
+            if (!vblank_running) break;
+            deadline = mono_ns() + fns;
+            last_seen = __atomic_load_n(&vblank_delivered, __ATOMIC_RELAXED);
+            quiet = 0;
+            next_report = 5;
+#ifdef __ANDROID__
+            ps2_android_perf_check_affinity(PS2_ADPF_THREAD_EE, &vb_repin_epoch, 1);
+            setpriority(PRIO_PROCESS, 0, -8);
+#endif
+            continue;
+        }
         sleep_until(deadline);
+        if (__atomic_load_n(&g_emu_paused, __ATOMIC_ACQUIRE)) continue;
+#ifdef __ANDROID__
+        ps2_android_perf_check_affinity(PS2_ADPF_THREAD_EE, &vb_repin_epoch, (++vb_tick_cnt % 120u) == 0u);
+#endif
         deadline += fns;
         now = mono_ns();
         if (now > deadline + 4ull * fns) deadline = now + fns;
@@ -1495,9 +1567,6 @@ void ps2_kernel_vblank(ps2_ctx *ctx) {
     vb_wait_signal();
 }
 
-static pthread_mutex_t vb_wait_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  vb_wait_cv = PTHREAD_COND_INITIALIZER;
-
 static void vb_wait_signal(void) {
     pthread_mutex_lock(&vb_wait_lock);
     pthread_cond_broadcast(&vb_wait_cv);
@@ -1510,15 +1579,59 @@ static void vb_wait_signal(void) {
     }
 }
 
+void ps2_kernel_set_pause_reason(uint32_t reason_bit, int active) {
+    u32 old_mask, new_mask;
+    if (!reason_bit) return;
+    pthread_mutex_lock(&pause_lock);
+    old_mask = g_emu_pause_mask;
+    new_mask = active ? (old_mask | reason_bit) : (old_mask & ~reason_bit);
+    g_emu_pause_mask = new_mask;
+    if (old_mask == 0u && new_mask != 0u) {
+        __atomic_store_n(&g_emu_paused, 1, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&pause_lock);
+        ps2_audio_set_paused(1);
+        pthread_mutex_lock(&vb_wait_lock);
+        pthread_cond_broadcast(&vb_wait_cv);
+        pthread_mutex_unlock(&vb_wait_lock);
+        ps2_log("kernel: emulation paused (mask=0x%x)", new_mask);
+    } else if (old_mask != 0u && new_mask == 0u) {
+        ps2_timers_on_resume();
+#ifdef __ANDROID__
+        ee_adpf_field_start_ns = 0;
+        __atomic_store_n(&ee_adpf_idle_ns, 0ull, __ATOMIC_RELEASE);
+        ee_adpf_prev_ns = 0;
+#endif
+        __atomic_store_n(&g_emu_paused, 0, __ATOMIC_RELEASE);
+        pthread_cond_broadcast(&pause_cv);
+        pthread_mutex_unlock(&pause_lock);
+        ps2_audio_set_paused(0);
+        pthread_mutex_lock(&ee_lock);
+        if (idle_waiter_tid >= 0 && idle_waiter_tid < PS2_MAX_THREADS)
+            pthread_cond_signal(&threads[idle_waiter_tid].cv);
+        pthread_mutex_unlock(&ee_lock);
+        pthread_mutex_lock(&vb_wait_lock);
+        pthread_cond_broadcast(&vb_wait_cv);
+        pthread_mutex_unlock(&vb_wait_lock);
+        ps2_log("kernel: emulation resumed");
+    } else {
+        pthread_mutex_unlock(&pause_lock);
+    }
+}
+
 void ps2_kernel_wait_vblank(u64 max_ns) {
     struct timespec ts;
+    if (__atomic_load_n(&g_emu_paused, __ATOMIC_ACQUIRE)) {
+        kernel_wait_if_paused();
+        return;
+    }
     if (__atomic_load_n(&vblank_pending, __ATOMIC_RELAXED) || kernel_exit_requested) return;
     clock_gettime(CLOCK_REALTIME, &ts);
     ts.tv_nsec += (long)(max_ns % 1000000000ull);
     ts.tv_sec += (time_t)(max_ns / 1000000000ull);
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
     pthread_mutex_lock(&vb_wait_lock);
-    if (!__atomic_load_n(&vblank_pending, __ATOMIC_RELAXED)) {
+    if (!__atomic_load_n(&vblank_pending, __ATOMIC_RELAXED)
+        && !__atomic_load_n(&g_emu_paused, __ATOMIC_ACQUIRE)) {
 #ifdef __ANDROID__
         u64 idle_t0 = mono_ns();
         pthread_cond_timedwait(&vb_wait_cv, &vb_wait_lock, &ts);
@@ -1530,6 +1643,8 @@ void ps2_kernel_wait_vblank(u64 max_ns) {
 #endif
     }
     pthread_mutex_unlock(&vb_wait_lock);
+    if (__atomic_load_n(&g_emu_paused, __ATOMIC_ACQUIRE))
+        kernel_wait_if_paused();
 }
 
 void ps2_kernel_poll_vblank(void) {

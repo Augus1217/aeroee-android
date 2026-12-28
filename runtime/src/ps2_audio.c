@@ -1,9 +1,11 @@
 #include <SDL3/SDL.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "ps2_runtime.h"
+#include "ps2_android.h"
 
 void ps2_spu2_mix(s16 *out, u32 n);
 void ps2_spu2_init(void);
@@ -12,9 +14,11 @@ void ps2_spu2_init(void);
 #define AUDIO_CHANNELS  2
 #define AUDIO_CHUNK     512
 
+static pthread_mutex_t audio_ctl_lock = PTHREAD_MUTEX_INITIALIZER;
 static SDL_AudioStream *audio_stream;
 static u64 audio_bytes;
 static int audio_started;
+static int audio_paused;
 static FILE *wav_fp;
 static u32 wav_bytes;
 
@@ -77,13 +81,16 @@ static void SDLCALL audio_cb(void *userdata, SDL_AudioStream *stream,
 
 void ps2_audio_start(void) {
     SDL_AudioSpec spec;
-    if (audio_started) return;
+    pthread_mutex_lock(&audio_ctl_lock);
+    if (audio_started) { pthread_mutex_unlock(&audio_ctl_lock); return; }
     if (getenv("PS2_NO_AUDIO")) {
         ps2_log("audio: disabled by PS2_NO_AUDIO");
+        pthread_mutex_unlock(&audio_ctl_lock);
         return;
     }
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
         ps2_log("audio: SDL_InitSubSystem(AUDIO): %s", SDL_GetError());
+        pthread_mutex_unlock(&audio_ctl_lock);
         return;
     }
     ps2_spu2_init();
@@ -94,21 +101,40 @@ void ps2_audio_start(void) {
                                              &spec, audio_cb, NULL);
     if (!audio_stream) {
         ps2_log("audio: SDL_OpenAudioDeviceStream: %s", SDL_GetError());
+        pthread_mutex_unlock(&audio_ctl_lock);
         return;
     }
+    audio_paused = 0;
     SDL_ResumeAudioStreamDevice(audio_stream);
     wav_open();
     audio_started = 1;
+    pthread_mutex_unlock(&audio_ctl_lock);
     ps2_log("audio: %u Hz %u-channel s16 device open, SPU2 mixer attached",
             AUDIO_RATE, AUDIO_CHANNELS);
 }
 
+void ps2_audio_set_paused(int paused) {
+    int p = paused ? 1 : 0;
+    pthread_mutex_lock(&audio_ctl_lock);
+    if (!audio_started || !audio_stream || audio_paused == p) {
+        pthread_mutex_unlock(&audio_ctl_lock);
+        return;
+    }
+    audio_paused = p;
+    if (p) SDL_PauseAudioStreamDevice(audio_stream);
+    else   SDL_ResumeAudioStreamDevice(audio_stream);
+    pthread_mutex_unlock(&audio_ctl_lock);
+}
+
 int ps2_audio_running(void) { return audio_started; }
 void ps2_audio_stop(void) {
-    if (!audio_started) return;
+    pthread_mutex_lock(&audio_ctl_lock);
+    if (!audio_started) { pthread_mutex_unlock(&audio_ctl_lock); return; }
     SDL_DestroyAudioStream(audio_stream);
     audio_stream = NULL;
     audio_started = 0;
+    audio_paused = 0;
+    pthread_mutex_unlock(&audio_ctl_lock);
     wav_close();
 }
 
