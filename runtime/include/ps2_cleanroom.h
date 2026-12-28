@@ -34,7 +34,10 @@ ps2_fn ps2_cleanroom_lookup(u32 addr);
 int    ps2_cleanroom_fn_known(u32 addr);
 void   ps2_cleanroom_text_bounds(u32 *lo, u32 *hi);
 int    ps2_cleanroom_selftest(void);
+void   ps2_cleanroom_hook_acosf_clamp_domain(ps2_ctx *ctx);
+void   ps2_cleanroom_note_slerp_clamp(void);
 void   ps2_cleanroom_slerp_stats(u64 *slerp_clamps, u64 *acosf_clamps);
+void   ps2_cleanroom_slerp_set_stats(u64 slerp_clamps, u64 acosf_clamps);
 
 int    ps2_r5900_init(u32 text_lo, u32 text_hi,
                       const ps2_cleanroom_binding *overrides, unsigned n_overrides,

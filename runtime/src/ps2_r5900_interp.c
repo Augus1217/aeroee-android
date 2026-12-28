@@ -141,7 +141,7 @@ void ps2_r5900_exec_cop2(ps2_ctx *ctx, u32 pc, u32 w) {
         return;
     }
     if (rs == 0x05) { /* QMTC2 */
-        memcpy(&ctx->vu0.vf[fs], rq_ptr(ctx, rt), 16);
+        if (fs != 0) memcpy(&ctx->vu0.vf[fs], rq_ptr(ctx, rt), 16);
         return;
     }
     if (rs == 0x06) { /* CTC2 */
@@ -599,7 +599,7 @@ static void exec_single_insn(ps2_ctx *ctx, u32 pc, u32 w, u32 *ee_slots) {
     case 0x2Fu: return; /* CACHE */
     case 0x31u: ctx->f[rt].u = ps2_r32(eff); return; /* LWC1 */
     case 0x33u: return; /* PREF */
-    case 0x36u: ps2_r128((ps2_reg128 *)(void *)&ctx->vu0.vf[rt], eff); return; /* LQC2 */
+    case 0x36u: if (rt != 0) ps2_r128((ps2_reg128 *)(void *)&ctx->vu0.vf[rt], eff); return; /* LQC2 */
     case 0x37u: wr64(ctx, rt, ps2_r64(eff)); return; /* LD */
     case 0x39u: ps2_w32(eff, ctx->f[rt].u); return; /* SWC1 */
     case 0x3Eu: ps2_w128(eff, (const ps2_reg128 *)(const void *)&ctx->vu0.vf[rt]); return; /* SQC2 */

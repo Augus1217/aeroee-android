@@ -105,11 +105,25 @@ const ps2_cleanroom_binding k_slus_21346_overrides[] = {
 const unsigned k_slus_21346_override_count =
     (unsigned)(sizeof(k_slus_21346_overrides) / sizeof(k_slus_21346_overrides[0]));
 
+static void slus_21346_hook_slerp_clamp_dot(ps2_ctx *ctx) {
+    /* Clamp IEEE-754 RN +1 ULP dot/dot^2 overshoot in SLUS_213.46 quaternion SLERP
+     * sites (0x001073F8, 0x00299EE8, 0x002C96DC) right before (1.0f - $f1):
+     *   $f1  holds dot*dot
+     *   $f12 holds dot (signed at 0x002C96DC, non-negative at 0x001073F8/0x00299EE8)
+     * Clamping guarantees (1.0f - dot*dot) == 0.0f takes the fast-return path. */
+    int clamped = 0;
+    if (ctx->f[1].f  > 1.0f)  { ctx->f[1].f  = 1.0f;  clamped = 1; }
+    if (ctx->f[12].f > 1.0f)  { ctx->f[12].f = 1.0f;  clamped = 1; }
+    if (ctx->f[12].f < -1.0f) { ctx->f[12].f = -1.0f; clamped = 1; }
+    if (clamped) ps2_cleanroom_note_slerp_clamp();
+}
+
 const ps2_cleanroom_binding k_slus_21346_hooks[] = {
     { 0x00100988u, rn_tap_cr_flush },
     { 0x00102798u, rn_tap_cr_db_open },
     { 0x001027B8u, rn_tap_cr_db_close },
     { 0x00102B08u, rn_tap_cr_ot_open },
+    { 0x001073F8u, slus_21346_hook_slerp_clamp_dot },
     { 0x0016124Cu, rn_tap_cr_sun_zsample_after },
     { 0x00161268u, rn_tap_cr_sun_zsample_after },
     { 0x001619E4u, rn_tap_cr_sun_chain_after },
@@ -121,6 +135,10 @@ const ps2_cleanroom_binding k_slus_21346_hooks[] = {
     { 0x00166288u, rn_tap_cr_sun_zsample_enter },
     { 0x001664B0u, rn_tap_cr_sun_chain_enter },
     { 0x0016E678u, rn_tap_cr_sun_ghost_enter },
+    { 0x00299EE8u, slus_21346_hook_slerp_clamp_dot },
+    { 0x002C96DCu, slus_21346_hook_slerp_clamp_dot },
+    { 0x0031E4D0u, ps2_cleanroom_hook_acosf_clamp_domain },
+    { 0x0031E4E8u, ps2_cleanroom_hook_acosf_clamp_domain },
 };
 const unsigned k_slus_21346_hook_count =
     (unsigned)(sizeof(k_slus_21346_hooks) / sizeof(k_slus_21346_hooks[0]));

@@ -42,11 +42,39 @@ const ps2_symbol ps2_symbols[] = {
 };
 const unsigned ps2_symbol_count = 0u;
 
-/* Title-specific slerp/acosf helpers implemented in titles/slus_20851/hooks_20851.c */
+/* Title-specific slerp helper implemented in titles/slus_20851/hooks_20851.c */
 void slus_20851_hook_slerp_clamp_dot(ps2_ctx *ctx);
-void slus_20851_hook_acosf_clamp_domain(ps2_ctx *ctx);
-void slus_20851_slerp_stats(u64 *slerp_clamps, u64 *acosf_clamps);
-void slus_20851_slerp_set_stats(u64 slerp_clamps, u64 acosf_clamps);
+
+static _Atomic u64 g_slerp_clamps = 0u;
+static _Atomic u64 g_acosf_clamps = 0u;
+
+void ps2_cleanroom_note_slerp_clamp(void) {
+    atomic_fetch_add_explicit(&g_slerp_clamps, 1u, memory_order_relaxed);
+}
+
+void ps2_cleanroom_hook_acosf_clamp_domain(ps2_ctx *ctx) {
+    /* Shared safety net for acosf/asinf wrappers across supported titles:
+     * clamp tiny IEEE-754 RN domain overshoots (<= 1e-4) into [-1.0f, 1.0f]
+     * so __ieee754_acosf/__ieee754_asinf never divide 0.0f/0.0f -> PS2 FMAX. */
+    float x = ctx->f[12].f;
+    if (x > 1.0f && x <= 1.0001f) {
+        ctx->f[12].f = 1.0f;
+        atomic_fetch_add_explicit(&g_acosf_clamps, 1u, memory_order_relaxed);
+    } else if (x < -1.0f && x >= -1.0001f) {
+        ctx->f[12].f = -1.0f;
+        atomic_fetch_add_explicit(&g_acosf_clamps, 1u, memory_order_relaxed);
+    }
+}
+
+void ps2_cleanroom_slerp_stats(u64 *slerp_clamps, u64 *acosf_clamps) {
+    if (slerp_clamps) *slerp_clamps = atomic_load_explicit(&g_slerp_clamps, memory_order_relaxed);
+    if (acosf_clamps) *acosf_clamps = atomic_load_explicit(&g_acosf_clamps, memory_order_relaxed);
+}
+
+void ps2_cleanroom_slerp_set_stats(u64 slerp_clamps, u64 acosf_clamps) {
+    atomic_store_explicit(&g_slerp_clamps, slerp_clamps, memory_order_relaxed);
+    atomic_store_explicit(&g_acosf_clamps, acosf_clamps, memory_order_relaxed);
+}
 
 /* Binary metadata header stored alongside ps2_image.bin in per-title cache dir */
 #define AC5_META_MAGIC   0x4D354341u /* "AC5M" LE */
@@ -613,10 +641,6 @@ void ps2_cleanroom_text_bounds(u32 *lo, u32 *hi) {
     if (hi) *hi = g_text_hi;
 }
 
-void ps2_cleanroom_slerp_stats(u64 *slerp_clamps, u64 *acosf_clamps) {
-    slus_20851_slerp_stats(slerp_clamps, acosf_clamps);
-}
-
 int ps2_cleanroom_selftest(void) {
     int fails = 0;
     /* FIPS-180-4 SHA-256(""); e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 */
@@ -652,8 +676,8 @@ int ps2_cleanroom_selftest(void) {
     if (ps2_arm64_jit_selftest() != 0) fails++;
     {
         u64 saved_slerp = 0u, saved_acosf = 0u;
-        slus_20851_slerp_stats(&saved_slerp, &saved_acosf);
-        slus_20851_slerp_set_stats(0u, 0u);
+        ps2_cleanroom_slerp_stats(&saved_slerp, &saved_acosf);
+        ps2_cleanroom_slerp_set_stats(0u, 0u);
 
         ps2_ctx tctx;
         memset(&tctx, 0, sizeof tctx);
@@ -667,33 +691,33 @@ int ps2_cleanroom_selftest(void) {
         }
 
         tctx.f[12].f = 1.00000012f;
-        slus_20851_hook_acosf_clamp_domain(&tctx);
+        ps2_cleanroom_hook_acosf_clamp_domain(&tctx);
         if (tctx.f[12].f != 1.0f) {
             ps2_log("cleanroom selftest: acosf clamp(+eps) failed (%08X)", tctx.f[12].u);
             fails++;
         }
         tctx.f[12].f = -1.00000012f;
-        slus_20851_hook_acosf_clamp_domain(&tctx);
+        ps2_cleanroom_hook_acosf_clamp_domain(&tctx);
         if (tctx.f[12].f != -1.0f) {
             ps2_log("cleanroom selftest: acosf clamp(-eps) failed (%08X)", tctx.f[12].u);
             fails++;
         }
         tctx.f[12].f = 1.5f;
-        slus_20851_hook_acosf_clamp_domain(&tctx);
+        ps2_cleanroom_hook_acosf_clamp_domain(&tctx);
         if (tctx.f[12].f != 1.5f) {
             ps2_log("cleanroom selftest: acosf clamp(1.5) failed (%08X)", tctx.f[12].u);
             fails++;
         }
         {
             u64 c_slerp = 0u, c_acosf = 0u;
-            slus_20851_slerp_stats(&c_slerp, &c_acosf);
+            ps2_cleanroom_slerp_stats(&c_slerp, &c_acosf);
             if (c_slerp != 1u || c_acosf != 2u) {
                 ps2_log("cleanroom selftest: clamp counters unexpected");
                 fails++;
             }
         }
 
-        slus_20851_slerp_set_stats(saved_slerp, saved_acosf);
+        ps2_cleanroom_slerp_set_stats(saved_slerp, saved_acosf);
     }
     ps2_log("cleanroom selftest: %s", fails ? "FAILED" : "PASSED");
     return fails ? 1 : 0;

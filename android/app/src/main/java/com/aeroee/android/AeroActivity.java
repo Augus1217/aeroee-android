@@ -301,7 +301,8 @@ public class AeroActivity extends SDLActivity {
                 "PS2_REPLAY_SHOT",
                 "PS2_UPSCALE",
                 "PS2_PRESENT_MODE",
-                "PS2_ASYNC_GFX"
+                "PS2_ASYNC_GFX",
+                "PS2_NO_TRX_SKIP"
             };
             for (String key : benchKeys) {
                 try {

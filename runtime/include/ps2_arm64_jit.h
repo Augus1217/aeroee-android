@@ -61,6 +61,8 @@ void ps2_arm64_jit_dispatch(ps2_ctx *ctx, u32 addr);
 void ps2_arm64_jit_save_cache(void);
 int  ps2_arm64_jit_selftest(void);
 void ps2_arm64_jit_stats(int *active, u32 *blocks, u32 *code_kb, int *cache_hit);
+void ps2_arm64_jit_fp_anom_stats(u64 *div_zero_zero, u64 *sqrt_neg, u64 *fclamp_nan_inf);
+void ps2_arm64_jit_fp_anom_reset(void);
 void ps2_arm64_jit_prof_set(int on, int reset);
 void ps2_arm64_jit_prof_snapshot(ps2_jit_prof_t *out);
 

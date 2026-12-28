@@ -629,7 +629,7 @@ static VkPipeline present_pipe, present_fast_pipe;
 static VkShaderModule gs_zfs, colclip_fs;
 static VkPipeline colclip_pipe;
 static int zcopy_ok, colclip_ok, dual_src_blend_ok, clip_distance_ok;
-static int roaa_color_ok, feedback_loop_ok;
+static int roaa_color_ok, feedback_loop_ok, adreno_gpu;
 static VkRenderPass rt_rps[3][2][3];
 static VkRenderPass rt_rp_compat;
 #define RT_FB_CACHE_MAX 64u
@@ -1352,6 +1352,14 @@ static VkPipeline get_pipeline_ex(u32 topology, u32 blend, u32 depth, u32 mesh,
                                   u32 cull, u32 no_discard, u32 date_flag,
                                   u32 fast_flag);
 static inline u32 draw_no_discard(const vk_draw *d, u32 dkey) {
+    /* Qualcomm Adreno 7xx LRZ workaround: a NO_DISCARD draw with
+     * VK_COMPARE_OP_ALWAYS + depthWriteEnable=TRUE poisons the hardware
+     * Low-Resolution Z bounds/direction before reverse-Z (GEQUAL/GREATER)
+     * 3D draws, causing intermittent 8x4 tile and bin-edge dropouts at any
+     * distance/altitude. Routing those few ALWAYS+zwrite draws to the
+     * discard-capable shader disables LRZ writes for them at ~0 ms cost. */
+    if (adreno_gpu && ((dkey >> 2) & 1u) && (dkey & 3u) == 1u)
+        return 0u;
     return (!((dkey >> 10) & 1u)
             && !d->date
             && !((d->frag_flags >> 22) & 1u)
@@ -2538,6 +2546,9 @@ static int vk_init(void) {
     {
         VkPhysicalDeviceProperties pr;
         vkGetPhysicalDeviceProperties(phys, &pr);
+        adreno_gpu = (pr.vendorID == 0x5143u) ? 1 : 0;
+        if (adreno_gpu)
+            ps2_log("vk: Qualcomm Adreno LRZ guard active (ALWAYS+zwrite uses discard-capable shader)");
         gpu_timestamp_period = pr.limits.timestampPeriod;
         max_aniso = pr.limits.maxSamplerAnisotropy;
         max_image_dim = pr.limits.maxImageDimension2D;

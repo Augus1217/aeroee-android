@@ -96,7 +96,7 @@ _Static_assert(sizeof(ps2_cpu.vu0_flags[0]) == 4u, "vu0_flags element must be 4 
 #define JIT_PREEMPT_BUDGET 2048u
 
 #define AC5_JIT_MAGIC   0x4A354341u /* "AC5J" LE */
-#define AC5_JIT_VERSION 15u
+#define AC5_JIT_VERSION 16u
 
 enum jit_stub_id {
     STUB_MEM_R8S = 0,
@@ -532,23 +532,37 @@ static void h_div_u(ps2_ctx *ctx, int pipe, u32 a, u32 b) {
     ps2_divu(&ctx->lo, &ctx->hi, pipe, a, b);
 }
 
+static _Atomic u64 g_fp_anom_div_zero_zero = 0u;
+static _Atomic u64 g_fp_anom_sqrt_neg      = 0u;
+static _Atomic u64 g_fp_anom_nan_inf       = 0u;
+
 static float h_fdiv(float a, float b) {
     JIT_PROF_INC(fp_helper_calls);
+    if (a == 0.0f && b == 0.0f)
+        atomic_fetch_add_explicit(&g_fp_anom_div_zero_zero, 1u, memory_order_relaxed);
     return ps2_fdiv(a, b);
 }
 
 static float h_fsqrt(float a) {
     JIT_PROF_INC(fp_helper_calls);
+    if (a < 0.0f)
+        atomic_fetch_add_explicit(&g_fp_anom_sqrt_neg, 1u, memory_order_relaxed);
     return ps2_fsqrt(a);
 }
 
 static float h_frsqrt(float a, float b) {
     JIT_PROF_INC(fp_helper_calls);
+    if (b < 0.0f)
+        atomic_fetch_add_explicit(&g_fp_anom_sqrt_neg, 1u, memory_order_relaxed);
+    if (a == 0.0f && b == 0.0f)
+        atomic_fetch_add_explicit(&g_fp_anom_div_zero_zero, 1u, memory_order_relaxed);
     return ps2_frsqrt(a, b);
 }
 
 static u32 h_fclamp_bits(u32 u) {
     JIT_PROF_INC(fclamp_slow_calls);
+    if ((u & 0x7F800000u) == 0x7F800000u)
+        atomic_fetch_add_explicit(&g_fp_anom_nan_inf, 1u, memory_order_relaxed);
     if ((u & 0x7FFFFFFFu) > 0x7F800000u) return PS2_FMAX_U;
     if ((u & 0x7F800000u) == 0x7F800000u) return (u & 0x80000000u) | PS2_FMAX_U;
     if ((u & 0x7F800000u) == 0u) return u & 0x80000000u;
@@ -948,8 +962,11 @@ static void emit_load_mem(jit_emit_ctx *j, int rs, s32 simm, int rt, int size_by
     /* Resume: store x1 (or q0) into destination register */
     u32 resume_idx = b->len;
     if (size_bytes == 16) {
-        if (to_vf) a64_str_q(b, 0, REG_CTX, OFF_VU0_VF(rt));
-        else if (rt != 0) a64_str_q(b, 0, REG_CTX, OFF_R(rt));
+        if (to_vf) {
+            if (rt != 0) a64_str_q(b, 0, REG_CTX, OFF_VU0_VF(rt));
+        } else if (rt != 0) {
+            a64_str_q(b, 0, REG_CTX, OFF_R(rt));
+        }
     } else if (to_fpr) {
         a64_str_w(b, A64_X1, REG_CTX, OFF_F(rt));
     } else {
@@ -1448,6 +1465,7 @@ static void emit_cop2_insn(jit_emit_ctx *j, u32 pc, u32 w) {
         return;
     }
     if (rs == 0x05) { /* QMTC2 */
+        if (fs == 0) return;
         if (rt == 0) a64_fmov_s_w(b, 0, A64_XZR);
         else a64_ldr_q(b, 0, REG_CTX, OFF_R(rt));
         a64_str_q(b, 0, REG_CTX, OFF_VU0_VF(fs));
@@ -4703,6 +4721,48 @@ int ps2_arm64_jit_selftest(void) {
         }
     }
 
+    /* Test 13: VU0 vf0 hardwired write-protection (QMTC2 / LQC2) */
+    {
+        ps2_ctx init;
+        memset(&init, 0, sizeof init);
+        init.vu0.vf[0].f[0] = 0.0f;
+        init.vu0.vf[0].f[1] = 0.0f;
+        init.vu0.vf[0].f[2] = 0.0f;
+        init.vu0.vf[0].f[3] = 1.0f;
+        init.r[8].ud[0] = BASE + 0x400u;
+        init.r[9].uw[0] = 0x41200000u; /* 10.0f */
+        init.r[9].uw[1] = 0x42200000u; /* 40.0f */
+        init.r[9].uw[2] = 0x43200000u; /* 160.0f */
+        init.r[9].uw[3] = 0x44200000u; /* 640.0f */
+        memcpy(ps2_ram + BASE + 0x400u, &init.r[9], 16);
+        u32 p[6];
+        unsigned k = 0;
+        p[k++] = E_QMTC2(9, 0);          /* QMTC2 t1, vf0 (must be ignored) */
+        p[k++] = E_I(0x36, 8, 0, 0);     /* LQC2 vf0, 0(t0) (must be ignored) */
+        p[k++] = E_QMFC2(10, 0);         /* QMFC2 t2, vf0 */
+        p[k++] = E_R(31, 0, 0, 0, 0x08); /* JR ra */
+        p[k++] = 0x00000000u;
+        /* Verify interpreter leaves vf0 immutable before run_diff_test clears BASE */
+        memcpy(ps2_ram + BASE, p, k * sizeof(u32));
+        ps2_ctx ictx = init;
+        ps2_r5900_init(BASE, BASE + 0x400u, NULL, 0, NULL, 0);
+        ps2_r5900_dispatch(&ictx, BASE);
+        if (ictx.vu0.vf[0].u[0] != 0u || ictx.vu0.vf[0].u[1] != 0u
+            || ictx.vu0.vf[0].u[2] != 0u || ictx.vu0.vf[0].u[3] != 0x3F800000u
+            || ictx.r[10].uw[0] != 0u || ictx.r[10].uw[1] != 0u
+            || ictx.r[10].uw[2] != 0u || ictx.r[10].uw[3] != 0x3F800000u) {
+            ps2_log("arm64-jit selftest: vf0 guard failed (vf0=[%08X %08X %08X %08X] t2=[%08X %08X %08X %08X])",
+                    ictx.vu0.vf[0].u[0], ictx.vu0.vf[0].u[1],
+                    ictx.vu0.vf[0].u[2], ictx.vu0.vf[0].u[3],
+                    ictx.r[10].uw[0], ictx.r[10].uw[1],
+                    ictx.r[10].uw[2], ictx.r[10].uw[3]);
+            fails++;
+        }
+        fails += run_diff_test("vu0_vf0_guard", p, k, BASE, &init,
+                               BASE, BASE + 0x400u, NULL, 0, NULL, 0,
+                               arena, arena_cap, page_sz, &test_stubs);
+    }
+
 #undef E_R
 #undef E_I
 #undef E_J
@@ -4713,6 +4773,7 @@ int ps2_arm64_jit_selftest(void) {
 #undef E_QMTC2
 #undef E_CFC2
 
+    ps2_arm64_jit_fp_anom_reset();
     munmap(arena, arena_cap);
     ps2_log("arm64-jit selftest: %s", fails ? "FAILED" : "PASSED");
     return fails ? 1 : 0;
@@ -4925,6 +4986,18 @@ static u32 pick_top_hist(const u64 *hist, u32 hist_n, ps2_jit_op_stat *out,
     return n;
 }
 
+void ps2_arm64_jit_fp_anom_stats(u64 *div_zero_zero, u64 *sqrt_neg, u64 *fclamp_nan_inf) {
+    if (div_zero_zero)  *div_zero_zero  = atomic_load_explicit(&g_fp_anom_div_zero_zero, memory_order_relaxed);
+    if (sqrt_neg)       *sqrt_neg       = atomic_load_explicit(&g_fp_anom_sqrt_neg, memory_order_relaxed);
+    if (fclamp_nan_inf) *fclamp_nan_inf = atomic_load_explicit(&g_fp_anom_nan_inf, memory_order_relaxed);
+}
+
+void ps2_arm64_jit_fp_anom_reset(void) {
+    atomic_store_explicit(&g_fp_anom_div_zero_zero, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_fp_anom_sqrt_neg,      0u, memory_order_relaxed);
+    atomic_store_explicit(&g_fp_anom_nan_inf,       0u, memory_order_relaxed);
+}
+
 void ps2_arm64_jit_prof_set(int on, int reset) {
     if (reset) {
         atomic_store_explicit(&g_prof_active, 0, memory_order_release);
@@ -4984,6 +5057,14 @@ void ps2_arm64_jit_stats(int *active, u32 *blocks, u32 *code_kb, int *cache_hit)
     if (code_kb) *code_kb = 0u;
     if (cache_hit) *cache_hit = 0;
 }
+
+void ps2_arm64_jit_fp_anom_stats(u64 *div_zero_zero, u64 *sqrt_neg, u64 *fclamp_nan_inf) {
+    if (div_zero_zero)  *div_zero_zero  = 0u;
+    if (sqrt_neg)       *sqrt_neg       = 0u;
+    if (fclamp_nan_inf) *fclamp_nan_inf = 0u;
+}
+
+void ps2_arm64_jit_fp_anom_reset(void) {}
 
 void ps2_arm64_jit_prof_set(int on, int reset) {
     (void)on; (void)reset;

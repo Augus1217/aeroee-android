@@ -105,9 +105,6 @@ void hook_menu_tree_draw_begin(ps2_ctx *ctx);
 void hook_menu_tree_draw_end(ps2_ctx *ctx);
 #endif
 
-static _Atomic u64 g_slerp_clamps = 0u;
-static _Atomic u64 g_acosf_clamps = 0u;
-
 void slus_20851_hook_slerp_clamp_dot(ps2_ctx *ctx) {
     /* Clamp IEEE-754 RN +1 ULP dot-product overshoot in sub_3102B0 (0x00310450)
      * and sub_32A6B0 (0x0032A808) before (1.0f - dot*dot) so near-identical
@@ -116,31 +113,7 @@ void slus_20851_hook_slerp_clamp_dot(ps2_ctx *ctx) {
     int clamped = 0;
     if (ctx->f[20].f > 1.0f) { ctx->f[20].f = 1.0f; clamped = 1; }
     if (ctx->f[1].f  > 1.0f) { ctx->f[1].f  = 1.0f; clamped = 1; }
-    if (clamped) atomic_fetch_add_explicit(&g_slerp_clamps, 1u, memory_order_relaxed);
-}
-
-void slus_20851_hook_acosf_clamp_domain(ps2_ctx *ctx) {
-    /* Safety net across all 9 acosf (0x00372570) callers in SLUS_208.51:
-     * clamp tiny RN domain overshoots (<= 1e-4) into [-1.0f, 1.0f] so
-     * __ieee754_acosf never divides 0.0f/0.0f -> PS2 FMAX. */
-    float x = ctx->f[12].f;
-    if (x > 1.0f && x <= 1.0001f) {
-        ctx->f[12].f = 1.0f;
-        atomic_fetch_add_explicit(&g_acosf_clamps, 1u, memory_order_relaxed);
-    } else if (x < -1.0f && x >= -1.0001f) {
-        ctx->f[12].f = -1.0f;
-        atomic_fetch_add_explicit(&g_acosf_clamps, 1u, memory_order_relaxed);
-    }
-}
-
-void slus_20851_slerp_stats(u64 *slerp_clamps, u64 *acosf_clamps) {
-    if (slerp_clamps) *slerp_clamps = atomic_load_explicit(&g_slerp_clamps, memory_order_relaxed);
-    if (acosf_clamps) *acosf_clamps = atomic_load_explicit(&g_acosf_clamps, memory_order_relaxed);
-}
-
-void slus_20851_slerp_set_stats(u64 slerp_clamps, u64 acosf_clamps) {
-    atomic_store_explicit(&g_slerp_clamps, slerp_clamps, memory_order_relaxed);
-    atomic_store_explicit(&g_acosf_clamps, acosf_clamps, memory_order_relaxed);
+    if (clamped) ps2_cleanroom_note_slerp_clamp();
 }
 
 const ps2_cleanroom_binding k_slus_20851_overrides[] = {
@@ -310,7 +283,7 @@ const ps2_cleanroom_binding k_slus_20851_hooks[] = {
     { 0x0035A974u, hook_file_open },
     { 0x0035B804u, hook_path_split },
     { 0x0035ED24u, hook_dev_lookup },
-    { 0x00372570u, slus_20851_hook_acosf_clamp_domain },
+    { 0x00372570u, ps2_cleanroom_hook_acosf_clamp_domain },
 };
 const unsigned k_slus_20851_hook_count =
     (unsigned)(sizeof(k_slus_20851_hooks) / sizeof(k_slus_20851_hooks[0]));

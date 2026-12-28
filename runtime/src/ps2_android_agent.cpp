@@ -324,18 +324,22 @@ void write_status_json(char *out, int cap, bool include_dump) {
         int jit_on = 0, jit_hit = 0;
         u32 jit_blks = 0, jit_kb = 0;
         u64 slerp_clamps = 0, acosf_clamps = 0;
+        u64 fp_div00 = 0, fp_sqrtneg = 0, fp_naninf = 0;
         u64 vp_nat = 0, vp_fb = 0, vp_unrec = 0;
         const ps2_title_profile_t *prof = ps2_title_get_active();
         ps2_arm64_jit_stats(&jit_on, &jit_blks, &jit_kb, &jit_hit);
+        ps2_arm64_jit_fp_anom_stats(&fp_div00, &fp_sqrtneg, &fp_naninf);
         ps2_cleanroom_slerp_stats(&slerp_clamps, &acosf_clamps);
         rn_vp_get_totals(&vp_nat, &vp_fb, &vp_unrec);
         app(",\"title_serial\":\"%s\",\"title_caps\":%u,\"rn_vp_native\":%llu,\"rn_vp_fallback\":%llu,\"rn_vp_unrec\":%llu"
-            ",\"jit\":{\"active\":%s,\"blocks\":%u,\"code_kb\":%u,\"cache_hit\":%s,\"slerp_clamps\":%llu,\"acosf_clamps\":%llu}",
+            ",\"jit\":{\"active\":%s,\"blocks\":%u,\"code_kb\":%u,\"cache_hit\":%s,\"slerp_clamps\":%llu,\"acosf_clamps\":%llu"
+            ",\"fp_anom\":{\"div00\":%llu,\"sqrt_neg\":%llu,\"nan_inf\":%llu}}",
             prof && prof->serial ? prof->serial : "none",
             prof ? prof->caps : 0u,
             (unsigned long long)vp_nat, (unsigned long long)vp_fb, (unsigned long long)vp_unrec,
             jit_on ? "true" : "false", jit_blks, jit_kb, jit_hit ? "true" : "false",
-            (unsigned long long)slerp_clamps, (unsigned long long)acosf_clamps);
+            (unsigned long long)slerp_clamps, (unsigned long long)acosf_clamps,
+            (unsigned long long)fp_div00, (unsigned long long)fp_sqrtneg, (unsigned long long)fp_naninf);
     }
 #endif
 

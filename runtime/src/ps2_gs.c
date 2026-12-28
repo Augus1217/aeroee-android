@@ -1612,16 +1612,68 @@ static int uprec_find_exact(u32 dbp, u32 dbw, u32 dpsm, u32 x, u32 y,
     return -1;
 }
 
+static int gs_no_trx_skip(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("PS2_NO_TRX_SKIP");
+        v = (e && *e && *e != '0') ? 1 : 0;
+        if (v) ps2_log("gs: TRX verify-skip disabled (PS2_NO_TRX_SKIP)");
+    }
+    return v;
+}
+
+static int gs_trx_skip_coherent(u32 dbp, u32 dbw, u32 dpsm, u32 x, u32 y,
+                                u32 w, u32 h) {
+    gs_geom g;
+    u32 ppr, first, last, plo, phi;
+    if (!w || !h) return 0;
+    gs_psm_geom(dpsm, &g);
+    if (!dbw) dbw = g.pw;
+    ppr = dbw / g.pw;
+    if (!ppr) ppr = 1;
+    first = (y / g.ph) * ppr + (x / g.pw);
+    last  = gs_page_span(&g, dbw, x + w - 1u, y + h - 1u) - 1u;
+    if (last < first) last = first;
+    plo = (dbp + first * GS_PAGE_BYTES) / GS_PAGE_BYTES;
+    phi = (dbp + last * GS_PAGE_BYTES) / GS_PAGE_BYTES;
+    if (phi >= GS_VRAM_PAGES) phi = GS_VRAM_PAGES - 1u;
+    if (fmv_lin_live > 0u) {
+        gs_geom fg;
+        gs_psm_geom(PSM_CT32, &fg);
+        for (u32 k = 0; k < FMV_LIN_N; k++) {
+            fmv_lin_slot *fl = &fmv_lin[k];
+            if (!fl->ver) continue;
+            u32 f_lo = fl->dbp / GS_PAGE_BYTES;
+            u32 f_hi = (fl->dbp + gs_page_span(&fg, fl->dbw, fl->w - 1u, fl->h - 1u) * GS_PAGE_BYTES - 1u) / GS_PAGE_BYTES;
+            if (f_lo <= phi && f_hi >= plo) return 0;
+        }
+    }
+    {
+        u32 own = dbp | 1u;
+        for (u32 p = plo; p <= phi; p++) {
+            if (gs_page_owner[p] != own && gs_shadow_head[p] != 0u) {
+                for (u32 i = gs_shadow_head[p]; i; i = gs_shadow[i - 1u].next) {
+                    if (gs_shadow[i - 1u].owner == own)
+                        return 0;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
 static void trx_skip_abort_to_write(void) {
     int slot = trx_skip_slot;
+    int geom_changed = (gs_reg[GS_BITBLTBUF] != trx_bb_seen
+                        || gs_reg[GS_TRXREG] != trx_rg_seen
+                        || gs_reg[GS_TRXPOS] != trx_pos_seen);
     trx_skip_slot = -1;
     gs_stat_trx_mismatch++;
     if (slot < 0 || (u32)slot >= uprec_n) return;
     uprec *r = &uprecs[slot];
-    if (!r->bytes || r->lost) {
-        u32 raw_dbw = (u32)((gs_reg[GS_BITBLTBUF] >> 48) & 0x3Full) * 64u;
-        uprec_begin(trx_dbp, raw_dbw, trx_dpsm, trx_sax, trx_say, trx_rrw, trx_rrh);
-        if (uprec_cur >= 0) uprecs[uprec_cur].pos = trx_skip_off;
+    if (!r->bytes || r->lost || geom_changed) {
+        uprec_cur = -1;
+        blk_marking = 0xFFFFFFFFu;
     } else {
         r->pos = trx_skip_off;
         r->valid = 0;
@@ -1662,10 +1714,13 @@ static void trx_begin(void) {
         u32 bits = psm_upload_bits(dpsm);
         if (gs_vram && rrw && rrh && bits
             && vram_watch == 0xFFFFFFFFu && !PS2_ENV("PS2_TRACE_MPEG")
-            && !ps2_diag_armed && !gs_is_fmv_strip(dpsm, rrw, rrh)) {
+            && !ps2_diag_armed && !gs_no_trx_skip()
+            && !gs_is_fmv_strip(dpsm, rrw, rrh)) {
             u32 need = (u32)(((u64)rrw * rrh * bits + 7u) / 8u);
             int slot = uprec_find_exact(dbp, raw_dbw, dpsm, sax, say, rrw, rrh, need);
-            if (slot >= 0) {
+            if (slot >= 0
+                && gs_trx_skip_coherent(dbp, raw_dbw ? raw_dbw : 64u, dpsm,
+                                        sax, say, rrw, rrh)) {
                 trx_skip_slot = slot;
                 trx_skip_off = 0u;
                 uprec_cur = -1;
@@ -1888,6 +1943,10 @@ static void trx_data(u64 qw) {
 }
 static void trx_data_inner(u64 qw) {
     if (trx_skip_slot >= 0) {
+        if (trx_left == 0u) {
+            trx_skip_slot = -1;
+            return;
+        }
         if (gs_reg[GS_BITBLTBUF] != trx_bb_seen
             || gs_reg[GS_TRXREG] != trx_rg_seen
             || gs_reg[GS_TRXPOS] != trx_pos_seen) {
@@ -2047,6 +2106,59 @@ int ps2_gs_decode_indexed(u32 tbp, u32 tbw, u32 psm, u32 w, u32 h, u32 cbp,
             o[3] = (u8)(c >> 24);
         }
     return 0;
+}
+
+static void gs_clut_vram_range(u64 t0, u64 texclut, u32 *out_clo, u32 *out_chi) {
+    u32 psm = (u32)((t0 >> 20) & 0x3Full);
+    int indexed = (psm == PSM_T8 || psm == PSM_T4 || psm == PSM_T8H
+                   || psm == PSM_T4HL || psm == PSM_T4HH);
+    if (!indexed) {
+        *out_clo = 0u;
+        *out_chi = 0u;
+        return;
+    }
+    u32 cbp  = (u32)((t0 >> 37) & 0x3FFFull) * 256u;
+    u32 cpsm = (u32)((t0 >> 51) & 0xFull);
+    u32 csm  = (u32)((t0 >> 55) & 1ull);
+    u32 csa  = (u32)((t0 >> 56) & 0x1Full);
+    int four = (psm == PSM_T4 || psm == PSM_T4HL || psm == PSM_T4HH);
+    u32 n    = four ? 16u : 256u;
+    u32 epsm = (cpsm == PSM_CT16 || cpsm == PSM_CT16S) ? PSM_CT16 : PSM_CT32;
+    gs_geom cg;
+    gs_psm_geom(epsm, &cg);
+    u32 lo_p = ~0u, hi_p = 0u;
+    if (csm) {
+        u32 cw = (u32)(texclut & 0x3Full) * 64u;
+        if (!cw) cw = 64u;
+        u32 ppr = cw / cg.pw;
+        if (!ppr) ppr = 1u;
+        u32 cx0 = (u32)(((texclut >> 6) & 0x3Full) * 16ull) + csa * 16u;
+        u32 cx1 = cx0 + n - 1u;
+        u32 cy  = (u32)((texclut >> 12) & 0x3FFull);
+        lo_p = (cy / cg.ph) * ppr + (cx0 / cg.pw);
+        hi_p = gs_page_span(&cg, cw, cx1, cy) - 1u;
+    } else if (four) {
+        u32 e0 = csa * 16u;
+        u32 e1 = e0 + 15u;
+        u32 cy0 = e0 / 8u;
+        u32 cy1 = e1 / 8u;
+        lo_p = cy0 / cg.ph;
+        hi_p = gs_page_span(&cg, 64u, 7u, cy1) - 1u;
+    } else {
+        u32 e0 = csa * 16u;
+        u32 e1 = e0 + 255u;
+        u32 cy0 = e0 / 16u;
+        u32 cy1 = e1 / 16u;
+        lo_p = cy0 / cg.ph;
+        hi_p = gs_page_span(&cg, 64u, 15u, cy1) - 1u;
+    }
+    if (hi_p < lo_p) hi_p = lo_p;
+    u32 clo = cbp + lo_p * GS_PAGE_BYTES;
+    u32 chi = cbp + (hi_p + 1u) * GS_PAGE_BYTES;
+    if (chi > (u32)GS_VRAM_SIZE) chi = (u32)GS_VRAM_SIZE;
+    if (clo > chi) clo = chi;
+    *out_clo = clo;
+    *out_chi = chi;
 }
 
 static u32 clut_entry_at(u32 cbp, u32 cpsm, u32 csm, u32 csa, u32 psm, u32 idx) {
@@ -3001,7 +3113,6 @@ static u32 current_texture_inner(float *out_w, float *out_h) {
                 ? ps2_vk_texture_stream(key, hash, tex_scratch, tw, th)
                 : ps2_vk_texture(key, hash, tex_scratch, tw, th);
         u32 slot = (reuse_slot < TEXCACHE_N) ? reuse_slot : (texcache_next++ % TEXCACHE_N);
-        u32 cbp = (u32)((t0 >> 37) & 0x3FFFull) * 256u;
         if (texcache[slot].used) {
             u32 old_bucket = texcache_bucket(texcache[slot].t0,
                 texcache[slot].clut, texcache[slot].lod);
@@ -3015,19 +3126,7 @@ static u32 current_texture_inner(float *out_w, float *out_h) {
         texcache[slot].tlo = tbp;
         texcache[slot].tbw = tbw;
         texcache[slot].thi = tbp + t_span_pages * GS_PAGE_BYTES;
-        {
-            int indexed = (psm == PSM_T8 || psm == PSM_T4 || psm == PSM_T8H
-                           || psm == PSM_T4HL || psm == PSM_T4HH);
-            if (indexed) {
-                u32 clut_bytes = (psm == PSM_T4 || psm == PSM_T4HL
-                                  || psm == PSM_T4HH) ? 256u : 2048u;
-                texcache[slot].clo = cbp;
-                texcache[slot].chi = cbp + clut_bytes;
-            } else {
-                texcache[slot].clo = 0u;
-                texcache[slot].chi = 0u;
-            }
-        }
+        gs_clut_vram_range(t0, clut, &texcache[slot].clo, &texcache[slot].chi);
         { u32 e = gs_content_epoch(tbp, tbw, texcache[slot].tlo,
                                    texcache[slot].thi);
           u32 c = gs_range_epoch(texcache[slot].clo, texcache[slot].chi);
@@ -4824,6 +4923,11 @@ void ps2_gs_hwreg_stream(const void *data, u32 qwc) {
     PS2_PHASE_BEGIN(PS2_PH_TRX);
     if (qwc > 0u) {
         if (trx_skip_slot >= 0) {
+            if (trx_left == 0u) {
+                trx_skip_slot = -1;
+                PS2_PHASE_END(PS2_PH_TRX);
+                return;
+            }
             if (gs_reg[GS_BITBLTBUF] != trx_bb_seen
                 || gs_reg[GS_TRXREG] != trx_rg_seen
                 || gs_reg[GS_TRXPOS] != trx_pos_seen) {
@@ -4834,6 +4938,18 @@ void ps2_gs_hwreg_stream(const void *data, u32 qwc) {
                 u32 nb = qwc * 16u;
                 u32 avail = r->need > trx_skip_off ? r->need - trx_skip_off : 0u;
                 u32 take = nb < avail ? nb : avail;
+                if (!r->lost && r->bytes && avail == 0u) {
+                    memcpy(&gs_reg[GS_HWREG], src + (size_t)(qwc - 1u) * 16u + 8u, 8);
+                    r->seq = ++uprec_seq;
+                    uprec_lru_unlink((u32)trx_skip_slot);
+                    uprec_lru_push((u32)trx_skip_slot, 1);
+                    gs_stat_trx_skipped++;
+                    gs_stat_trx_skipped_bytes += r->need;
+                    trx_left = 0u;
+                    trx_skip_slot = -1;
+                    PS2_PHASE_END(PS2_PH_TRX);
+                    return;
+                }
                 if (!r->lost && r->bytes && take > 0u
                     && memcmp(r->bytes + trx_skip_off, src, take) == 0) {
                     u32 ppq = trx_npix * 2u;
@@ -5267,6 +5383,78 @@ int ps2_gs_selftest(void) {
         gs_expect("partial mip T scale",(u32)h,128);
         memset(texcache,0,sizeof(texcache));
         memset(texmembers,0,sizeof(texmembers));
+    }
+    {
+        /* CLUT range (csa + CSM2) test */
+        u32 clo = 0u, chi = 0u;
+        const u32 cbp = 0x100000u;
+        u64 t0_csa = ((u64)(cbp / 256u) << 37) | ((u64)PSM_T4 << 20)
+                   | ((u64)PSM_CT32 << 51) | (16ull << 56);
+        gs_clut_vram_range(t0_csa, 0ull, &clo, &chi);
+        gs_expect("CLUT csa=16 range beyond cbp+256",
+                  (clo >= cbp && chi > cbp + 256u) ? 1u : 0u, 1u);
+        u64 t0_csm2 = ((u64)(cbp / 256u) << 37) | ((u64)PSM_T4 << 20)
+                    | ((u64)PSM_CT32 << 51) | (1ull << 55);
+        u64 tc_csm2 = 1ull | (4ull << 6) | (16ull << 12); /* cbw=64, cou=4 (x=64), cov=16 */
+        gs_clut_vram_range(t0_csm2, tc_csm2, &clo, &chi);
+        gs_expect("CLUT CSM2 range covers non-zero page",
+                  (clo >= cbp + GS_PAGE_BYTES && chi > clo) ? 1u : 0u, 1u);
+        /* Verify CSM1 T4 csa=16 invalidates on upper page write */
+        memset(gs_vram, 0, GS_VRAM_SIZE);
+        memset(texcache, 0, sizeof(texcache));
+        memset(texmembers, 0, sizeof(texmembers));
+        gs_reg[GS_TEX0_1] = (0x200000u / 256u) | (1ull << 14) | ((u64)PSM_T4 << 20)
+                          | (5ull << 26) | (5ull << 30) | ((u64)(cbp / 256u) << 37)
+                          | ((u64)PSM_CT32 << 51) | (16ull << 56);
+        gs_reg[GS_TEXCLUT] = 0ull;
+        gs_reg[GS_TEX1_1] = 0ull;
+        float twf, thf;
+        current_texture(&twf, &thf);
+        u32 prev_epoch = gs_validation_seq;
+        gs_mark_dirty(clo, chi);
+        gs_expect("CLUT upper-page dirty bumps validation seq",
+                  gs_validation_seq > prev_epoch ? 1u : 0u, 1u);
+        u32 hit_idx = 0u;
+        int cached_ok = texcache_find(gs_reg[GS_TEX0_1], gs_reg[GS_TEXCLUT],
+                                      gs_tex_lod(), &hit_idx, &twf, &thf, NULL);
+        gs_expect("CLUT csa=16 invalidated after upper-page dirty", (u32)cached_ok, 0u);
+    }
+    {
+        /* Mid-stream trx_skip_abort_to_write() integrity test */
+        u8 patA[256], patB[256];
+        memset(patA, 0, sizeof patA);
+        memset(patB, 0, sizeof patB);
+        for (u32 k = 128; k < 256; k++) { patA[k] = (u8)(k ^ 0x5Au); patB[k] = (u8)(k ^ 0xA5u); }
+        memset(gs_vram, 0, GS_VRAM_SIZE);
+        uprec_invalidate_all();
+        gs_reg[GS_BITBLTBUF] = ((u64)(0x240000u / 256u) << 32) | (1ull << 48) | ((u64)PSM_T8 << 56);
+        gs_reg[GS_TRXPOS] = 0ull;
+        gs_reg[GS_TRXREG] = 16ull | (16ull << 32);
+        trx_begin();
+        for (u32 k = 0; k < 256; k += 8) {
+            u64 qw; memcpy(&qw, patA + k, 8);
+            trx_data_inner(qw);
+        }
+        /* Upload B: identical top half (triggers skip), different bottom half (mid-stream abort) */
+        trx_begin();
+        for (u32 k = 0; k < 256; k += 8) {
+            u64 qw; memcpy(&qw, patB + k, 8);
+            trx_data_inner(qw);
+        }
+        u32 bad = 0;
+        for (u32 py = 0; py < 16; py++)
+            for (u32 px = 0; px < 16; px++)
+                if (vram_get(0x240000u, 64u, px, py, PSM_T8) != patB[py * 16 + px]) bad++;
+        gs_expect("trx_skip abort writes exact patB", bad, 0u);
+        /* Upload B again: must skip cleanly with zero mismatch */
+        u64 skip_before = gs_stat_trx_skipped;
+        trx_begin();
+        for (u32 k = 0; k < 256; k += 8) {
+            u64 qw; memcpy(&qw, patB + k, 8);
+            trx_data_inner(qw);
+        }
+        gs_expect("trx_skip hits on repeat patB",
+                  (gs_stat_trx_skipped == skip_before + 1u) ? 1u : 0u, 1u);
     }
     ps2_log("gs selftest: %s", gs_test_fail ? "FAILED" : "all checks passed");
     return gs_test_fail ? 1 : 0;
