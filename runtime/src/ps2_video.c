@@ -591,7 +591,11 @@ typedef struct {
     int snap_valid;
     int snap_alpha_valid;
     int snap_ever;
+#define TARGET_DIRTY_MAX 16u
     s32 sdx0, sdy0, sdx1, sdy1;
+    s32 sdirty[TARGET_DIRTY_MAX][4];
+    u32 nsdirty;
+    int sdirty_overflow;
     int created;
     int drawn;
     int dclear;
@@ -606,6 +610,36 @@ typedef struct {
 } vk_target;
 static vk_target rts[RT_SLOTS];
 static u32 rt_w = 640, rt_h = 448;
+
+static inline void target_dirty_reset(vk_target *t) {
+    t->sdx0 = (s32)rt_w; t->sdy0 = (s32)rt_h;
+    t->sdx1 = 0;         t->sdy1 = 0;
+    t->nsdirty = 0;
+    t->sdirty_overflow = 0;
+}
+
+static inline void target_dirty_add(vk_target *t, s32 x0, s32 y0, s32 x1, s32 y1) {
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (s32)rt_w) x1 = (s32)rt_w;
+    if (y1 > (s32)rt_h) y1 = (s32)rt_h;
+    if (x1 <= x0 || y1 <= y0) return;
+    if (x0 < t->sdx0) t->sdx0 = x0;
+    if (y0 < t->sdy0) t->sdy0 = y0;
+    if (x1 > t->sdx1) t->sdx1 = x1;
+    if (y1 > t->sdy1) t->sdy1 = y1;
+    if (!t->sdirty_overflow) {
+        if (t->nsdirty < TARGET_DIRTY_MAX) {
+            t->sdirty[t->nsdirty][0] = x0;
+            t->sdirty[t->nsdirty][1] = y0;
+            t->sdirty[t->nsdirty][2] = x1;
+            t->sdirty[t->nsdirty][3] = y1;
+            t->nsdirty++;
+        } else {
+            t->sdirty_overflow = 1;
+        }
+    }
+}
 #define RT_SCALE_MAX 8u
 static u32 rt_scale = 1;
 static u32 auto_scale_target = 1;
@@ -2357,8 +2391,7 @@ static int create_target(vk_target *t) {
     t->snap_valid = 0;
     t->snap_alpha_valid = 0;
     t->snap_ever = 0;
-    t->sdx0 = (s32)rt_w; t->sdy0 = (s32)rt_h;
-    t->sdx1 = 0; t->sdy1 = 0;
+    target_dirty_reset(t);
     t->slayout = VK_IMAGE_LAYOUT_UNDEFINED;
     t->created = 1;
     t->drawn = 0;
@@ -3918,8 +3951,7 @@ static VkDescriptorSet target_snapshot_ex(VkCommandBuffer cmd, vk_target *t,
         if (cx0 >= cx1 || cy0 >= cy1) {
             t->snap_valid = 1;
             t->snap_alpha_valid = 1;
-            t->sdx0 = (s32)rt_w; t->sdy0 = (s32)rt_h;
-            t->sdx1 = 0; t->sdy1 = 0;
+            target_dirty_reset(t);
             return t->sset;
         }
     }
@@ -4001,8 +4033,7 @@ static VkDescriptorSet target_snapshot_ex(VkCommandBuffer cmd, vk_target *t,
     t->snap_valid = 1;
     t->snap_alpha_valid = 1;
     t->snap_ever = 1;
-    t->sdx0 = (s32)rt_w; t->sdy0 = (s32)rt_h;
-    t->sdx1 = 0; t->sdy1 = 0;
+    target_dirty_reset(t);
     t->drawn = 1;
     if (reopen) begin_rendering_ex(cmd, t, cur_zt ? cur_zt : t, 0, 0, hint);
     return t->sset;
@@ -4231,8 +4262,8 @@ static void colclip_resolve(VkCommandBuffer cmd, vk_target *t, vk_target *zt) {
     t->snap_valid = 0;
     t->snap_alpha_valid = 0;
     t->date_dirty = 1;
-    t->sdx0 = 0; t->sdy0 = 0;
-    t->sdx1 = (s32)rt_w; t->sdy1 = (s32)rt_h;
+    target_dirty_reset(t);
+    target_dirty_add(t, 0, 0, (s32)rt_w, (s32)rt_h);
 }
 
 typedef struct {
@@ -4538,10 +4569,7 @@ static void native_pass_batch(VkCommandBuffer cmd, vk_frame *fr,
                 sc.extent.height = (u32)(y1 - y0) * rt_scale;
                 vkCmdSetScissor(cmd, 0, 1, &sc);
                 t->snap_valid = 0;
-                if (x0 < t->sdx0) t->sdx0 = x0;
-                if (y0 < t->sdy0) t->sdy0 = y0;
-                if (x1 > t->sdx1) t->sdx1 = x1;
-                if (y1 > t->sdy1) t->sdy1 = y1;
+                target_dirty_add(t, x0, y0, x1, y1);
             }
             want_pipe = dk->native == PS2_VK_NATIVE_SUN_GHOST_SUB
                       ? rn_sun_sub_pipe : rn_sun_pipe;
@@ -5351,10 +5379,33 @@ static void rp_compute_hint(u32 start_i, int rt_idx, int zrt_idx, int clip_mode,
         if (sx1 > (s32)rt_w) sx1 = (s32)rt_w;
         if (sy1 > (s32)rt_h) sy1 = (s32)rt_h;
         if (sx1 > sx0 && sy1 > sy0) {
-            if (sx0 < x0) x0 = sx0;
-            if (sy0 < y0) y0 = sy0;
-            if (sx1 > x1) x1 = sx1;
-            if (sy1 > y1) y1 = sy1;
+            if (d->native != PS2_VK_NATIVE_MESH && rep_verts
+                && d->count > 0u && d->count <= 128u
+                && d->first <= rep_nverts && d->count <= rep_nverts - d->first) {
+                const ps2_vk_vertex *vv = &rep_verts[d->first];
+                float bx0 = vv[0].x, bx1 = bx0, by0 = vv[0].y, by1 = by0;
+                for (u32 k = 1u; k < d->count; k++) {
+                    if (vv[k].x < bx0) bx0 = vv[k].x;
+                    if (vv[k].x > bx1) bx1 = vv[k].x;
+                    if (vv[k].y < by0) by0 = vv[k].y;
+                    if (vv[k].y > by1) by1 = vv[k].y;
+                }
+                s32 pad = (d->topology == PS2_VK_POINTS) ? ((s32)ceilf(max_point_size) + 2) : 2;
+                s32 vx0 = (s32)floorf(bx0) - pad;
+                s32 vy0 = (s32)floorf(by0) - pad;
+                s32 vx1 = (s32)ceilf(bx1) + pad;
+                s32 vy1 = (s32)ceilf(by1) + pad;
+                if (vx0 > sx0) sx0 = vx0;
+                if (vy0 > sy0) sy0 = vy0;
+                if (vx1 < sx1) sx1 = vx1;
+                if (vy1 < sy1) sy1 = vy1;
+            }
+            if (sx1 > sx0 && sy1 > sy0) {
+                if (sx0 < x0) x0 = sx0;
+                if (sy0 < y0) y0 = sy0;
+                if (sx1 > x1) x1 = sx1;
+                if (sy1 > y1) y1 = sy1;
+            }
         }
         if (!hit_self) {
             if ((dkey & 3u) != 1u || ((dkey >> 10) & 1u))
@@ -5638,6 +5689,65 @@ static void optimize_draw_list(const u32 **out_mesh_idx, u32 *out_mesh_nidx) {
         *out_mesh_idx = rep_mesh->idx;
         *out_mesh_nidx = rep_mesh->nidx;
     }
+}
+
+static int target_snap_disjoint(const vk_target *t, const vk_draw *d) {
+    if (!t->snap_ever || !t->sset
+        || t->slayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        return 0;
+    if (t->sdx0 >= t->sdx1 || t->sdy0 >= t->sdy1)
+        return 1;
+    if (d->native == PS2_VK_NATIVE_MESH || !rep_verts
+        || d->count == 0u || d->count > 64u
+        || d->first > rep_nverts || d->count > rep_nverts - d->first)
+        return 0;
+    /* Require FST=1 (texel-space UVs) and non-shuffle_rg (gl_FragCoord). */
+    if (!((d->frag_flags >> 2) & 1u) || ((d->frag_flags >> 24) & 1u))
+        return 0;
+    u32 wms = d->wrap & 3u, wmt = (d->wrap >> 2) & 3u;
+    if (wms == 3u || wmt == 3u) return 0;
+    const ps2_vk_vertex *vv = &rep_verts[d->first];
+    float half = ((d->frag_flags >> 25) & 1u) ? 0.5f : 0.0f;
+    float umin = vv[0].s - half, umax = umin;
+    float vmin = vv[0].t - half, vmax = vmin;
+    for (u32 k = 1u; k < d->count; k++) {
+        float u = vv[k].s - half, v = vv[k].t - half;
+        if (u < umin) umin = u;
+        if (u > umax) umax = u;
+        if (v < vmin) vmin = v;
+        if (v > vmax) vmax = v;
+    }
+    if (wms == 0u && (umin < -0.5f || umax > (float)rt_w - 0.5f)) return 0;
+    if (wmt == 0u && (vmin < -0.5f || vmax > (float)rt_h - 0.5f)) return 0;
+    if (wms == 2u) {
+        float lo = (float)d->minu, hi = (float)(d->maxu >= d->minu ? d->maxu : d->minu);
+        if (umin < lo) umin = lo; if (umax > hi) umax = hi;
+        if (umin > hi) umin = hi; if (umax < lo) umax = lo;
+    }
+    if (wmt == 2u) {
+        float lo = (float)d->minv, hi = (float)(d->maxv >= d->minv ? d->maxv : d->minv);
+        if (vmin < lo) vmin = lo; if (vmax > hi) vmax = hi;
+        if (vmin > hi) vmin = hi; if (vmax < lo) vmax = lo;
+    }
+    s32 su0 = (s32)floorf(umin) - 2;
+    s32 sv0 = (s32)floorf(vmin) - 2;
+    s32 su1 = (s32)ceilf(umax) + 2;
+    s32 sv1 = (s32)ceilf(vmax) + 2;
+    if (su0 < 0) su0 = 0;
+    if (sv0 < 0) sv0 = 0;
+    if (su1 > (s32)rt_w) su1 = (s32)rt_w;
+    if (sv1 > (s32)rt_h) sv1 = (s32)rt_h;
+    if (su1 <= su0 || sv1 <= sv0) return 1;
+    if (t->sdirty_overflow) {
+        return (su1 <= t->sdx0 || su0 >= t->sdx1
+                || sv1 <= t->sdy0 || sv0 >= t->sdy1) ? 1 : 0;
+    }
+    for (u32 k = 0; k < t->nsdirty; k++) {
+        if (su1 > t->sdirty[k][0] && su0 < t->sdirty[k][2]
+            && sv1 > t->sdirty[k][1] && sv0 < t->sdirty[k][3])
+            return 0;
+    }
+    return 1;
 }
 
 static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
@@ -5954,28 +6064,36 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
             VkDescriptorSet rset = 0;
             if (d->tex_self && d->rt < RT_SLOTS && (int)d->rt == cur_rt
                 && d->tex_rt == (u16)(d->rt + 1u) && !d->tex_depth) {
+                vk_target *st = &rts[d->rt];
+                int disjoint = target_snap_disjoint(st, d);
                 if (i > 0 && rep_draws[i - 1].rt == d->rt && rep_draws[i - 1].tex_self
                     && (rep_draws[i - 1].frag_flags != d->frag_flags
                     || rep_draws[i - 1].blend != d->blend
-                    || rep_draws[i - 1].wrap != d->wrap))
-                    rts[d->rt].snap_valid = 0;
-                u64 snap_before = stat_snap_copies;
-                rp_hint_t hint;
-                rp_compute_hint(i, (int)d->rt, (int)zrt, clip_open, 0, &hint);
-                rset = target_snapshot(cmd, &rts[d->rt], &hint);
-                if (rset) stat_selfreads++;
-                if (stat_snap_copies != snap_before) {
-                    bound_pipe = VK_NULL_HANDLE;
-                    last_pipe_key = ~0ull;
-                    bound_sets[0] = bound_sets[1] = VK_NULL_HANDLE;
-                    mset_ok = 0;
-                    have_sc = 0;
-                    have_pc = 0;
-                    bound_fix = ~0u;
-                    cur_fb_w = 0;
-                    vb = 0;
-                    line_w_set = 0;
-                    ib_ok = 0;
+                    || rep_draws[i - 1].wrap != d->wrap)
+                    && !disjoint)
+                    st->snap_valid = 0;
+                if (!st->snap_valid && disjoint) {
+                    rset = st->sset;
+                    stat_selfreads++;
+                } else {
+                    u64 snap_before = stat_snap_copies;
+                    rp_hint_t hint;
+                    rp_compute_hint(i, (int)d->rt, (int)zrt, clip_open, 0, &hint);
+                    rset = target_snapshot(cmd, st, &hint);
+                    if (rset) stat_selfreads++;
+                    if (stat_snap_copies != snap_before) {
+                        bound_pipe = VK_NULL_HANDLE;
+                        last_pipe_key = ~0ull;
+                        bound_sets[0] = bound_sets[1] = VK_NULL_HANDLE;
+                        mset_ok = 0;
+                        have_sc = 0;
+                        have_pc = 0;
+                        bound_fix = ~0u;
+                        cur_fb_w = 0;
+                        vb = 0;
+                        line_w_set = 0;
+                        ib_ok = 0;
+                    }
                 }
             } else if (d->tex_rt && d->tex_rt <= RT_SLOTS) {
                 vk_target *src = &rts[d->tex_rt - 1];
@@ -6169,7 +6287,8 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
                 if (writes_rgb || writes_alpha) {
                     s32 dx0 = d->scissor[0], dy0 = d->scissor[2];
                     s32 dx1 = d->scissor[1] + 1, dy1 = d->scissor[3] + 1;
-                    if (d->native != PS2_VK_NATIVE_MESH && d->count > 0 && d->count <= 24u && rep_verts) {
+                    if (d->native != PS2_VK_NATIVE_MESH && d->count > 0 && d->count <= 64u
+                        && rep_verts && d->first <= rep_nverts && d->count <= rep_nverts - d->first) {
                         float bx0 = 1e9f, by0 = 1e9f, bx1 = -1e9f, by1 = -1e9f;
                         for (u32 k = 0; k < d->count; k++) {
                             const ps2_vk_vertex *vv = &rep_verts[d->first + k];
@@ -6187,10 +6306,7 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
                         if (vx1 < dx1) dx1 = vx1;
                         if (vy1 < dy1) dy1 = vy1;
                     }
-                    if (dx0 < inv->sdx0) inv->sdx0 = dx0;
-                    if (dy0 < inv->sdy0) inv->sdy0 = dy0;
-                    if (dx1 > inv->sdx1) inv->sdx1 = dx1;
-                    if (dy1 > inv->sdy1) inv->sdy1 = dy1;
+                    target_dirty_add(inv, dx0, dy0, dx1, dy1);
                 }
             }
             if (bound_sets[0] != set) {
