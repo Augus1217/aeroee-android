@@ -2539,7 +2539,28 @@ static void vif_transfer_inner(ps2_vif *v, ps2_vu *vu, const u8 *src, u32 total_
         }
         u32 w;
         memcpy(&w, src + (size_t)word_pos * 4u, 4);
-        vif_word_fast(v, w);
+        if (PS2_LIKELY(w == 0u && !v->wait && !v->err_stall
+                       && !(v->unpack_num && v->elem_n == 3u)
+                       && !ps2_diag_armed && !rn_dump_on)) {
+            u32 z = 1u;
+            word_pos++;
+            while (word_pos < total_words) {
+                u32 nw;
+                memcpy(&nw, src + (size_t)word_pos * 4u, 4);
+                if (nw != 0u) break;
+                word_pos++;
+                z++;
+            }
+            v->word_lane = (v->word_lane + z) & 3u;
+            v->code = 0u;
+            v->cmd = 0u;
+            v->num = 0u;
+            v->imm = 0u;
+            v->accn = 0u;
+            vif_cmd_hist[v->is_vif1 ? 1 : 0][0] += z;
+            continue;
+        }
+        vif_word(v, w);
         word_pos++;
     }
 }

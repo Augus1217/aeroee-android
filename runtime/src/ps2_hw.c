@@ -451,6 +451,20 @@ void ps2_gif_transfer(const ps2_reg128 *data, u32 qwc) {
             gif.n += n;
             if (gif.n >= gif.nloop) gif.active = 0;
             i += n;
+        } else if (gif.active && gif.flg == 0u && gif.nreg == 1u
+                   && (gif.regs & 0xFu) == 0xEu) {
+            u32 n = gif.nloop - gif.n;
+            if (n > qwc - i) n = qwc - i;
+            const u8 *p = (const u8 *)data + (size_t)i * 16u;
+            for (u32 k = 0; k < n; k++, p += 16) {
+                u64 lo, hi;
+                memcpy(&lo, p, 8);
+                memcpy(&hi, p + 8, 8);
+                ps2_gs_write_reg((u32)(hi & 0xFFull), lo);
+            }
+            gif.n += n;
+            if (gif.n >= gif.nloop) gif.active = 0;
+            i += n;
         } else {
             ps2_reg128 qw;
             memcpy(&qw, (const u8 *)data + (size_t)i * 16u, sizeof(qw));

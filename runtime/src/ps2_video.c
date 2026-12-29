@@ -50,7 +50,7 @@ void ps2_pad_publish(int port, const ps2_pad_state *st);
 #ifdef __ANDROID__
 #define VK_MAX_VERTS     (1u << 18)
 #define VK_MAX_DRAWS     (1u << 14)
-#define VK_MAX_TEXTURES  4096
+#define VK_MAX_TEXTURES  6144
 #define VK_TEX_BYTES     (160u << 20)
 #define VK_STAGING_BYTES (12u << 20)
 #define VK_COLCLIP_FMT   VK_FORMAT_R16G16B16A16_SFLOAT
@@ -130,11 +130,11 @@ static inline int tex_valid(u32 idx) {
         || (idx >= VK_MAX_TEXTURES && idx < VK_TOTAL_TEXTURES);
 }
 
-#define TEX_HASH 4096u
+#define TEX_HASH 8192u
 static s32 tex_head[TEX_HASH], tex_tail[TEX_HASH], tex_next[VK_MAX_TEXTURES];
 static int tex_index_ready;
 
-static u32 tex_bucket(u64 key) { return (u32)((key * 0x9E3779B97F4A7C15ull) >> 52); }
+static u32 tex_bucket(u64 key) { return (u32)((key * 0x9E3779B97F4A7C15ull) >> 51); }
 
 static s32 tex_first(u64 key) {
     if (!tex_index_ready) return -1;
@@ -9043,7 +9043,7 @@ static u32 ps2_vk_texture_ex(u64 key, u32 hash, const u8 *rgba, u32 w, u32 h,
     cur_bytes = __atomic_load_n(&tex_bytes, __ATOMIC_RELAXED);
     hard_cap = (ntextures >= VK_MAX_TEXTURES || cur_bytes + bytes > VK_TEX_BYTES);
 #ifdef __ANDROID__
-    soft_cap = (!hard_cap && (ntextures >= 3840u || cur_bytes + bytes > (128ull << 20)));
+    soft_cap = (!hard_cap && (ntextures >= 5632u || cur_bytes + bytes > (128ull << 20)));
 #endif
     if (soft_cap || hard_cap) {
         u32 victim_a = 0xFFFFFFFFu, best_seq_a = ~0u;
