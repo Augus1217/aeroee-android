@@ -674,6 +674,8 @@ static void *replay_worker_main(void *arg) {
 
     int prev_adpf = ps2_android_adpf_is_enabled();
     ps2_android_adpf_set_enabled(0);
+    pthread_setname_np(pthread_self(), "ac5_replay");
+    ps2_android_adpf_register_tid(PS2_ADPF_THREAD_GFXQ);
 
     rf = fopen(cfg->cap_path, "rb");
     if (!rf) {
@@ -810,6 +812,8 @@ static void *replay_worker_main(void *arg) {
         rn_vp_get_totals(&pm->vp_native, &pm->vp_fallback, &pm->vp_unrec);
         read_proc_rss(&pm->rss_mb, &pm->hwm_mb);
         ps2_vk_perf_set(0, 0);
+        if (cfg->phases && pass == cfg->loops - 1)
+            ps2_phase_report(pm->pr.fields);
         if (cfg->phases) ps2_phase_set(0, 0);
 
         pm->wall_s = dt;

@@ -1930,28 +1930,40 @@ void ps2_android_perf_pin_background_io(void) {
 }
 
 static void android_pin_perf_thread_locked(int slot, int32_t tid) {
+    int prc = -1;
+    const char *name = "unknown";
+    if (slot == PS2_ADPF_THREAD_EE)          name = "ee";
+    else if (slot == PS2_ADPF_THREAD_GFXQ)   name = "gfxq";
+    else if (slot == PS2_ADPF_THREAD_RENDER) name = "render";
+    if (slot == PS2_ADPF_THREAD_EE || slot == PS2_ADPF_THREAD_GFXQ
+        || slot == PS2_ADPF_THREAD_RENDER) {
+        prc = setpriority(PRIO_PROCESS, 0, -4);
+    }
     android_probe_cpu_topology_locked();
-    if (!g_topo_ok) return;
+    if (!g_topo_ok) {
+        if (prc >= 0 || slot == PS2_ADPF_THREAD_EE || slot == PS2_ADPF_THREAD_GFXQ
+            || slot == PS2_ADPF_THREAD_RENDER) {
+            ps2_log("perf: setpriority %s (tid=%d) -> nice=-4 (rc=%d)",
+                    name, (int)tid, prc);
+        }
+        return;
+    }
     const cpu_set_t *mask = NULL;
     unsigned long long bits = 0ull;
-    const char *name = "unknown";
     if (slot == PS2_ADPF_THREAD_EE) {
         mask = &g_ee_mask;
         bits = g_ee_bits;
-        name = "ee";
     } else if (slot == PS2_ADPF_THREAD_GFXQ) {
         mask = &g_gfx_mask;
         bits = g_gfx_bits;
-        name = "gfxq";
     } else if (slot == PS2_ADPF_THREAD_RENDER) {
         mask = &g_gfx_mask;
         bits = g_gfx_bits;
-        name = "render";
     }
     if (!mask || bits == 0ull) return;
     int rc = sched_setaffinity(0, sizeof(*mask), mask);
-    ps2_log("perf: pinned %s (tid=%d) -> mask=0x%llx (rc=%d)",
-            name, (int)tid, bits, rc);
+    ps2_log("perf: pinned %s (tid=%d) -> mask=0x%llx (rc=%d, nice_rc=%d)",
+            name, (int)tid, bits, rc, prc);
 }
 
 void ps2_android_adpf_register_tid(int slot) {

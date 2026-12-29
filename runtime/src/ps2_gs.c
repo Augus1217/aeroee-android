@@ -2237,7 +2237,7 @@ static u32 texel_rgba(u32 raw, u32 psm) {
 static u8 *tex_scratch;
 static u32 tex_scratch_cap;
 
-#define TEXCACHE_N 1024
+#define TEXCACHE_N 2048
 #define TEXIDX_N   2048
 static struct {
     u64 t0, clut;
