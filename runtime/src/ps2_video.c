@@ -3595,109 +3595,164 @@ void ps2_vk_state_save(ps2_state_put put, void *ud) {
     }
 }
 
-static void barrier_levels(VkCommandBuffer cmd, VkImage img, u32 base, u32 count,
-                           VkImageLayout from, VkImageLayout to,
-                           VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
-                           VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess) {
-    VkImageMemoryBarrier2 b;
-    barrier_fill(&b, img, VK_IMAGE_ASPECT_COLOR_BIT, from, to, srcStage, srcAccess,
-                 dstStage, dstAccess);
-    b.subresourceRange.baseMipLevel = base;
-    b.subresourceRange.levelCount = count;
-    barrier_flush(cmd, &b, 1);
-}
+#define TEX_UPLOAD_BATCH_MAX 256u
+typedef struct {
+    vk_texture *t;
+    size_t soff;
+    size_t bytes;
+    u32 w, h;
+    u32 levels;
+    u32 gen;
+    int was_new;
+} tex_upload_item;
+static u32 tex_batch_seen[VK_TOTAL_TEXTURES];
+static u32 tex_batch_epoch;
+static tex_upload_item tex_up_batch[TEX_UPLOAD_BATCH_MAX];
+static VkImageMemoryBarrier2 tex_up_bars[TEX_UPLOAD_BATCH_MAX * 2u];
 
-static void upload_texture_mips(VkCommandBuffer cmd, vk_frame *fr, vk_texture *t,
-                                const u8 *px, int dedicated) {
-    size_t bytes = (size_t)t->w * t->h * 4u;
-    u32 gen = __atomic_load_n(&t->generation, __ATOMIC_ACQUIRE);
-    VkBufferImageCopy region;
-    if (!t->image) {
-        if (make_tex_image(t, t->levels, dedicated) != 0) return;
-        if (t->set) rebind_set_s(t->set, t->view, sampler_mip);
-        else t->set = alloc_set_s(t->view, sampler_mip);
-        barrier_levels(cmd, t->image, 0, t->levels,
-                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                       VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
-                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    } else {
-        barrier_levels(cmd, t->image, 0, t->levels,
-                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
-                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+static void flush_texture_uploads(VkCommandBuffer cmd, vk_frame *fr,
+                                  const tex_upload_item *items, u32 n) {
+    u32 k, max_levels = 1u, nb = 0u;
+    if (!n) return;
+    /* Phase 1: single batched pre-barrier (UNDEFINED/SHADER_READ -> TRANSFER_DST). */
+    for (k = 0; k < n; k++) {
+        VkPipelineStageFlags2 dstStage = items[k].levels > 1u
+            ? VK_PIPELINE_STAGE_2_TRANSFER_BIT
+            : VK_PIPELINE_STAGE_2_COPY_BIT;
+        if (items[k].levels > max_levels) max_levels = items[k].levels;
+        if (items[k].was_new) {
+            barrier_fill(&tex_up_bars[k], items[k].t->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                         dstStage, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        } else {
+            barrier_fill(&tex_up_bars[k], items[k].t->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                         dstStage, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        }
+        tex_up_bars[k].subresourceRange.baseMipLevel = 0;
+        tex_up_bars[k].subresourceRange.levelCount = items[k].levels;
     }
-    memcpy((u8 *)fr->sptr + fr->soff, px, bytes);
-    memset(&region, 0, sizeof(region));
-    region.bufferOffset = fr->soff;
-    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    region.imageSubresource.layerCount = 1;
-    region.imageExtent.width = t->w;
-    region.imageExtent.height = t->h;
-    region.imageExtent.depth = 1;
-    vkCmdCopyBufferToImage(cmd, fr->sbuf, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           1, &region);
-    fr->soff += (bytes + 255u) & ~(size_t)255u;
-    {
-        s32 mw = (s32)t->w, mh = (s32)t->h;
-        for (u32 lv = 1; lv < t->levels; lv++) {
+    barrier_flush(cmd, tex_up_bars, n);
+
+    /* Phase 2: back-to-back staging copies with zero inter-copy barriers. */
+    for (k = 0; k < n; k++) {
+        VkBufferImageCopy region;
+        memset(&region, 0, sizeof(region));
+        region.bufferOffset = items[k].soff;
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        region.imageSubresource.layerCount = 1;
+        region.imageExtent.width = items[k].w;
+        region.imageExtent.height = items[k].h;
+        region.imageExtent.depth = 1;
+        vkCmdCopyBufferToImage(cmd, fr->sbuf, items[k].t->image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    }
+
+    /* Phase 3: batched mip generation; leave levels 0..L-2 in TRANSFER_SRC for Phase 4. */
+    for (u32 lv = 1u; lv < max_levels; lv++) {
+        nb = 0u;
+        for (k = 0; k < n; k++) {
+            if (items[k].levels <= lv) continue;
+            barrier_fill(&tex_up_bars[nb], items[k].t->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+            tex_up_bars[nb].subresourceRange.baseMipLevel = lv - 1u;
+            tex_up_bars[nb].subresourceRange.levelCount = 1;
+            nb++;
+        }
+        barrier_flush(cmd, tex_up_bars, nb);
+        for (k = 0; k < n; k++) {
             VkImageBlit bl;
-            barrier_levels(cmd, t->image, lv - 1u, 1,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                           VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+            s32 sw, sh, dw, dh;
+            if (items[k].levels <= lv) continue;
+            sw = (s32)(items[k].w >> (lv - 1u));
+            sh = (s32)(items[k].h >> (lv - 1u));
+            if (sw < 1) sw = 1;
+            if (sh < 1) sh = 1;
+            dw = sw > 1 ? sw / 2 : 1;
+            dh = sh > 1 ? sh / 2 : 1;
             memset(&bl, 0, sizeof(bl));
             bl.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
             bl.srcSubresource.mipLevel = lv - 1u;
             bl.srcSubresource.layerCount = 1;
-            bl.srcOffsets[1].x = mw;
-            bl.srcOffsets[1].y = mh;
+            bl.srcOffsets[1].x = sw;
+            bl.srcOffsets[1].y = sh;
             bl.srcOffsets[1].z = 1;
-            mw = mw > 1 ? mw / 2 : 1;
-            mh = mh > 1 ? mh / 2 : 1;
             bl.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
             bl.dstSubresource.mipLevel = lv;
             bl.dstSubresource.layerCount = 1;
-            bl.dstOffsets[1].x = mw;
-            bl.dstOffsets[1].y = mh;
+            bl.dstOffsets[1].x = dw;
+            bl.dstOffsets[1].y = dh;
             bl.dstOffsets[1].z = 1;
-            vkCmdBlitImage(cmd, t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl,
+            vkCmdBlitImage(cmd, items[k].t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           items[k].t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl,
                            VK_FILTER_LINEAR);
-            barrier_levels(cmd, t->image, lv - 1u, 1,
-                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                           VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
-                           VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
         }
-        barrier_levels(cmd, t->image, t->levels - 1u, 1,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
     }
-    if (__atomic_load_n(&t->generation, __ATOMIC_ACQUIRE) == gen) {
-        t->uploaded_gen = (int)gen;
+
+    /* Phase 4: single batched post-barrier to SHADER_READ_ONLY_OPTIMAL. */
+    nb = 0u;
+    for (k = 0; k < n; k++) {
+        if (items[k].levels > 1u) {
+            barrier_fill(&tex_up_bars[nb], items[k].t->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+            tex_up_bars[nb].subresourceRange.baseMipLevel = 0;
+            tex_up_bars[nb].subresourceRange.levelCount = items[k].levels - 1u;
+            nb++;
+            barrier_fill(&tex_up_bars[nb], items[k].t->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+            tex_up_bars[nb].subresourceRange.baseMipLevel = items[k].levels - 1u;
+            tex_up_bars[nb].subresourceRange.levelCount = 1;
+            nb++;
+        } else {
+            barrier_fill(&tex_up_bars[nb], items[k].t->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+            tex_up_bars[nb].subresourceRange.baseMipLevel = 0;
+            tex_up_bars[nb].subresourceRange.levelCount = 1;
+            nb++;
+        }
+    }
+    barrier_flush(cmd, tex_up_bars, nb);
+
+    /* Phase 5: generation bookkeeping and Android static RGBA release. */
+    for (k = 0; k < n; k++) {
+        vk_texture *t = items[k].t;
+        if (__atomic_load_n(&t->generation, __ATOMIC_ACQUIRE) == items[k].gen) {
+            t->uploaded_gen = (int)items[k].gen;
 #ifdef __ANDROID__
-        if ((t->key >> 63) != 0) {
-            u8 *old_px = __atomic_exchange_n(&t->rgba, NULL, __ATOMIC_ACQ_REL);
-            if (old_px) {
-                free(old_px);
-                __atomic_sub_fetch(&tex_bytes, bytes, __ATOMIC_RELAXED);
+            if ((t->key >> 63) != 0) {
+                u8 *old_px = __atomic_exchange_n(&t->rgba, NULL, __ATOMIC_ACQ_REL);
+                if (old_px) {
+                    free(old_px);
+                    __atomic_sub_fetch(&tex_bytes, items[k].bytes, __ATOMIC_RELAXED);
+                }
             }
-        }
 #endif
+        }
+        stat_texuploads++;
     }
-    stat_texuploads++;
 }
 
-static void upload_texture(VkCommandBuffer cmd, vk_frame *fr, vk_texture *t) {
+static void queue_texture_upload(VkCommandBuffer cmd, vk_frame *fr,
+                                 vk_texture *t, u32 *nbatch) {
     size_t bytes;
     const u8 *px;
-    VkBufferImageCopy region;
-    u32 gen;
-    int was_recreated = 0;
+    u32 w, h, levels, gen;
+    int was_recreated = 0, was_new = 0;
     px = __atomic_load_n(&t->rgba, __ATOMIC_ACQUIRE);
     if (!px || !t->w || !t->h) {
         if (__atomic_exchange_n(&t->recreate_image, 0u, __ATOMIC_ACQ_REL) && t->image) {
@@ -3710,15 +3765,18 @@ static void upload_texture(VkCommandBuffer cmd, vk_frame *fr, vk_texture *t) {
         }
         return;
     }
-    bytes = (size_t)t->w * t->h * 4u;
+    w = t->w;
+    h = t->h;
+    levels = t->levels > 1u ? t->levels : 1u;
+    bytes = (size_t)w * h * 4u;
     if (fr->soff + bytes > VK_STAGING_BYTES) {
-        if (t->levels <= 1u) {
+        if (levels <= 1u) {
             static int said;
             if (!said) {
                 said = 1;
                 ps2_log("vk: staging exhausted at %zu bytes -- texture %ux%u not "
                         "uploaded; draws using it will sample the previous "
-                        "contents", (size_t)fr->soff, t->w, t->h);
+                        "contents", (size_t)fr->soff, w, h);
             }
         }
         return;
@@ -3732,52 +3790,33 @@ static void upload_texture(VkCommandBuffer cmd, vk_frame *fr, vk_texture *t) {
         t->own_mem = 0;
         was_recreated = 1;
     }
-    if (t->levels > 1u) { upload_texture_mips(cmd, fr, t, px, was_recreated); return; }
     gen = __atomic_load_n(&t->generation, __ATOMIC_ACQUIRE);
     if (!t->image) {
-        if (make_tex_image(t, 1u, was_recreated) != 0) return;
-        if (t->set) rebind_set(t->set, t->view);
-        else t->set = alloc_set(t->view);
-        barrier(cmd, t->image, VK_IMAGE_ASPECT_COLOR_BIT,
-                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
-                VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    } else {
-        barrier(cmd, t->image, VK_IMAGE_ASPECT_COLOR_BIT,
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
-                VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        if (make_tex_image(t, levels, was_recreated) != 0) return;
+        if (levels > 1u) {
+            if (t->set) rebind_set_s(t->set, t->view, sampler_mip);
+            else t->set = alloc_set_s(t->view, sampler_mip);
+        } else {
+            if (t->set) rebind_set(t->set, t->view);
+            else t->set = alloc_set(t->view);
+        }
+        was_new = 1;
+    }
+    if (*nbatch >= TEX_UPLOAD_BATCH_MAX) {
+        flush_texture_uploads(cmd, fr, tex_up_batch, *nbatch);
+        *nbatch = 0u;
     }
     memcpy((u8 *)fr->sptr + fr->soff, px, bytes);
-    memset(&region, 0, sizeof(region));
-    region.bufferOffset = fr->soff;
-    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    region.imageSubresource.layerCount = 1;
-    region.imageExtent.width = t->w;
-    region.imageExtent.height = t->h;
-    region.imageExtent.depth = 1;
-    vkCmdCopyBufferToImage(cmd, fr->sbuf, t->image,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    tex_up_batch[*nbatch].t = t;
+    tex_up_batch[*nbatch].soff = fr->soff;
+    tex_up_batch[*nbatch].bytes = bytes;
+    tex_up_batch[*nbatch].w = w;
+    tex_up_batch[*nbatch].h = h;
+    tex_up_batch[*nbatch].levels = levels;
+    tex_up_batch[*nbatch].gen = gen;
+    tex_up_batch[*nbatch].was_new = was_new;
+    (*nbatch)++;
     fr->soff += (bytes + 255u) & ~(size_t)255u;
-    barrier(cmd, t->image, VK_IMAGE_ASPECT_COLOR_BIT,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
-    if (__atomic_load_n(&t->generation, __ATOMIC_ACQUIRE) == gen) {
-        t->uploaded_gen = (int)gen;
-#ifdef __ANDROID__
-        if ((t->key >> 63) != 0) {
-            u8 *old_px = __atomic_exchange_n(&t->rgba, NULL, __ATOMIC_ACQ_REL);
-            if (old_px) {
-                free(old_px);
-                __atomic_sub_fetch(&tex_bytes, bytes, __ATOMIC_RELAXED);
-            }
-        }
-#endif
-    }
-    stat_texuploads++;
 }
 
 typedef struct {
@@ -5814,15 +5853,21 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
     }
     fr->soff = 0;
     u32 color_sampled_mask = 0u, depth_sampled_mask = 0u;
+    u32 ntex_batch = 0u;
+    if (++tex_batch_epoch == 0u) {
+        memset(tex_batch_seen, 0, sizeof tex_batch_seen);
+        tex_batch_epoch = 1u;
+    }
     for (i = 0; i < rep_ndraws; i++) {
         u16 ti = rep_draws[i].tex;
-        if (ti != 0xFFFF && tex_valid(ti)) {
+        if (ti != 0xFFFF && tex_valid(ti) && tex_batch_seen[ti] != tex_batch_epoch) {
+            tex_batch_seen[ti] = tex_batch_epoch;
             vk_texture *t = &textures[ti];
             const u8 *px = __atomic_load_n(&t->rgba, __ATOMIC_ACQUIRE);
             int need_recreate = __atomic_load_n(&t->recreate_image, __ATOMIC_ACQUIRE);
             u32 cur_gen = __atomic_load_n(&t->generation, __ATOMIC_ACQUIRE);
             if (need_recreate || (px && t->uploaded_gen != (int)cur_gen))
-                upload_texture(cmd, fr, t);
+                queue_texture_upload(cmd, fr, t, &ntex_batch);
         }
         if (rep_draws[i].rt < RT_SLOTS) create_target(&rts[rep_draws[i].rt]);
         if (rep_draws[i].zrt < RT_SLOTS) create_target(&rts[rep_draws[i].zrt]);
@@ -5841,6 +5886,8 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
             }
         }
     }
+    if (ntex_batch > 0u)
+        flush_texture_uploads(cmd, fr, tex_up_batch, ntex_batch);
 
     u32 cur_ntex = __atomic_load_n(&ntextures, __ATOMIC_ACQUIRE);
     if (__atomic_load_n(&tex_reclaim_pending, __ATOMIC_ACQUIRE) && cur_ntex > 0u) {
@@ -8896,11 +8943,11 @@ static u32 ps2_vk_texture_ex(u64 key, u32 hash, const u8 *rgba, u32 w, u32 h,
     cur_bytes = __atomic_load_n(&tex_bytes, __ATOMIC_RELAXED);
     hard_cap = (ntextures >= VK_MAX_TEXTURES || cur_bytes + bytes > VK_TEX_BYTES);
 #ifdef __ANDROID__
-    soft_cap = (!hard_cap && (ntextures >= 3072u || cur_bytes + bytes > (128ull << 20)));
+    soft_cap = (!hard_cap && (ntextures >= 3840u || cur_bytes + bytes > (128ull << 20)));
 #endif
     if (soft_cap || hard_cap) {
         u32 victim_a = 0xFFFFFFFFu, best_seq_a = ~0u;
-        u32 min_age_a = hard_cap ? 6u : 30u;
+        u32 min_age_a = hard_cap ? 6u : 90u;
         int need_no_growth = (cur_bytes + bytes > VK_TEX_BYTES);
         u32 db = tex_dim_bucket(w, h, want_levels);
         if (tex_dim_ready && tex_dim_head[db] >= 0) {
