@@ -630,10 +630,11 @@ static VkShaderModule gs_zfs, colclip_fs;
 static VkPipeline colclip_pipe;
 static int zcopy_ok, colclip_ok, dual_src_blend_ok, clip_distance_ok;
 static int roaa_color_ok, feedback_loop_ok, adreno_gpu;
-static VkRenderPass rt_rps[3][2][3];
+static VkRenderPass rt_rps[4][3][2][3];
+static VkRenderPass rt_rp_compat_mode[4];
 static VkRenderPass rt_rp_compat;
-#define RT_FB_CACHE_MAX 64u
-static struct { VkImageView cview, dview; VkFramebuffer fb; } rt_fbs[RT_FB_CACHE_MAX];
+#define RT_FB_CACHE_MAX 256u
+static struct { VkImageView cview, dview; u32 rp_mode; VkFramebuffer fb; } rt_fbs[RT_FB_CACHE_MAX];
 static u32 nrt_fbs;
 static VkShaderModule rn_vis_fs, rn_sun_vs, rn_sun_fs;
 static VkPipelineLayout rn_vis_layout, rn_sun_layout;
@@ -658,6 +659,7 @@ static int rn_native_ok;
 int ps2_vk_native_sun_available(void) { return rn_native_ok ? 1 : 0; }
 static u64 stat_native_draws, stat_native_vis, stat_native_vis_kept, stat_native_vis_none;
 static vk_target *cur_zt;
+static u32 cur_rp_mode;
 static VkSampler sampler;
 static VkSampler sampler_rt;
 static VkSampler sampler_point;
@@ -719,6 +721,11 @@ static inline VkImageLayout rt_color_write_layout(void) {
                             : VK_IMAGE_LAYOUT_GENERAL;
 }
 
+static inline VkImageLayout rt_color_write_layout_ex(int use_roaa) {
+    return use_roaa ? rt_color_write_layout()
+                    : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+}
+
 static inline VkImageLayout native_sun_color_layout(void) {
     return feedback_loop_ok ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
                             : VK_IMAGE_LAYOUT_GENERAL;
@@ -746,7 +753,8 @@ static inline void end_active_rendering(VkCommandBuffer cmd) {
     }
 }
 
-static VkRenderPass get_rt_renderpass(int col_load_idx, int dep_load_idx, int dep_store_idx) {
+static VkRenderPass get_rt_renderpass_ex(u32 rp_mode, int col_load_idx,
+                                         int dep_load_idx, int dep_store_idx) {
     static const VkAttachmentLoadOp col_loads[3] = {
         VK_ATTACHMENT_LOAD_OP_LOAD,
         VK_ATTACHMENT_LOAD_OP_CLEAR,
@@ -768,12 +776,20 @@ static VkRenderPass get_rt_renderpass(int col_load_idx, int dep_load_idx, int de
     VkSubpassDependency deps[2];
     u32 ndeps = 0;
     VkRenderPassCreateInfo rpci;
-    VkImageLayout cw = rt_color_write_layout();
+    int has_depth = (rp_mode & 1u) == 0u;
+    int use_roaa = (rp_mode & 2u) != 0u;
+    VkImageLayout cw = rt_color_write_layout_ex(use_roaa);
     VkImageLayout dw = rt_depth_write_layout();
+    if (rp_mode > 3u) rp_mode = 2u;
     if (col_load_idx < 0 || col_load_idx > 2) col_load_idx = 0;
-    if (dep_load_idx < 0 || dep_load_idx > 1) dep_load_idx = 0;
-    if (dep_store_idx < 0 || dep_store_idx > 2) dep_store_idx = 0;
-    slot = &rt_rps[col_load_idx][dep_load_idx][dep_store_idx];
+    if (!has_depth) {
+        dep_load_idx = 0;
+        dep_store_idx = 0;
+    } else {
+        if (dep_load_idx < 0 || dep_load_idx > 1) dep_load_idx = 0;
+        if (dep_store_idx < 0 || dep_store_idx > 2) dep_store_idx = 0;
+    }
+    slot = &rt_rps[rp_mode][col_load_idx][dep_load_idx][dep_store_idx];
     if (*slot) return *slot;
     memset(atts, 0, sizeof(atts));
     atts[0].format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -784,14 +800,16 @@ static VkRenderPass get_rt_renderpass(int col_load_idx, int dep_load_idx, int de
     atts[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     atts[0].initialLayout = cw;
     atts[0].finalLayout = cw;
-    atts[1].format = VK_FORMAT_D32_SFLOAT;
-    atts[1].samples = VK_SAMPLE_COUNT_1_BIT;
-    atts[1].loadOp = dep_loads[dep_load_idx];
-    atts[1].storeOp = dep_stores[dep_store_idx];
-    atts[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    atts[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    atts[1].initialLayout = dw;
-    atts[1].finalLayout = dw;
+    if (has_depth) {
+        atts[1].format = VK_FORMAT_D32_SFLOAT;
+        atts[1].samples = VK_SAMPLE_COUNT_1_BIT;
+        atts[1].loadOp = dep_loads[dep_load_idx];
+        atts[1].storeOp = dep_stores[dep_store_idx];
+        atts[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        atts[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        atts[1].initialLayout = dw;
+        atts[1].finalLayout = dw;
+    }
     col_ref.attachment = 0;
     col_ref.layout = cw;
     inp_ref.attachment = 0;
@@ -799,32 +817,49 @@ static VkRenderPass get_rt_renderpass(int col_load_idx, int dep_load_idx, int de
     dep_ref.attachment = 1;
     dep_ref.layout = dw;
     memset(&sub, 0, sizeof(sub));
-    sub.flags = roaa_color_ok ? VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT : 0;
+    sub.flags = (use_roaa && roaa_color_ok)
+              ? VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT
+              : 0;
     sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    sub.inputAttachmentCount = 1;
-    sub.pInputAttachments = &inp_ref;
+    if (use_roaa) {
+        sub.inputAttachmentCount = 1;
+        sub.pInputAttachments = &inp_ref;
+    } else {
+        sub.inputAttachmentCount = 0;
+        sub.pInputAttachments = NULL;
+    }
     sub.colorAttachmentCount = 1;
     sub.pColorAttachments = &col_ref;
-    sub.pDepthStencilAttachment = &dep_ref;
+    sub.pDepthStencilAttachment = has_depth ? &dep_ref : NULL;
     memset(deps, 0, sizeof(deps));
     deps[ndeps].srcSubpass = VK_SUBPASS_EXTERNAL;
     deps[ndeps].dstSubpass = 0;
     deps[ndeps].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    deps[ndeps].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     deps[ndeps].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    deps[ndeps].dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    if (use_roaa) {
+        deps[ndeps].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                                 | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        deps[ndeps].dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT
+                                  | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
+                                  | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    } else {
+        deps[ndeps].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        deps[ndeps].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
+                                  | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    }
     deps[ndeps].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
     ndeps++;
     memset(&rpci, 0, sizeof(rpci));
     rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-    rpci.attachmentCount = 2;
+    rpci.attachmentCount = has_depth ? 2u : 1u;
     rpci.pAttachments = atts;
     rpci.subpassCount = 1;
     rpci.pSubpasses = &sub;
     rpci.dependencyCount = ndeps;
     rpci.pDependencies = deps;
     if (vkCreateRenderPass(dev, &rpci, NULL, slot) != VK_SUCCESS) {
-        ps2_log("vk: vkCreateRenderPass(%d,%d,%d) failed", col_load_idx, dep_load_idx, dep_store_idx);
+        ps2_log("vk: vkCreateRenderPass(mode=%u,%d,%d,%d) failed",
+                rp_mode, col_load_idx, dep_load_idx, dep_store_idx);
         *slot = VK_NULL_HANDLE;
     }
     return *slot;
@@ -835,26 +870,33 @@ static void clear_rt_framebuffers(void) {
         if (rt_fbs[i].fb) vkDestroyFramebuffer(dev, rt_fbs[i].fb, NULL);
         rt_fbs[i].cview = VK_NULL_HANDLE;
         rt_fbs[i].dview = VK_NULL_HANDLE;
+        rt_fbs[i].rp_mode = 0;
         rt_fbs[i].fb = VK_NULL_HANDLE;
     }
     nrt_fbs = 0;
 }
 
-static VkFramebuffer get_rt_framebuffer(VkImageView cview, VkImageView dview) {
+static VkFramebuffer get_rt_framebuffer_ex(VkImageView cview, VkImageView dview,
+                                           u32 rp_mode) {
     VkImageView views[2];
     VkFramebufferCreateInfo fbci;
     VkFramebuffer fb = VK_NULL_HANDLE;
+    int has_depth = (rp_mode & 1u) == 0u;
+    if (rp_mode > 3u) rp_mode = 2u;
+    if (!has_depth) dview = VK_NULL_HANDLE;
     for (u32 i = 0; i < nrt_fbs; i++) {
-        if (rt_fbs[i].cview == cview && rt_fbs[i].dview == dview)
+        if (rt_fbs[i].cview == cview && rt_fbs[i].dview == dview
+            && rt_fbs[i].rp_mode == rp_mode)
             return rt_fbs[i].fb;
     }
-    if (!rt_rp_compat || nrt_fbs >= RT_FB_CACHE_MAX) return VK_NULL_HANDLE;
+    if (!rt_rp_compat_mode[rp_mode] || nrt_fbs >= RT_FB_CACHE_MAX)
+        return VK_NULL_HANDLE;
     views[0] = cview;
     views[1] = dview;
     memset(&fbci, 0, sizeof(fbci));
     fbci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-    fbci.renderPass = rt_rp_compat;
-    fbci.attachmentCount = 2;
+    fbci.renderPass = rt_rp_compat_mode[rp_mode];
+    fbci.attachmentCount = has_depth ? 2u : 1u;
     fbci.pAttachments = views;
     fbci.width = rt_w * rt_scale;
     fbci.height = rt_h * rt_scale;
@@ -862,6 +904,7 @@ static VkFramebuffer get_rt_framebuffer(VkImageView cview, VkImageView dview) {
     if (vkCreateFramebuffer(dev, &fbci, NULL, &fb) != VK_SUCCESS) return VK_NULL_HANDLE;
     rt_fbs[nrt_fbs].cview = cview;
     rt_fbs[nrt_fbs].dview = dview;
+    rt_fbs[nrt_fbs].rp_mode = rp_mode;
     rt_fbs[nrt_fbs].fb = fb;
     nrt_fbs++;
     return fb;
@@ -1355,7 +1398,7 @@ static inline int af3_roaa_blend_mode(u32 b9) {
 
 static VkPipeline get_pipeline_ex(u32 topology, u32 blend, u32 depth, u32 mesh,
                                   u32 cull, u32 no_discard, u32 date_flag,
-                                  u32 fast_flag);
+                                  u32 fast_flag, u32 rp_mode);
 static inline u32 draw_no_discard(const vk_draw *d, u32 dkey) {
     /* Qualcomm Adreno 7xx LRZ workaround: a NO_DISCARD draw with
      * VK_COMPARE_OP_ALWAYS + depthWriteEnable=TRUE poisons the hardware
@@ -1383,12 +1426,15 @@ static inline int is_src1_blend_factor(VkBlendFactor f) {
 
 static VkPipeline get_pipeline_ex(u32 topology, u32 blend, u32 depth, u32 mesh,
                                   u32 cull, u32 no_discard, u32 date_flag,
-                                  u32 fast_flag) {
+                                  u32 fast_flag, u32 rp_mode) {
+    if ((depth >> 9) & 1u) rp_mode = 0u;
+    else rp_mode &= 3u;
     u64 key = ((u64)topology << 40) | ((u64)blend << 16) | depth
             | ((u64)(mesh & 3u) << 48) | ((u64)(cull & 1u) << 50)
             | ((u64)(no_discard & 1u) << 51)
             | ((u64)(date_flag & 1u) << 52)
-            | ((u64)(fast_flag & 1u) << 53);
+            | ((u64)(fast_flag & 1u) << 53)
+            | ((u64)(rp_mode & 3u) << 54);
     VkPipelineShaderStageCreateInfo stages[2];
     VkVertexInputBindingDescription bind;
     VkVertexInputAttributeDescription attrs[5];
@@ -1554,7 +1600,7 @@ static VkPipeline get_pipeline_ex(u32 topology, u32 blend, u32 depth, u32 mesh,
     memset(&cb, 0, sizeof(cb));
     cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
 #ifdef VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT
-    if (roaa_color_ok && !((depth >> 9) & 1u) && (date_flag || (blend & 0x400u)))
+    if (roaa_color_ok && !((depth >> 9) & 1u) && (rp_mode & 2u) && (date_flag || (blend & 0x400u)))
         cb.flags |= VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT;
 #endif
     cb.attachmentCount = 1;
@@ -1621,11 +1667,14 @@ static VkPipeline get_pipeline_ex(u32 topology, u32 blend, u32 depth, u32 mesh,
     if ((depth >> 9) & 1u) {
         gp.pNext = &rci;
         gp.renderPass = VK_NULL_HANDLE;
+        gp.pDepthStencilState = &ds;
     } else {
+        if (!rt_rp_compat_mode[rp_mode]) return VK_NULL_HANDLE;
         gp.pNext = NULL;
-        gp.renderPass = rt_rp_compat;
+        gp.renderPass = rt_rp_compat_mode[rp_mode];
         gp.subpass = 0;
-        if (feedback_loop_ok)
+        gp.pDepthStencilState = (rp_mode & 1u) ? NULL : &ds;
+        if (feedback_loop_ok && (rp_mode & 2u))
             gp.flags |= VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
     }
     gp.stageCount = 2;
@@ -1635,7 +1684,6 @@ static VkPipeline get_pipeline_ex(u32 topology, u32 blend, u32 depth, u32 mesh,
     gp.pViewportState = &vp;
     gp.pRasterizationState = &rs;
     gp.pMultisampleState = &ms;
-    gp.pDepthStencilState = &ds;
     gp.pColorBlendState = &cb;
     gp.pDynamicState = &dsi;
     gp.layout = gs_layout;
@@ -1702,7 +1750,7 @@ static void pipe_write_file(const char *path, const void *a, size_t na,
     rename(tmp, path);
 }
 
-#define PIPE_KEYS_MAGIC "AC5PIPE4"
+#define PIPE_KEYS_MAGIC "AC5PIPE5"
 
 static void pipe_cache_open(void) {
     VkPipelineCacheCreateInfo ci;
@@ -1766,7 +1814,8 @@ static void pipe_warm_step(u64 budget_ns) {
         (void)get_pipeline_ex((u32)((k >> 40) & 0xFFu), (u32)((k >> 16) & 0xFFFFFFu),
                               (u32)(k & 0xFFFFu), (u32)((k >> 48) & 3u),
                               (u32)((k >> 50) & 1u), (u32)((k >> 51) & 1u),
-                              (u32)((k >> 52) & 1u), (u32)((k >> 53) & 1u));
+                              (u32)((k >> 52) & 1u), (u32)((k >> 53) & 1u),
+                              (u32)((k >> 54) & 3u));
         stat_pipe_warm++;
         if (vk_mono_ns() - t0 >= budget_ns) break;
     }
@@ -3067,11 +3116,14 @@ static int vk_init(void) {
                    &white_img, &white_mem, &white_view) != 0) return -1;
     white_set = alloc_set(white_view);
 
-    rt_rp_compat = get_rt_renderpass(0, 0, 0);
-    if (!rt_rp_compat) {
-        ps2_log("vk: failed to create compatibility render pass for tile-local DATE");
-        return -1;
+    for (u32 m = 0; m < 4u; m++) {
+        rt_rp_compat_mode[m] = get_rt_renderpass_ex(m, 0, 0, 0);
+        if (!rt_rp_compat_mode[m]) {
+            ps2_log("vk: failed to create compatibility render pass mode=%u", m);
+            return -1;
+        }
     }
+    rt_rp_compat = rt_rp_compat_mode[2];
 
     {
         u32 s;
@@ -3698,26 +3750,52 @@ static void upload_texture(VkCommandBuffer cmd, vk_frame *fr, vk_texture *t) {
 typedef struct {
     s32 x0, y0, x1, y1;
     int has_bounds;
+    int reads_depth;
     int writes_depth;
+    int needs_roaa;
     int color_dont_care;
 } rp_hint_t;
 
+static inline int target_use_roaa(const vk_target *t, const rp_hint_t *hint) {
+    if (!hint || hint->needs_roaa) return 1;
+    /* On Mali (feedback_loop_ok == 0), rt0 uses DATE/AF3_ROAA every frame;
+     * keeping rt0 in GENERAL avoids mid-frame AFBC decompress/recompress
+     * layout thrash while rt0 still uses color-only rp_mode=3u when depth
+     * is unused, and rt1..rt19 stay in COLOR_ATTACHMENT_OPTIMAL. */
+    if (!feedback_loop_ok && t == &rts[0]) return 1;
+    return 0;
+}
+
 static void begin_rendering_ex(VkCommandBuffer cmd, vk_target *t, vk_target *zt,
                                int clear, int float_color, const rp_hint_t *hint) {
-    int col_load_idx, dep_load_idx, dep_store_idx;
-    int dep_load;
+    int col_load_idx, dep_load_idx = 0, dep_store_idx = 0;
+    int dep_load = 0;
+    int use_depth = 1;
     VkRect2D render_area;
-    if (!zt->depth && ensure_target_depth(zt) != 0) return;
     if (clear == 2) col_load_idx = 2;
     else if (clear && !float_color) col_load_idx = 1;
     else if (clear == 0 && !float_color && hint && hint->color_dont_care) col_load_idx = 2;
     else col_load_idx = 0;
-    dep_load = !((clear == 1 && zt == t) || zt->dclear);
-    dep_load_idx = dep_load ? 0 : 1;
-    zt->dclear = 0;
-    dep_store_idx = (dep_load && hint && !hint->writes_depth) ? 1 : 0;
+    if (float_color) {
+        if (!zt->depth && ensure_target_depth(zt) != 0) return;
+        dep_load = !((clear == 1 && zt == t) || zt->dclear);
+        dep_load_idx = dep_load ? 0 : 1;
+        zt->dclear = 0;
+        dep_store_idx = (dep_load && hint && !hint->writes_depth) ? 1 : 0;
+    } else {
+        use_depth = (!hint || hint->reads_depth || hint->writes_depth
+                     || (clear == 1 && zt == t && zt->depth != VK_NULL_HANDLE)) ? 1 : 0;
+        if (use_depth) {
+            if (!zt->depth && ensure_target_depth(zt) != 0) return;
+            dep_load = !((clear == 1 && zt == t) || zt->dclear);
+            dep_load_idx = dep_load ? 0 : 1;
+            zt->dclear = 0;
+            dep_store_idx = (dep_load && hint && !hint->writes_depth) ? 1 : 0;
+        }
+    }
     memset(&render_area, 0, sizeof(render_area));
-    if (clear == 0 && dep_load && hint && hint->has_bounds) {
+    if (clear == 0 && hint && hint->has_bounds
+        && (!use_depth || dep_load)) {
         render_area.offset.x = hint->x0 * (s32)rt_scale;
         render_area.offset.y = hint->y0 * (s32)rt_scale;
         render_area.extent.width = (u32)(hint->x1 - hint->x0) * rt_scale;
@@ -3760,23 +3838,30 @@ static void begin_rendering_ex(VkCommandBuffer cmd, vk_target *t, vk_target *zt,
         return;
     }
     {
-        VkRenderPass rp = get_rt_renderpass(col_load_idx, dep_load_idx, dep_store_idx);
-        VkFramebuffer fb = get_rt_framebuffer(t->cview, zt->dview);
+        int use_roaa = target_use_roaa(t, hint);
+        u32 rp_mode = (use_depth ? 0u : 1u) | (use_roaa ? 2u : 0u);
+        VkRenderPass rp;
+        VkFramebuffer fb;
         VkClearValue clears[2];
         VkRenderPassBeginInfo rbi;
         int col_op = col_load_idx == 2 ? (int)VK_ATTACHMENT_LOAD_OP_DONT_CARE
                    : col_load_idx == 1 ? (int)VK_ATTACHMENT_LOAD_OP_CLEAR
                                        : (int)VK_ATTACHMENT_LOAD_OP_LOAD;
-        int dep_st = dep_store_idx == 1 ? (int)VK_ATTACHMENT_STORE_OP_NONE
-                                        : (int)VK_ATTACHMENT_STORE_OP_STORE;
+        int dep_st = use_depth
+                   ? (dep_store_idx == 1 ? (int)VK_ATTACHMENT_STORE_OP_NONE
+                                         : (int)VK_ATTACHMENT_STORE_OP_STORE)
+                   : -1;
+        rp = get_rt_renderpass_ex(rp_mode, col_load_idx, dep_load_idx, dep_store_idx);
+        fb = get_rt_framebuffer_ex(t->cview, use_depth ? zt->dview : VK_NULL_HANDLE, rp_mode);
+        if (!rp || !fb) return;
         memset(clears, 0, sizeof(clears));
         memset(&rbi, 0, sizeof(rbi));
         rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         rbi.renderPass = rp;
         rbi.framebuffer = fb;
         rbi.renderArea = render_area;
-        if (col_load_idx == 1 || dep_load_idx == 1) {
-            rbi.clearValueCount = 2;
+        if (col_load_idx == 1 || (use_depth && dep_load_idx == 1)) {
+            rbi.clearValueCount = use_depth ? 2u : 1u;
             rbi.pClearValues = clears;
         }
         prof_begin_rp(cmd, PK_RT_PASS,
@@ -3784,7 +3869,8 @@ static void begin_rendering_ex(VkCommandBuffer cmd, vk_target *t, vk_target *zt,
                       (s32)render_area.extent.width, (s32)render_area.extent.height,
                       col_op, dep_st);
         vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-        t->date_dirty = 0;
+        if (use_roaa) t->date_dirty = 0;
+        cur_rp_mode = rp_mode;
         stat_rp_begins++;
         rendering_open = 1;
     }
@@ -3874,22 +3960,43 @@ static VkDescriptorSet target_snapshot_ex(VkCommandBuffer cmd, vk_target *t,
         prof_instant_end(cmd, p_idx);
     }
     {
-        VkImageMemoryBarrier2 post[2];
-        barrier_fill(&post[0], t->snap, VK_IMAGE_ASPECT_COLOR_BIT,
+        int use_roaa = reopen ? target_use_roaa(t, hint) : target_use_roaa(t, NULL);
+        int use_depth = (reopen && (!hint || hint->reads_depth || hint->writes_depth)) ? 1 : 0;
+        VkImageLayout want_cw = rt_color_write_layout_ex(use_roaa);
+        vk_target *zt_use = cur_zt ? cur_zt : t;
+        VkImageMemoryBarrier2 post[3];
+        u32 npost = 0;
+        barrier_fill(&post[npost++], t->snap, VK_IMAGE_ASPECT_COLOR_BIT,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                 VK_ACCESS_2_SHADER_READ_BIT);
-        barrier_fill(&post[1], t->color, VK_IMAGE_ASPECT_COLOR_BIT,
+        barrier_fill(&post[npost++], t->color, VK_IMAGE_ASPECT_COLOR_BIT,
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                rt_color_write_layout(),
+                want_cw,
                 VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
-                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
-        barrier_flush(cmd, post, 2);
+                use_roaa ? (VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT)
+                         : VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                use_roaa ? (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT)
+                         : (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT));
+        if (use_depth && (zt_use->depth || ensure_target_depth(zt_use) == 0)
+            && zt_use->dlayout != rt_depth_write_layout()) {
+            int zundef = zt_use->dlayout == VK_IMAGE_LAYOUT_UNDEFINED;
+            int was_read = zt_use->dlayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            barrier_fill(&post[npost++], zt_use->depth, VK_IMAGE_ASPECT_DEPTH_BIT,
+                    zt_use->dlayout, rt_depth_write_layout(),
+                    was_read ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                             : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                    was_read ? VK_ACCESS_2_SHADER_READ_BIT : 0,
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+            zt_use->dlayout = rt_depth_write_layout();
+            if (zundef) zt_use->dclear = 1;
+        }
+        barrier_flush(cmd, post, npost);
+        t->layout = want_cw;
     }
-    t->layout = rt_color_write_layout();
     t->slayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     t->snap_valid = 1;
     t->snap_alpha_valid = 1;
@@ -3911,9 +4018,13 @@ static void select_target(VkCommandBuffer cmd, vk_target *t, vk_target *zt,
     u32 i;
     VkImageMemoryBarrier2 batch[RT_SLOTS * 2u + 2u];
     u32 nb = 0;
-    int zundef;
+    int use_depth = (!hint || hint->reads_depth || hint->writes_depth
+                     || (!t->drawn && zt == t && zt->depth != VK_NULL_HANDLE)) ? 1 : 0;
+    int use_roaa = target_use_roaa(t, hint);
+    VkImageLayout want_cw = rt_color_write_layout_ex(use_roaa);
+    int zundef = 0;
     end_active_rendering(cmd);
-    if (!zt->depth && ensure_target_depth(zt) != 0) return;
+    if (use_depth && !zt->depth && ensure_target_depth(zt) != 0) return;
     t->last_used_frame = stat_frames;
     zt->last_used_frame = stat_frames;
     for (i = 0; i < RT_SLOTS; i++) {
@@ -3940,36 +4051,40 @@ static void select_target(VkCommandBuffer cmd, vk_target *t, vk_target *zt,
             o->dlayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         }
     }
-    if (t->layout != rt_color_write_layout()) {
+    if (t->layout != want_cw) {
         int was_read = t->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         int was_write = is_rt_color_write_layout(t->layout);
         barrier_fill(&batch[nb++], t->color, VK_IMAGE_ASPECT_COLOR_BIT,
-                t->layout, rt_color_write_layout(),
+                t->layout, want_cw,
                 was_read ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
                          : (was_write ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
                                       : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT),
                 was_read ? VK_ACCESS_2_SHADER_READ_BIT
                          : (was_write ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT : 0),
-                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
-        t->layout = rt_color_write_layout();
+                use_roaa ? (VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT)
+                         : VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                use_roaa ? (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT)
+                         : (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT));
+        t->layout = want_cw;
     }
-    zundef = zt->dlayout == VK_IMAGE_LAYOUT_UNDEFINED;
-    if (zt->dlayout != rt_depth_write_layout()) {
-        int was_read = zt->dlayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        barrier_fill(&batch[nb++], zt->depth, VK_IMAGE_ASPECT_DEPTH_BIT,
-                zt->dlayout, rt_depth_write_layout(),
-                was_read ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
-                         : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
-                was_read ? VK_ACCESS_2_SHADER_READ_BIT : 0,
-                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-        zt->dlayout = rt_depth_write_layout();
+    if (use_depth) {
+        zundef = zt->dlayout == VK_IMAGE_LAYOUT_UNDEFINED;
+        if (zt->dlayout != rt_depth_write_layout()) {
+            int was_read = zt->dlayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            barrier_fill(&batch[nb++], zt->depth, VK_IMAGE_ASPECT_DEPTH_BIT,
+                    zt->dlayout, rt_depth_write_layout(),
+                    was_read ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                             : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                    was_read ? VK_ACCESS_2_SHADER_READ_BIT : 0,
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+            zt->dlayout = rt_depth_write_layout();
+        }
     }
     barrier_flush(cmd, batch, nb);
-    if (zt != t && zundef) zt->dclear = 1;
+    if (use_depth && zundef) zt->dclear = 1;
     stat_rt_switches++;
-    begin_rendering_ex(cmd, t, zt, !t->drawn, 0, t->drawn ? hint : NULL);
+    begin_rendering_ex(cmd, t, zt, !t->drawn, 0, hint);
     if (!t->drawn) { t->snap_valid = 0; t->snap_alpha_valid = 0; }
     t->drawn = 1;
     cur_zt = zt;
@@ -3978,6 +4093,7 @@ static void select_target(VkCommandBuffer cmd, vk_target *t, vk_target *zt,
 static int colclip_begin(VkCommandBuffer cmd, vk_target *t, vk_target *zt) {
     u32 iw = rt_w * rt_scale, ih = rt_h * rt_scale;
     VkImageBlit b;
+    if (!zt->depth && ensure_target_depth(zt) != 0) return -1;
     if (!t->fimg) {
         if (make_image(iw, ih, VK_COLCLIP_FMT,
                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
@@ -4037,20 +4153,34 @@ static int colclip_begin(VkCommandBuffer cmd, vk_target *t, vk_target *zt) {
         prof_instant_end(cmd, p_idx);
     }
     {
-        VkImageMemoryBarrier2 post[2];
-        barrier_fill(&post[0], t->fimg, VK_IMAGE_ASPECT_COLOR_BIT,
+        VkImageMemoryBarrier2 post[3];
+        u32 npost = 0;
+        barrier_fill(&post[npost++], t->fimg, VK_IMAGE_ASPECT_COLOR_BIT,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                 VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-        barrier_fill(&post[1], t->color, VK_IMAGE_ASPECT_COLOR_BIT,
+        barrier_fill(&post[npost++], t->color, VK_IMAGE_ASPECT_COLOR_BIT,
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 rt_color_write_layout(),
                 VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                 VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
-        barrier_flush(cmd, post, 2);
+        if (zt->dlayout != rt_depth_write_layout()) {
+            int zundef = zt->dlayout == VK_IMAGE_LAYOUT_UNDEFINED;
+            int was_read = zt->dlayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            barrier_fill(&post[npost++], zt->depth, VK_IMAGE_ASPECT_DEPTH_BIT,
+                    zt->dlayout, rt_depth_write_layout(),
+                    was_read ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                             : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                    was_read ? VK_ACCESS_2_SHADER_READ_BIT : 0,
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+            zt->dlayout = rt_depth_write_layout();
+            if (zundef) zt->dclear = 1;
+        }
+        barrier_flush(cmd, post, npost);
     }
     t->flayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     t->layout = rt_color_write_layout();
@@ -4959,7 +5089,7 @@ static void ov_compose(VkCommandBuffer cmd, vk_frame *fr) {
         memset(clears, 0, sizeof(clears));
         memset(&rbi, 0, sizeof(rbi));
         rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-        rbi.renderPass = get_rt_renderpass(0, 1, 2);
+        rbi.renderPass = get_rt_renderpass_ex(2u, 0, 1, 2);
         rbi.framebuffer = ov_comp.fb;
         rbi.renderArea.extent.width = iw;
         rbi.renderArea.extent.height = ih;
@@ -5014,7 +5144,7 @@ static void ov_compose(VkCommandBuffer cmd, vk_frame *fr) {
     for (u32 i = 0; i < r->nd; i++) {
         const vk_draw *d = &r->d[i];
         VkPipeline pipe = get_pipeline_ex(d->topology, d->blend & ~0x400u, d->depth,
-                                          0, 0, draw_no_discard(d, d->depth), 0u, 0u);
+                                          0, 0, draw_no_discard(d, d->depth), 0u, 0u, 2u);
         VkDescriptorSet sets[2];
         VkRect2D sc;
         gs_push pc;
@@ -5130,10 +5260,13 @@ static void ov_compose(VkCommandBuffer cmd, vk_frame *fr) {
 }
 
 static int quad_covers_rect(const vk_draw *d, s32 rx0, s32 ry0, s32 rx1, s32 ry1) {
+    u32 ate, atst;
     if (!d || d->native == PS2_VK_NATIVE_MESH || d->topology != PS2_VK_TRIANGLES
-        || d->count != 6u || !rep_verts)
+        || d->count < 6u || d->count > 256u || (d->count % 6u) != 0u || !rep_verts)
         return 0;
-    if ((d->blend & 0x100u) || ((d->frag_flags >> 3) & 1u) || d->date || d->tex_self)
+    ate = (d->frag_flags >> 3) & 1u;
+    atst = (d->frag_flags >> 4) & 7u;
+    if ((d->blend & 0x100u) || (ate && atst != 1u) || d->date || d->tex_self)
         return 0;
     if ((d->depth & 3u) != 1u || !((d->depth >> 3) & 1u) || !((d->depth >> 4) & 1u)
         || (((d->depth >> 5) & 0xFu) != 0u))
@@ -5148,7 +5281,7 @@ static int quad_covers_rect(const vk_draw *d, s32 rx0, s32 ry0, s32 rx1, s32 ry1
     }
     const ps2_vk_vertex *v = &rep_verts[d->first];
     float minx = v[0].x, maxx = v[0].x, miny = v[0].y, maxy = v[0].y;
-    for (u32 k = 1; k < 6u; k++) {
+    for (u32 k = 1; k < d->count; k++) {
         if (v[k].x < minx) minx = v[k].x;
         if (v[k].x > maxx) maxx = v[k].x;
         if (v[k].y < miny) miny = v[k].y;
@@ -5157,23 +5290,36 @@ static int quad_covers_rect(const vk_draw *d, s32 rx0, s32 ry0, s32 rx1, s32 ry1
     if (minx > (float)rx0 + 0.01f || maxx < (float)rx1 - 0.01f
         || miny > (float)ry0 + 0.01f || maxy < (float)ry1 - 0.01f)
         return 0;
-    for (u32 k = 0; k < 6u; k++) {
-        int on_x = (fabsf(v[k].x - minx) <= 0.01f) || (fabsf(v[k].x - maxx) <= 0.01f);
-        int on_y = (fabsf(v[k].y - miny) <= 0.01f) || (fabsf(v[k].y - maxy) <= 0.01f);
-        if (!on_x || !on_y) return 0;
+    float sum_area = 0.0f;
+    for (u32 q = 0; q < d->count; q += 6u) {
+        const ps2_vk_vertex *qv = &v[q];
+        float qminx = qv[0].x, qmaxx = qv[0].x, qminy = qv[0].y, qmaxy = qv[0].y;
+        for (u32 k = 1; k < 6u; k++) {
+            if (qv[k].x < qminx) qminx = qv[k].x;
+            if (qv[k].x > qmaxx) qmaxx = qv[k].x;
+            if (qv[k].y < qminy) qminy = qv[k].y;
+            if (qv[k].y > qmaxy) qmaxy = qv[k].y;
+        }
+        for (u32 k = 0; k < 6u; k++) {
+            int on_x = (fabsf(qv[k].x - qminx) <= 0.01f) || (fabsf(qv[k].x - qmaxx) <= 0.01f);
+            int on_y = (fabsf(qv[k].y - qminy) <= 0.01f) || (fabsf(qv[k].y - qmaxy) <= 0.01f);
+            if (!on_x || !on_y) return 0;
+        }
+        float area0 = fabsf((qv[1].x - qv[0].x) * (qv[2].y - qv[0].y)
+                          - (qv[2].x - qv[0].x) * (qv[1].y - qv[0].y)) * 0.5f;
+        float area1 = fabsf((qv[4].x - qv[3].x) * (qv[5].y - qv[3].y)
+                          - (qv[5].x - qv[3].x) * (qv[4].y - qv[3].y)) * 0.5f;
+        sum_area += area0 + area1;
     }
-    float area0 = fabsf((v[1].x - v[0].x) * (v[2].y - v[0].y)
-                      - (v[2].x - v[0].x) * (v[1].y - v[0].y)) * 0.5f;
-    float area1 = fabsf((v[4].x - v[3].x) * (v[5].y - v[3].y)
-                      - (v[5].x - v[3].x) * (v[4].y - v[3].y)) * 0.5f;
     float rect_area = (maxx - minx) * (maxy - miny);
-    return rect_area > 0.0f && (area0 + area1) >= 0.99f * rect_area;
+    return rect_area > 0.0f && sum_area >= 0.99f * rect_area;
 }
 
 static void rp_compute_hint(u32 start_i, int rt_idx, int zrt_idx, int clip_mode,
                             int allow_dont_care, rp_hint_t *out) {
     s32 x0 = (s32)rt_w, y0 = (s32)rt_h, x1 = 0, y1 = 0;
-    int writes_depth = 0;
+    int reads_depth = 0, writes_depth = 0, needs_roaa = 0;
+    int hit_self = 0;
     const vk_draw *first_d = NULL;
     for (u32 j = start_i; j < rep_ndraws; j++) {
         const vk_draw *d = &rep_draws[j];
@@ -5191,6 +5337,8 @@ static void rp_compute_hint(u32 start_i, int rt_idx, int zrt_idx, int clip_mode,
             zrt = (u32)zrt_idx;
         if ((int)zrt != zrt_idx) break;
         if (want_clip != clip_mode) break;
+        if (j > start_i && d->tex_self && !rep_draws[j - 1].tex_self)
+            hit_self = 1;
         if (!first_d) first_d = d;
         s32 sx0 = d->scissor[0] < 0 ? 0 : d->scissor[0];
         s32 sy0 = d->scissor[2] < 0 ? 0 : d->scissor[2];
@@ -5208,15 +5356,23 @@ static void rp_compute_hint(u32 start_i, int rt_idx, int zrt_idx, int clip_mode,
             if (sx1 > x1) x1 = sx1;
             if (sy1 > y1) y1 = sy1;
         }
-        if (((dkey >> 2) & 1u) || ((dkey >> 10) & 1u))
-            writes_depth = 1;
+        if (!hit_self) {
+            if ((dkey & 3u) != 1u || ((dkey >> 10) & 1u))
+                reads_depth = 1;
+            if (((dkey >> 2) & 1u) || ((dkey >> 10) & 1u))
+                writes_depth = 1;
+            if (d->date || (d->blend & 0x400u))
+                needs_roaa = 1;
+        }
     }
     out->x0 = x0;
     out->y0 = y0;
     out->x1 = x1;
     out->y1 = y1;
     out->has_bounds = (x1 > x0 && y1 > y0);
+    out->reads_depth = reads_depth;
     out->writes_depth = writes_depth;
+    out->needs_roaa = needs_roaa;
     out->color_dont_care = (allow_dont_care && out->has_bounds && first_d
                             && quad_covers_rect(first_d, x0, y0, x1, y1)) ? 1 : 0;
 }
@@ -5701,6 +5857,7 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
             colclip_resolve(cmd, &rts[cur_rt], &rts[cur_zrt]);
             clip_open = 0;
             bound_pipe = VK_NULL_HANDLE;
+            last_pipe_key = ~0ull;
             bound_sets[0] = bound_sets[1] = VK_NULL_HANDLE;
             mset_ok = 0;
             have_sc = 0;
@@ -5708,6 +5865,8 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
             bound_fix = ~0u;
             cur_fb_w = 0;
             vb = 0;
+            line_w_set = 0;
+            ib_ok = 0;
         }
         if (d->rt < RT_SLOTS && rts[d->rt].created
             && ((int)d->rt != cur_rt || (int)zrt != cur_zrt)) {
@@ -5717,10 +5876,32 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
                           color_sampled_mask, depth_sampled_mask, &hint);
             cur_rt = (int)d->rt;
             cur_zrt = (int)zrt;
+            bound_pipe = VK_NULL_HANDLE;
+            last_pipe_key = ~0ull;
+            bound_sets[0] = bound_sets[1] = VK_NULL_HANDLE;
+            mset_ok = 0;
+            have_sc = 0;
+            have_pc = 0;
+            bound_fix = ~0u;
+            cur_fb_w = 0;
+            vb = 0;
+            line_w_set = 0;
+            ib_ok = 0;
         }
         if (want_clip && !clip_open && (int)d->rt == cur_rt
             && colclip_begin(cmd, &rts[cur_rt], &rts[cur_zrt]) == 0) {
             clip_open = 1;
+            bound_pipe = VK_NULL_HANDLE;
+            last_pipe_key = ~0ull;
+            bound_sets[0] = bound_sets[1] = VK_NULL_HANDLE;
+            mset_ok = 0;
+            have_sc = 0;
+            have_pc = 0;
+            bound_fix = ~0u;
+            cur_fb_w = 0;
+            vb = 0;
+            line_w_set = 0;
+            ib_ok = 0;
         }
         if (!clip_open) dkey &= ~(1u << 9);
         pc.tex_size[0] = d->tex_w > 0.0f ? d->tex_w : 1.0f;
@@ -5769,6 +5950,75 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
                 }
             }
         }
+        {
+            VkDescriptorSet rset = 0;
+            if (d->tex_self && d->rt < RT_SLOTS && (int)d->rt == cur_rt
+                && d->tex_rt == (u16)(d->rt + 1u) && !d->tex_depth) {
+                if (i > 0 && rep_draws[i - 1].rt == d->rt && rep_draws[i - 1].tex_self
+                    && (rep_draws[i - 1].frag_flags != d->frag_flags
+                    || rep_draws[i - 1].blend != d->blend
+                    || rep_draws[i - 1].wrap != d->wrap))
+                    rts[d->rt].snap_valid = 0;
+                u64 snap_before = stat_snap_copies;
+                rp_hint_t hint;
+                rp_compute_hint(i, (int)d->rt, (int)zrt, clip_open, 0, &hint);
+                rset = target_snapshot(cmd, &rts[d->rt], &hint);
+                if (rset) stat_selfreads++;
+                if (stat_snap_copies != snap_before) {
+                    bound_pipe = VK_NULL_HANDLE;
+                    last_pipe_key = ~0ull;
+                    bound_sets[0] = bound_sets[1] = VK_NULL_HANDLE;
+                    mset_ok = 0;
+                    have_sc = 0;
+                    have_pc = 0;
+                    bound_fix = ~0u;
+                    cur_fb_w = 0;
+                    vb = 0;
+                    line_w_set = 0;
+                    ib_ok = 0;
+                }
+            } else if (d->tex_rt && d->tex_rt <= RT_SLOTS) {
+                vk_target *src = &rts[d->tex_rt - 1];
+                if (src->created) {
+                    src->last_used_frame = stat_frames;
+                    if (d->tex_depth && !src->depth)
+                        ensure_target_depth(src);
+                    VkImageLayout rl = d->tex_depth ? src->dlayout : src->layout;
+                    if (rl == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                        rset = d->tex_depth ? src->dset : src->set;
+                }
+            }
+            if (rset) set = rset;
+            else if (d->tex != 0xFFFF && tex_valid(d->tex)
+                     && textures[d->tex].set)
+                set = textures[d->tex].set;
+        }
+        if (!clip_open && rendering_open == 1 && d->rt < RT_SLOTS
+            && (int)d->rt == cur_rt) {
+            int draw_needs_depth = ((dkey & 3u) != 1u || ((dkey >> 2) & 1u)
+                                    || ((dkey >> 10) & 1u));
+            int draw_needs_roaa = (d->date || (d->blend & 0x400u));
+            if ((draw_needs_depth && (cur_rp_mode & 1u))
+                || (draw_needs_roaa && !(cur_rp_mode & 2u))) {
+                rp_hint_t hint;
+                rp_compute_hint(i, (int)d->rt, (int)zrt, 0, 0, &hint);
+                if (draw_needs_depth) hint.reads_depth = 1;
+                if (draw_needs_roaa) hint.needs_roaa = 1;
+                select_target(cmd, &rts[d->rt], &rts[zrt],
+                              color_sampled_mask, depth_sampled_mask, &hint);
+                bound_pipe = VK_NULL_HANDLE;
+                last_pipe_key = ~0ull;
+                bound_sets[0] = bound_sets[1] = VK_NULL_HANDLE;
+                mset_ok = 0;
+                have_sc = 0;
+                have_pc = 0;
+                bound_fix = ~0u;
+                cur_fb_w = 0;
+                vb = 0;
+                line_w_set = 0;
+                ib_ok = 0;
+            }
+        }
         u32 cur_fast_flag = 0u;
         {
             u32 nd_flag = draw_no_discard(d, dkey);
@@ -5777,6 +6027,7 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
                           ? (1u | ((d->mcull & 2u) ? 2u : 0u)) : 0u;
             u32 cull_flag = d->native == PS2_VK_NATIVE_MESH ? (d->mcull & 1u) : 0u;
             u32 fast_flag = 0u;
+            u32 rp_mode = ((dkey >> 9) & 1u) ? 0u : (cur_rp_mode & 3u);
             if (d->native != PS2_VK_NATIVE_MESH && !((dkey >> 10) & 1u)
                 && !date_flag && nd_flag && !debug_solid
                 && !((d->frag_flags >> 19) & 1u)
@@ -5795,61 +6046,40 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
                      | ((u64)(mesh_flag & 3u) << 48) | ((u64)(cull_flag & 1u) << 50)
                      | ((u64)(nd_flag & 1u) << 51)
                      | ((u64)(date_flag & 1u) << 52)
-                     | ((u64)(fast_flag & 1u) << 53);
+                     | ((u64)(fast_flag & 1u) << 53)
+                     | ((u64)(rp_mode & 3u) << 54);
             if (pkey == last_pipe_key) {
                 pipe = last_pipe;
             } else {
                 pipe = get_pipeline_ex(d->topology, d->blend, dkey,
-                                       mesh_flag, cull_flag, nd_flag, date_flag, fast_flag);
+                                       mesh_flag, cull_flag, nd_flag, date_flag,
+                                       fast_flag, rp_mode);
                 last_pipe_key = pkey;
                 last_pipe = pipe;
             }
         }
         if (!pipe) continue;
-        {
-            VkDescriptorSet rset = 0;
-            if (d->tex_self && d->rt < RT_SLOTS && (int)d->rt == cur_rt
-                && d->tex_rt == (u16)(d->rt + 1u) && !d->tex_depth) {
-                if (i > 0 && rep_draws[i - 1].rt == d->rt && rep_draws[i - 1].tex_self
-                    && (rep_draws[i - 1].frag_flags != d->frag_flags
-                    || rep_draws[i - 1].blend != d->blend
-                    || rep_draws[i - 1].wrap != d->wrap))
-                    rts[d->rt].snap_valid = 0;
-                rp_hint_t hint;
-                rp_compute_hint(i, (int)d->rt, (int)zrt, clip_open, 0, &hint);
-                rset = target_snapshot(cmd, &rts[d->rt], &hint);
-                if (rset) stat_selfreads++;
-            } else if (d->tex_rt && d->tex_rt <= RT_SLOTS) {
-                vk_target *src = &rts[d->tex_rt - 1];
-                if (src->created) {
-                    src->last_used_frame = stat_frames;
-                    if (d->tex_depth && !src->depth)
-                        ensure_target_depth(src);
-                    VkImageLayout rl = d->tex_depth ? src->dlayout : src->layout;
-                    if (rl == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-                        rset = d->tex_depth ? src->dset : src->set;
-                }
-            }
-            if (rset) set = rset;
-            else if (d->tex != 0xFFFF && tex_valid(d->tex)
-                     && textures[d->tex].set)
-                set = textures[d->tex].set;
-        }
 
         if (d->date && !roaa_color_ok && d->rt < RT_SLOTS
             && rts[d->rt].created && rts[d->rt].iset && rts[d->rt].date_dirty) {
             vk_target *dt = &rts[d->rt];
             rp_hint_t hint;
             end_active_rendering(cmd);
-            barrier(cmd, dt->color, VK_IMAGE_ASPECT_COLOR_BIT,
-                    rt_color_write_layout(), rt_color_write_layout(),
-                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                    VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
             rp_compute_hint(i, (int)d->rt, (int)zrt, clip_open, 0, &hint);
+            hint.needs_roaa = 1;
+            {
+                VkImageLayout want_cw = rt_color_write_layout_ex(1);
+                barrier(cmd, dt->color, VK_IMAGE_ASPECT_COLOR_BIT,
+                        dt->layout, want_cw,
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                        VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                dt->layout = want_cw;
+            }
             begin_rendering_ex(cmd, dt, &rts[zrt], 0, 0, &hint);
             bound_pipe = VK_NULL_HANDLE;
+            last_pipe_key = ~0ull;
             bound_sets[0] = bound_sets[1] = VK_NULL_HANDLE;
             mset_ok = 0;
             have_sc = 0;
@@ -6175,7 +6405,7 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
     if (prof_capturing) {
         prof_end_active_rp(cmd);
         prof_capturing = 0;
-        prof_pending = 1;
+        if (prof_nspans > 0) prof_pending = 1;
     }
     if (ov_on > 0 && present_rt == 0u) ov_promote();
     stat_verts += rep_nverts;
