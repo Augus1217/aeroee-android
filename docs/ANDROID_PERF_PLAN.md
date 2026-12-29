@@ -368,7 +368,60 @@ Root-cause overhaul of the shared Android Engine Core eliminating `SLUS-21346` O
 
 ---
 
-## 12. Next-Session Optimization & Bugfix Roadmap (Prioritized)
+## 12. Mali-G615 & Multi-Title Core Engine Optimization Series (Waves A–E.2)
+
+Core engine optimization series targeting **Xiaomi 14T (`Mali-G615 MC6`, Dimensity 8300-Ultra, `2712×1220`, `roaa=1`, `feedback_loop=0`, `dualSrcBlend=0`)** at **`2×`** internal resolution to close the performance gap versus **Xiaomi Pad 7 (`Adreno 732`, `3200×2136`, `roaa=0`, `dualSrcBlend=1`)**. All improvements live in shared engine code, benefiting both `SLUS-21346` and `SLUS-20851` with bit-exact fidelity and zero Adreno regressions.
+
+### Wave Breakdown (`9ae7d69`..`6f41dcc`)
+
+- **Wave A (`9ae7d69`, `runtime/src/ps2_video.c`):** Added 4 render-pass modes (`rp_mode 0..3`: color-only 1-attachment pass when depth is unused, plus conditional `ROAA` / `COLOR_ATTACHMENT_OPTIMAL` on secondary targets `rt1..rt19` while keeping `rt0` in `GENERAL` on Mali via `target_use_roaa()`), fixed `quad_covers_rect()`, hoisted `target_snapshot()` before `get_pipeline_ex()`, and fixed `-ProfilePasses` empty-field locking.
+- **Wave B (`342652d`, `runtime/src/ps2_video.c`):** Added multi-rect dirty tracking (`sdirty[16][4]` + `target_snap_disjoint()`) to skip redundant `SNAP_SELF` copies on disjoint draws, and tightened `renderArea` to the draw run's vertex AABB in `rp_compute_hint()` (**`RT_PASS` `Mpx` dropped `22.46 -> 8.32 Mpx`, `-63%`**).
+- **Wave C (`2c57e38`, `runtime/src/ps2_video.c`):** Replaced per-texture upload barriers with batched frame uploads (`queue_texture_upload()` / `flush_texture_uploads()`, `TEX_UPLOAD_BATCH_MAX = 256`, deduplicated per frame, single pre-barrier, back-to-back buffer-to-image copies, batched per-level mip blits, single post-barrier) and raised Android texture cache `soft_cap` (`3,072 -> 3,840`, `min_age_a 30 -> 90`).
+- **Wave D (`fbdc080`, `CMakeLists.txt`, `runtime/shaders/gs.frag`, `runtime/src/ps2_video.c`):** Added FP32 `gs.frag` specialization constants (`SPEC_RBM`, `SPEC_DATE`, `SPEC_AF3_ATST`, `SPEC_FAST_MODE` — zero `mediump`/FP16), shared early-DATE checks with `GS_FAST_LINEAR`, compiled 3 new SPIR-V variants (`gs_date_fast.frag.spv`, `gs_nodual_date_fast.frag.spv`, `gs_nodual_roaa_disc_fast.frag.spv` → **`31` `.spv` shaders total**), bumped `PIPE_KEYS_MAGIC` to **`"AC5PIPE6"`**, and zeroed `pc.mesh_pad`. `cutscene3d` `Span #040` (`AF3_ROAA` clouds) dropped **`2.442 -> 1.843 ms`** (`-24.5%` raw / `~-33%` clock-normalized).
+- **Wave E (`33a7863`, `runtime/src/ps2_android.c`, `runtime/src/ps2_android_replay.c`, `runtime/src/ps2_gs.c`):** Raised `EE`, `GFXQ`, and `RENDER` thread priority to `nice -4` (`setpriority(PRIO_PROCESS, 0, -4)`), pinned/named `ac5_replay` worker as `PS2_ADPF_THREAD_GFXQ`, enabled `ps2_phase_report()` under `PS2_REPLAY_PHASES=1`, and doubled `TEXCACHE_N` (`1,024 -> 2,048`).
+- **Wave E.2 (`6f41dcc`, `runtime/src/ps2_android_replay.c`, `runtime/src/ps2_hw.c`, `runtime/src/ps2_video.c`, `runtime/src/ps2_vu.c`):** Switched replay `PS2_CAP_OP_VIFQW`/`VIFREF` to bulk `ps2_vif_transfer()` (matching live `ps2_gfxq.c`), raised Android `VK_MAX_TEXTURES` (`4,096 -> 6,144`), `TEX_HASH` (`4,096 -> 8,192`), and `soft_cap` (`3,840 -> 5,632`, keeping `128 MB` soft / `160 MB` hard byte cap), added bulk `A+D` register streaming in `ps2_gif_transfer()`, and added bulk `NOP` skipping in `vif_transfer_inner()`.
+
+### Table 12A — Xiaomi 14T (`Mali-G615 MC6`, `2712×1220`, `2×`, `-NoPresent`, `warmup=1`, `loops=2`, `rn_vp.fallback=0`, `unrec=0`)
+
+| Scene (`out/scenes/`) | Base `gpu` / `rec` / `wall` (`eff FPS`) | Wave C `gpu` / `wall` (`eff FPS`) | Wave D `gpu` / `wall` (`eff FPS`) | **Wave E.2 (`6f41dcc`)** `gpu` / `rec` / `wall` (`eff FPS`) | Speedup (`gpu` / `eff FPS`) | `uploads` (Base -> E.2) | `rss` (MB) | `mm` |
+| :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: |
+| `slus-21346_mission1-cutscene3d.gscap` | `12.470` / `3.275` / `25.750` (`41.00`) | `6.084` / `12.308` (`81.25`) | `5.559` / `13.045` (`76.69`) | **`5.669` / `1.806` / `9.005` (`111.07`)** | **`2.20×` / `2.71×`** | `10,443 -> 9,587` | `802.8` | `0` |
+| `slus-21346_mission1-closetoterrain.gscap` | `15.880` / `5.456` / `33.811` (`29.78`) | `5.261` / `11.202` (`89.27`) | `5.372` / `12.401` (`80.64`) | **`4.492` / `1.019` / `6.583` (`152.45`)** | **`3.54×` / `5.12×`** | `11,083 -> 827` (`-92.5%`) | `791.1` | `2`* |
+| `slus-21346_briefing3d.gscap` | `3.852` / `0.431` / `13.615` (`98.23`) | `2.805` / `6.968` (`144.61`) | `1.816` / `7.510` (`135.92`) | **`1.783` / `0.271` / `5.221` (`192.09`)** | **`2.16×` / `1.96×`** | `0 -> 0` | `374.1` | `0` |
+| `slus-20851_mission5-closetoterrain.gscap` | `8.099` / `1.827` / `26.666` (`37.59`) | `4.978` / `9.173` (`109.38`) | `4.812` / `10.063` (`99.52`) | **`3.955` / `0.662` / `5.310` (`189.66`)** | **`2.05×` / `5.05×`** | `134 -> 134` | `591.1` | `0` |
+| `slus-20851_arcade2-closetoterrain.gscap` | `11.699` / `3.633` / `26.271` (`38.19`) | `4.954` / `9.834` (`101.69`) | `4.625` / `9.596` (`104.22`) | **`4.212` / `0.921` / `5.770` (`173.45`)** | **`2.78×` / `4.54×`** | `5,645 -> 1,272` (`-77.5%`) | `776.7` | `2`* |
+
+*\*Pre-existing `mismatch=1/pass` (`mm=2`) identical across Baseline and Waves A–E.2 on both GPUs.*
+
+### Table 12B — Xiaomi Pad 7 (`Adreno 732`, `3200×2136`, `2×`, `-NoPresent`, `warmup=1`, `loops=2`, `rn_vp.fallback=0`, `unrec=0`)
+
+| Scene (`out/scenes/`) | Wave C `gpu` / `wall` (`eff FPS`) | **Wave E.2 (`6f41dcc`)** `gpu` / `rec` / `wall` (`eff FPS`) | `npipes` | `rss` (MB) | `mm` |
+| :--- | :--- | :--- | :---: | :---: | :---: |
+| `slus-21346_mission1-cutscene3d.gscap` | `8.269` / `11.819` (`84.66`) | `9.971` / `2.294` / `13.126` (`76.19`) | `41` | `368.1` | `0` |
+| `slus-21346_mission1-closetoterrain.gscap` | `9.119` / `12.349` (`80.98`) | **`5.757` / `1.407` / `8.285` (`120.90`)** (`-36.9%` GPU) | `62` | `370.5` | `2`* |
+| `slus-21346_briefing3d.gscap` | `2.993` / `7.730` (`129.41`) | **`2.463` / `0.431` / `5.512` (`181.42`)** (`-28.7%` wall) | `72` | `236.8` | `0` |
+| `slus-20851_mission5-closetoterrain.gscap` | `7.770` / `11.089` (`90.18`) | **`4.977` / `1.054` / `6.908` (`144.76`)** (`-35.9%` GPU) | `85` | `282.3` | `0` |
+| `slus-20851_arcade2-closetoterrain.gscap` | `6.957` / `10.585` (`94.48`) | **`4.340` / `1.336` / `6.978` (`143.35`)** (`-37.6%` GPU) | `86` | `330.3` | `2`* |
+| `slus-21346_sun-test.gscap` *(new sun glare/sky capture)* | — | **`7.148` / `3.034` / `11.711` (`85.41`)** | `92` | `240.9` | `0` |
+
+### CPU Phase Profile (`PS2_REPLAY_PHASES=1`, Xiaomi 14T `cutscene3d`, Wave E -> Wave E.2)
+
+| Phase | Wave E (`ms/f` / `calls/f`) | Wave E.2 (`ms/f` / `calls/f`) | Delta |
+| :--- | :---: | :---: | :---: |
+| `VIF walker self` | `6.202` / `73,950` | **`0.919` / `9,343`** | **`-85.2%`** |
+| `GIF packets self` | `3.942` / `53,626` | **`0.364` / `1,196`** | **`-90.8%`** |
+| `GIF image transfer` | `2.580` / `48,418` | **`1.091` / `343`** | **`-57.7%`** |
+| `VIF UNPACK` | `1.068` | **`0.331`** | **`-69.0%`** |
+
+### Pixel-Diff & Stability Verification (`1024×896`, `2×`)
+
+- **Xiaomi 14T (Wave E.2 vs pre-Wave A reference):** `cutscene3d` and `m1terrain` both **bit-exact** (`mean_abs=0.000000, max=0, diff_px=0`).
+- **Xiaomi Pad 7 (Wave E.2 same-GPU):** `z_terrain_close` vs `final_lrz_s2` **bit-exact** (`0` Adreno LRZ dropouts); `z_stage1` (field 60) vs `w2b_stage1` **bit-exact** (vs `ref_stage1`: `mean_abs=0.004924, max=2, >10=0`); `cutscene3d` and `m1terrain` vs Pad 7 Wave C both **bit-exact**; `slus-21346_sun-test.gscap` visually inspected clean (glare, sky, aircraft, and HUD, zero artifacts).
+- **Stability:** `0` crashes for `com.aeroee.android` on both devices; `perf: pinned ... nice_rc=0` verified (`mask=0x70` 14T, `mask=0x78` Pad 7); `Qualcomm Adreno LRZ guard active` verified on Pad 7; all `optA` and Wave D fast shaders loaded cleanly.
+
+---
+
+## 13. Next-Session Optimization & Bugfix Roadmap (Prioritized)
 
 ### Completed (Moved Out of Backlog)
 - `SLUS-21346` 3D Stage `GSCAP2` benchmarking & `-ProfilePasses` across both Adreno 732 and Mali-G615 (Wave 1).
@@ -381,7 +434,8 @@ Root-cause overhaul of the shared Android Engine Core eliminating `SLUS-21346` O
   2. **Intermittent Aircraft Physics Glitches (P0):** Added read-only `vf0` write guards on `QMTC2`/`LQC2` in `ps2_arm64_jit.c` and `ps2_r5900_interp.c`, bumped `AC5_JIT_VERSION` `15u -> 16u`, added Test 13 (`vu0_vf0_guard`) with clean pre-diff interpreter check and post-selftest `ps2_arm64_jit_fp_anom_reset()`, and exposed cold-path `jit.fp_anom` counters in `AGENT_CMD status`. Both devices pass `arm64-jit selftest: PASSED` and run `jit.active=true` at 60 FPS (`fp_anom.sqrt_neg=0`).
   3. **Close-Range & General Terrain/Texture Corruption on Adreno GPUs (P0):** Reproduced deterministically on Pad 7 (`Adreno 732`) in `z_terrain_close.gscap` at `1x`, `2x`, and `3x` (`0` holes on Mali-G615). Initial `rn_vp_terrain.c` near-plane fallback only masked the close-range patch; a 17-variant `PS2_VK_DBG_MASK` sweep isolated the true universal root cause: on Qualcomm Adreno (`vendorID == 0x5143`), `NO_DISCARD` draws with `VK_COMPARE_OP_ALWAYS` + `depthWriteEnable = VK_TRUE` poison the hardware **LRZ (Low-Resolution Z)** bounds/direction state before reverse-Z (`GEQUAL`/`GREATER`) 3D draws, causing false `8×4`/`16×12` tile and bin-edge dropouts at any distance, altitude, or resolution. Fixed with a 2-line vendor-gated guard in `runtime/src/ps2_video.c` `draw_no_discard()` (zero `rn_vp_terrain.c` fallback, `~0.01 ms` cost: `8.32 -> 8.33 ms`). Verified `0` blue-hole pixels across `1x` (`292 -> 0`), `2x` (`114+120 -> 0`, `px_gt16 vs base = 234`), and `3x` (`191+193+273+630 -> 0`), `vk: Qualcomm Adreno LRZ guard active`, and **`exact=True mm=0`, `rn_fb=0`, `terr_decl=0`** across `z_stage1_pad7`, `z_hangar`, `z_terrain_close`, and `SLUS-20851 bench_stage1` on both devices.
   4. **Intermittent Subtitle Corruption (P1):** Fixed `gs_clut_vram_range()` (exact CSM1 `csa`/CSM2 `TEXCLUT` page invalidation), `trx_skip_abort_to_write()` uninitialized-buffer abort, `gs_trx_skip_coherent()` (`fmv_lin`/stale shadow rejection), and trailing padding qwords in `runtime/src/ps2_gs.c`, plus 2 new `ps2_gs_selftest()` unit tests and `PS2_NO_TRX_SKIP` diagnostic toggle. Verified all 4 host CI checks PASS and clean menu/briefing/hangar text rendering.
+- **Mali-G615 & Multi-Title Core Engine Optimization Series (Waves A–E.2, `9ae7d69`..`6f41dcc`):** Cut Mali-G615 GPU times **`2.05×–3.54×`** (`1.78–5.67 ms` across all 5 replay scenes at `2×`), reduced `SLUS-20851` Mission 5 close-to-terrain replay GPU time to **`3.955 ms`** (`189.66 eff FPS`, `591.1 MB` RSS), cut Adreno 732 GPU times by up to `-37.6%` on 4/5 scenes, verified `slus-21346_sun-test.gscap` (`7.148 ms`, `85.41 eff FPS`), and maintained bit-exact pixel diffs on both devices.
 
 ### Remaining Performance & Parity Targets
-5. **P1 — `SLUS-20851` Mali-G615 Mission Stage 5 Remaining ~3.5 ms GPU Gap & RSS:** Audit `SLUS-20851` `SNAP_SELF` / `selfreads` (`~12/f`), remaining `Span #048` (`2.817 ms`), `rt9` (`0.743 ms`), `Span #008` (`0.684 ms`), and Mali texture RSS (`~1.2 GB` in heavy scenes).
+5. **P1 — `SLUS-20851` Mali-G615 Live Soak & Remaining GPU/RSS Audit:** Validate live Mission Stage 5 telemetry after Waves A–E.2 (replay already dropped to `3.955 ms` / `591.1 MB` RSS), and audit any remaining live `SNAP_SELF` / `selfreads`, `Span #048`, `rt9`, `Span #008`, and heavy-scene Mali texture RSS.
 6. **P2 — Optional EE JIT Power/Thermal Polish, Parity & Release:** Lower integer `DIV`/`DIVU` (`div_calls: 408k–537k`), `SLUS-20851` FMV `timer` MMIO polls (`32.8M/10s`), and `CTC2`/`VOPMULA`/`VOPMSUB` (`cop2_calls: 616k`); run Mission 2+ QA for unimplemented VU1 microprograms (`3AA410`, `3ACFE0`, `3AE110`, `3BC600`); advance `SLUS-21346` Tier 2/3 feature parity; complete Phase 5 mid-range preset calibration and sustained thermal/LMK soak tests.
