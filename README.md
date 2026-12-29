@@ -4,7 +4,13 @@
 
 # AeroEE — Clean-Room Android (`arm64-v8a`) PS2 Runtime
 
-Experimental clean-room **Android-only (`arm64-v8a`)** Emotion Engine ARM64 JIT + **Vulkan 1.3 + SDL3 + Dear ImGui** HLE runtime, supporting user-supplied USA NTSC-U (`SLUS-20851` and `SLUS-21346`) PlayStation 2 disc images (ISO or CHD).
+Experimental clean-room **Android-only (`arm64-v8a`)** Emotion Engine ARM64 JIT + **Vulkan 1.3 + SDL3 + Dear ImGui** HLE runtime. AeroEE is dedicated to running the beloved **2001–2006 PS2 arcade combat-flight "Holy Trinity"** natively on Android from user-supplied USA NTSC-U disc images (ISO or CHD).
+
+| PS2 Serial (NTSC-U) | Era | Runtime Status |
+| :--- | :--- | :--- |
+| **`SLUS-20851`** | 2004 | **Supported** — full feature set (`caps = 0x7Fu`, native VU1, touch/gyro/HUD) |
+| **`SLUS-21346`** | 2006 | **Active Bring-Up** — 60 FPS playable (`caps = 0xDu`, dynamic aspect & Stage HUD) |
+| **`SLUS-20152`** | 2001 | **Planned** — future multi-title target to complete the PS2 trilogy |
 
 > **Repositories:** GitHub [github.com/ChunMargin/aeroee-android](https://github.com/ChunMargin/aeroee-android) · Codeberg mirror [codeberg.org/ChunMargin/aeroee-android](https://codeberg.org/ChunMargin/aeroee-android). Download APKs from [GitHub Releases](https://github.com/ChunMargin/aeroee-android/releases) or [Codeberg Releases](https://codeberg.org/ChunMargin/aeroee-android/releases).
 
