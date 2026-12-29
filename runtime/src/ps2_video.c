@@ -656,6 +656,7 @@ static VkPipelineLayout gs_layout, present_layout;
 static VkShaderModule gs_vs, gs_fs, gs_fs_opaque, gs_fs_date, present_vs, present_fs, present_fast_fs;
 static VkShaderModule gs_fs_nd, gs_fs_opaque_nd, gs_fs_date_nd;
 static VkShaderModule gs_fs_fast, gs_fs_fast_nd, gs_fs_af3_roaa, gs_fs_af3_roaa_fast, gs_fs_roaa_disc;
+static VkShaderModule gs_fs_date_fast, gs_fs_date_fast_nd, gs_fs_roaa_disc_fast;
 static VkShaderModule mesh_vs, mesh_fs, mesh_fs_opaque, mesh_fs_date;
 static VkShaderModule mesh_fs_nd, mesh_fs_opaque_nd, mesh_fs_date_nd;
 static VkDescriptorSetLayout mesh_slayout;
@@ -1432,7 +1433,7 @@ static inline int af3_roaa_blend_mode(u32 b9) {
 
 static VkPipeline get_pipeline_ex(u32 topology, u32 blend, u32 depth, u32 mesh,
                                   u32 cull, u32 no_discard, u32 date_flag,
-                                  u32 fast_flag, u32 rp_mode);
+                                  u32 fast_flag, u32 rp_mode, u32 spec_bits);
 static inline u32 draw_no_discard(const vk_draw *d, u32 dkey) {
     /* Qualcomm Adreno 7xx LRZ workaround: a NO_DISCARD draw with
      * VK_COMPARE_OP_ALWAYS + depthWriteEnable=TRUE poisons the hardware
@@ -1460,16 +1461,22 @@ static inline int is_src1_blend_factor(VkBlendFactor f) {
 
 static VkPipeline get_pipeline_ex(u32 topology, u32 blend, u32 depth, u32 mesh,
                                   u32 cull, u32 no_discard, u32 date_flag,
-                                  u32 fast_flag, u32 rp_mode) {
+                                  u32 fast_flag, u32 rp_mode, u32 spec_bits) {
     if ((depth >> 9) & 1u) rp_mode = 0u;
     else rp_mode &= 3u;
+    spec_bits &= 0xFFu;
     u64 key = ((u64)topology << 40) | ((u64)blend << 16) | depth
             | ((u64)(mesh & 3u) << 48) | ((u64)(cull & 1u) << 50)
             | ((u64)(no_discard & 1u) << 51)
             | ((u64)(date_flag & 1u) << 52)
             | ((u64)(fast_flag & 1u) << 53)
-            | ((u64)(rp_mode & 3u) << 54);
+            | ((u64)(rp_mode & 3u) << 54)
+            | ((u64)spec_bits << 56);
     VkPipelineShaderStageCreateInfo stages[2];
+    VkSpecializationMapEntry spec_entries[4];
+    u32 spec_vals[4] = {0u, 0u, 9u, 0u};
+    VkSpecializationInfo spec_info;
+    u32 nspec = 0u;
     VkVertexInputBindingDescription bind;
     VkVertexInputAttributeDescription attrs[5];
     VkPipelineVertexInputStateCreateInfo vin;
@@ -1646,6 +1653,7 @@ static VkPipeline get_pipeline_ex(u32 topology, u32 blend, u32 depth, u32 mesh,
             || is_src1_blend_factor(cba.srcAlphaBlendFactor)
             || is_src1_blend_factor(cba.dstAlphaBlendFactor)
         );
+        int is_roaa_mod = 0, is_fast_mod = 0;
         if ((depth >> 10) & 1u) {
             stages[1].module = gs_zfs;
         } else if (mesh & 2u) {
@@ -1656,21 +1664,86 @@ static VkPipeline get_pipeline_ex(u32 topology, u32 blend, u32 depth, u32 mesh,
                 stages[1].module = (date_flag && mesh_fs_date_nd) ? mesh_fs_date_nd
                                  : (no_discard && mesh_fs_opaque_nd) ? mesh_fs_opaque_nd : mesh_fs_nd;
         } else if (blend & 0x400u) {
-            if (!no_discard || date_flag)
-                stages[1].module = gs_fs_roaa_disc;
-            else
-                stages[1].module = (fast_flag && gs_fs_af3_roaa_fast)
-                                 ? gs_fs_af3_roaa_fast : gs_fs_af3_roaa;
+            if (!no_discard || date_flag) {
+                if (fast_flag && gs_fs_roaa_disc_fast) {
+                    stages[1].module = gs_fs_roaa_disc_fast;
+                    is_fast_mod = 1;
+                } else {
+                    stages[1].module = gs_fs_roaa_disc;
+                }
+            } else {
+                if (fast_flag && gs_fs_af3_roaa_fast) {
+                    stages[1].module = gs_fs_af3_roaa_fast;
+                    is_fast_mod = 1;
+                } else {
+                    stages[1].module = gs_fs_af3_roaa;
+                }
+            }
             if (!stages[1].module) return VK_NULL_HANDLE;
+            is_roaa_mod = 1;
         } else {
-            if (uses_dual)
-                stages[1].module = (date_flag && gs_fs_date) ? gs_fs_date
-                                 : (no_discard && fast_flag && gs_fs_fast) ? gs_fs_fast
-                                 : (no_discard && gs_fs_opaque) ? gs_fs_opaque : gs_fs;
-            else
-                stages[1].module = (date_flag && gs_fs_date_nd) ? gs_fs_date_nd
-                                 : (no_discard && fast_flag && gs_fs_fast_nd) ? gs_fs_fast_nd
-                                 : (no_discard && gs_fs_opaque_nd) ? gs_fs_opaque_nd : gs_fs_nd;
+            if (uses_dual) {
+                if (date_flag && fast_flag && gs_fs_date_fast) {
+                    stages[1].module = gs_fs_date_fast;
+                    is_fast_mod = 1;
+                } else if (date_flag && gs_fs_date) {
+                    stages[1].module = gs_fs_date;
+                } else if (no_discard && fast_flag && gs_fs_fast) {
+                    stages[1].module = gs_fs_fast;
+                    is_fast_mod = 1;
+                } else if (no_discard && gs_fs_opaque) {
+                    stages[1].module = gs_fs_opaque;
+                } else {
+                    stages[1].module = gs_fs;
+                }
+            } else {
+                if (date_flag && fast_flag && gs_fs_date_fast_nd) {
+                    stages[1].module = gs_fs_date_fast_nd;
+                    is_fast_mod = 1;
+                } else if (date_flag && gs_fs_date_nd) {
+                    stages[1].module = gs_fs_date_nd;
+                } else if (no_discard && fast_flag && gs_fs_fast_nd) {
+                    stages[1].module = gs_fs_fast_nd;
+                    is_fast_mod = 1;
+                } else if (no_discard && gs_fs_opaque_nd) {
+                    stages[1].module = gs_fs_opaque_nd;
+                } else {
+                    stages[1].module = gs_fs_nd;
+                }
+            }
+        }
+        if (is_roaa_mod) {
+            int rbm_i = af3_roaa_blend_mode(blend & 0x1FFu);
+            spec_vals[0] = rbm_i > 0 ? (u32)rbm_i : 0u;
+            spec_vals[1] = date_flag & 1u;
+            spec_vals[2] = (spec_bits & 0xFu) <= 9u ? (spec_bits & 0xFu) : 9u;
+            spec_entries[nspec].constantID = 0u;
+            spec_entries[nspec].offset = 0u;
+            spec_entries[nspec].size = sizeof(u32);
+            nspec++;
+            spec_entries[nspec].constantID = 1u;
+            spec_entries[nspec].offset = 4u;
+            spec_entries[nspec].size = sizeof(u32);
+            nspec++;
+            spec_entries[nspec].constantID = 2u;
+            spec_entries[nspec].offset = 8u;
+            spec_entries[nspec].size = sizeof(u32);
+            nspec++;
+        }
+        if (is_fast_mod) {
+            spec_vals[3] = 1u | (((spec_bits >> 4) & 0xFu) << 1);
+            spec_entries[nspec].constantID = 3u;
+            spec_entries[nspec].offset = 12u;
+            spec_entries[nspec].size = sizeof(u32);
+            nspec++;
+        }
+        if (nspec > 0u) {
+            memset(&spec_info, 0, sizeof(spec_info));
+            spec_info.mapEntryCount = nspec;
+            spec_info.pMapEntries = spec_entries;
+            spec_info.dataSize = sizeof(spec_vals);
+            spec_info.pData = spec_vals;
+            stages[1].pSpecializationInfo = &spec_info;
         }
     }
     if (vk_env_flag("PS2_TRACE_MASK", &trace_mask_pipe_env))
@@ -1784,7 +1857,7 @@ static void pipe_write_file(const char *path, const void *a, size_t na,
     rename(tmp, path);
 }
 
-#define PIPE_KEYS_MAGIC "AC5PIPE5"
+#define PIPE_KEYS_MAGIC "AC5PIPE6"
 
 static void pipe_cache_open(void) {
     VkPipelineCacheCreateInfo ci;
@@ -1849,7 +1922,7 @@ static void pipe_warm_step(u64 budget_ns) {
                               (u32)(k & 0xFFFFu), (u32)((k >> 48) & 3u),
                               (u32)((k >> 50) & 1u), (u32)((k >> 51) & 1u),
                               (u32)((k >> 52) & 1u), (u32)((k >> 53) & 1u),
-                              (u32)((k >> 54) & 3u));
+                              (u32)((k >> 54) & 3u), (u32)((k >> 56) & 0xFFu));
         stat_pipe_warm++;
         if (vk_mono_ns() - t0 >= budget_ns) break;
     }
@@ -2972,11 +3045,16 @@ static int vk_init(void) {
     }
     snprintf(spv, sizeof(spv), "%s/gs_nodual_fast.frag.spv", base);
     gs_fs_fast_nd = load_spv(spv);
+    snprintf(spv, sizeof(spv), "%s/gs_nodual_date_fast.frag.spv", base);
+    gs_fs_date_fast_nd = load_spv(spv);
     if (dual_src_blend_ok) {
         snprintf(spv, sizeof(spv), "%s/gs_fast.frag.spv", base);
         gs_fs_fast = load_spv(spv);
+        snprintf(spv, sizeof(spv), "%s/gs_date_fast.frag.spv", base);
+        gs_fs_date_fast = load_spv(spv);
     } else {
         gs_fs_fast = gs_fs_fast_nd;
+        gs_fs_date_fast = gs_fs_date_fast_nd;
     }
     if (!dual_src_blend_ok && roaa_color_ok) {
         snprintf(spv, sizeof(spv), "%s/gs_nodual_af3_roaa.frag.spv", base);
@@ -2985,11 +3063,15 @@ static int vk_init(void) {
         gs_fs_af3_roaa_fast = load_spv(spv);
         snprintf(spv, sizeof(spv), "%s/gs_nodual_roaa_disc.frag.spv", base);
         gs_fs_roaa_disc = load_spv(spv);
+        snprintf(spv, sizeof(spv), "%s/gs_nodual_roaa_disc_fast.frag.spv", base);
+        gs_fs_roaa_disc_fast = load_spv(spv);
     }
-    ps2_log("vk: optA shaders: fast=%d fast_nd=%d af3_roaa=%d af3_roaa_fast=%d roaa_disc=%d",
+    ps2_log("vk: optA shaders: fast=%d fast_nd=%d af3_roaa=%d af3_roaa_fast=%d roaa_disc=%d date_fast=%d date_fast_nd=%d roaa_disc_fast=%d",
             gs_fs_fast != VK_NULL_HANDLE, gs_fs_fast_nd != VK_NULL_HANDLE,
             gs_fs_af3_roaa != VK_NULL_HANDLE, gs_fs_af3_roaa_fast != VK_NULL_HANDLE,
-            gs_fs_roaa_disc != VK_NULL_HANDLE);
+            gs_fs_roaa_disc != VK_NULL_HANDLE,
+            gs_fs_date_fast != VK_NULL_HANDLE, gs_fs_date_fast_nd != VK_NULL_HANDLE,
+            gs_fs_roaa_disc_fast != VK_NULL_HANDLE);
     snprintf(spv, sizeof(spv), "%s/present.vert.spv", base);
     present_vs = load_spv(spv);
     snprintf(spv, sizeof(spv), "%s/present.frag.spv", base);
@@ -5211,7 +5293,7 @@ static void ov_compose(VkCommandBuffer cmd, vk_frame *fr) {
     for (u32 i = 0; i < r->nd; i++) {
         const vk_draw *d = &r->d[i];
         VkPipeline pipe = get_pipeline_ex(d->topology, d->blend & ~0x400u, d->depth,
-                                          0, 0, draw_no_discard(d, d->depth), 0u, 0u, 2u);
+                                          0, 0, draw_no_discard(d, d->depth), 0u, 0u, 2u, 0u);
         VkDescriptorSet sets[2];
         VkRect2D sc;
         gs_push pc;
@@ -6192,11 +6274,13 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
                           ? (1u | ((d->mcull & 2u) ? 2u : 0u)) : 0u;
             u32 cull_flag = d->native == PS2_VK_NATIVE_MESH ? (d->mcull & 1u) : 0u;
             u32 fast_flag = 0u;
+            u32 spec_bits = 0u;
             u32 rp_mode = ((dkey >> 9) & 1u) ? 0u : (cur_rp_mode & 3u);
             if (d->native != PS2_VK_NATIVE_MESH && !((dkey >> 10) & 1u)
-                && !date_flag && nd_flag && !debug_solid
+                && !debug_solid
                 && !((d->frag_flags >> 19) & 1u)
-                && !((d->frag_flags >> 24) & 1u)) {
+                && !((d->frag_flags >> 24) & 1u)
+                && (nd_flag || date_flag || (d->blend & 0x400u))) {
                 if (d->tex != 0xFFFF || d->tex_rt) {
                     u32 wms = d->wrap & 3u, wmt = (d->wrap >> 2) & 3u;
                     int own = (pc.img_size[0] != pc.tex_size[0] || pc.img_size[1] != pc.tex_size[1]);
@@ -6206,19 +6290,36 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
                     fast_flag = 1u;
                 }
             }
+            if (d->native != PS2_VK_NATIVE_MESH && !((dkey >> 10) & 1u)) {
+                if (d->blend & 0x400u) {
+                    u32 af3_atst = ((d->frag_flags >> 30) & 1u)
+                                 ? ((d->frag_flags >> 4) & 7u) : 8u;
+                    spec_bits |= (af3_atst & 0xFu);
+                }
+                if (fast_flag) {
+                    u32 is_tex = (d->tex != 0xFFFF || d->tex_rt) ? 1u : 0u;
+                    u32 is_fst = ((d->frag_flags >> 2) & 1u) ? 1u : 0u;
+                    u32 wrap_any = (is_tex && (((d->wrap & 3u) != 0u)
+                                 || (((d->wrap >> 2) & 3u) != 0u))) ? 1u : 0u;
+                    u32 is_fge = ((d->frag_flags >> 16) & 1u) ? 1u : 0u;
+                    spec_bits |= ((is_tex | (is_fst << 1) | (wrap_any << 2)
+                                 | (is_fge << 3)) << 4);
+                }
+            }
             cur_fast_flag = fast_flag;
             u64 pkey = ((u64)d->topology << 40) | ((u64)d->blend << 16) | dkey
                      | ((u64)(mesh_flag & 3u) << 48) | ((u64)(cull_flag & 1u) << 50)
                      | ((u64)(nd_flag & 1u) << 51)
                      | ((u64)(date_flag & 1u) << 52)
                      | ((u64)(fast_flag & 1u) << 53)
-                     | ((u64)(rp_mode & 3u) << 54);
+                     | ((u64)(rp_mode & 3u) << 54)
+                     | ((u64)(spec_bits & 0xFFu) << 56);
             if (pkey == last_pipe_key) {
                 pipe = last_pipe;
             } else {
                 pipe = get_pipeline_ex(d->topology, d->blend, dkey,
                                        mesh_flag, cull_flag, nd_flag, date_flag,
-                                       fast_flag, rp_mode);
+                                       fast_flag, rp_mode, spec_bits);
                 last_pipe_key = pkey;
                 last_pipe = pipe;
             }
@@ -6391,8 +6492,7 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
         pc.fogcol[1] = (float)((d->fogcol >> 8) & 0xFF) / 255.0f;
         pc.fogcol[2] = (float)((d->fogcol >> 16) & 0xFF) / 255.0f;
         pc.mesh_block = d->native == PS2_VK_NATIVE_MESH ? d->mblock : 0u;
-        pc.mesh_pad = (d->blend & 0x400u)
-                    ? (u32)af3_roaa_blend_mode(d->blend & 0x1FFu) : 0u;
+        pc.mesh_pad = 0u;
         if (!have_pc) {
             vkCmdPushConstants(cmd, gs_layout,
                                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,

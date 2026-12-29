@@ -462,6 +462,30 @@ add_custom_command(
   COMMENT "glslc gs.frag (-DNO_DUAL_SRC_BLEND -DAF3_ROAA_SUBPASS)")
 list(APPEND SPV_FILES "${SHADER_OUT}/gs_nodual_roaa_disc.frag.spv")
 add_custom_command(
+  OUTPUT "${SHADER_OUT}/gs_date_fast.frag.spv"
+  COMMAND "${GLSLC}" -O -DDATE_SUBPASS -DGS_FAST_LINEAR "${CMAKE_SOURCE_DIR}/runtime/shaders/gs.frag"
+          -o "${SHADER_OUT}/gs_date_fast.frag.spv"
+  DEPENDS "${CMAKE_SOURCE_DIR}/runtime/shaders/gs.frag"
+          "${CMAKE_SOURCE_DIR}/runtime/shaders/gs_push.glsl"
+  COMMENT "glslc gs.frag (-DDATE_SUBPASS -DGS_FAST_LINEAR)")
+list(APPEND SPV_FILES "${SHADER_OUT}/gs_date_fast.frag.spv")
+add_custom_command(
+  OUTPUT "${SHADER_OUT}/gs_nodual_date_fast.frag.spv"
+  COMMAND "${GLSLC}" -O -DNO_DUAL_SRC_BLEND -DDATE_SUBPASS -DGS_FAST_LINEAR "${CMAKE_SOURCE_DIR}/runtime/shaders/gs.frag"
+          -o "${SHADER_OUT}/gs_nodual_date_fast.frag.spv"
+  DEPENDS "${CMAKE_SOURCE_DIR}/runtime/shaders/gs.frag"
+          "${CMAKE_SOURCE_DIR}/runtime/shaders/gs_push.glsl"
+  COMMENT "glslc gs.frag (-DNO_DUAL_SRC_BLEND -DDATE_SUBPASS -DGS_FAST_LINEAR)")
+list(APPEND SPV_FILES "${SHADER_OUT}/gs_nodual_date_fast.frag.spv")
+add_custom_command(
+  OUTPUT "${SHADER_OUT}/gs_nodual_roaa_disc_fast.frag.spv"
+  COMMAND "${GLSLC}" -O -DNO_DUAL_SRC_BLEND -DAF3_ROAA_SUBPASS -DGS_FAST_LINEAR "${CMAKE_SOURCE_DIR}/runtime/shaders/gs.frag"
+          -o "${SHADER_OUT}/gs_nodual_roaa_disc_fast.frag.spv"
+  DEPENDS "${CMAKE_SOURCE_DIR}/runtime/shaders/gs.frag"
+          "${CMAKE_SOURCE_DIR}/runtime/shaders/gs_push.glsl"
+  COMMENT "glslc gs.frag (-DNO_DUAL_SRC_BLEND -DAF3_ROAA_SUBPASS -DGS_FAST_LINEAR)")
+list(APPEND SPV_FILES "${SHADER_OUT}/gs_nodual_roaa_disc_fast.frag.spv")
+add_custom_command(
   OUTPUT "${SHADER_OUT}/mesh_noclip.vert.spv"
   COMMAND "${GLSLC}" -O -DNO_CLIP_DISTANCE "${CMAKE_SOURCE_DIR}/runtime/shaders/mesh.vert"
           -o "${SHADER_OUT}/mesh_noclip.vert.spv"

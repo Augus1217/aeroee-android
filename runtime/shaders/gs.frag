@@ -25,6 +25,15 @@ layout(input_attachment_index = 0, set = 1, binding = 0) uniform subpassInput ds
 
 #include "gs_push.glsl"
 
+#ifdef AF3_ROAA_SUBPASS
+layout(constant_id = 0) const uint SPEC_RBM = 0u;
+layout(constant_id = 1) const uint SPEC_DATE = 1u;
+layout(constant_id = 2) const uint SPEC_AF3_ATST = 9u;
+#endif
+#ifdef GS_FAST_LINEAR
+layout(constant_id = 3) const uint SPEC_FAST_MODE = 0u;
+#endif
+
 bool gs_alpha_pass(uint atst, float ca, float aref) {
     if      (atst == 0u) return false;
     else if (atst == 1u) return true;
@@ -113,37 +122,7 @@ void main() {
     bool fba   = ((f >> 21) & 1u) != 0u;
     vec4 c = v_color;
 
-#ifdef GS_FAST_LINEAR
-    if (pc.flags.y != 0u) {
-        vec2 tc = fst ? v_stq.xy : (v_stq.xy / max(v_stq.z, 1e-9)) * pc.tex_size;
-        if ((f & (1u << 25)) != 0u) tc -= 0.5;
-        uint wms = pc.flags.z & 3u, wmt = (pc.flags.z >> 2) & 3u;
-        if (wms == 1u) tc.x = clamp(tc.x, 0.0, max(pc.tex_size.x - 1.0, 0.0));
-        else if (wms == 2u) tc.x = clamp(tc.x, float(pc.clamp_uv.x), max(float(pc.clamp_uv.y), float(pc.clamp_uv.x)));
-        if (wmt == 1u) tc.y = clamp(tc.y, 0.0, max(pc.tex_size.y - 1.0, 0.0));
-        else if (wmt == 2u) tc.y = clamp(tc.y, float(pc.clamp_uv.z), max(float(pc.clamp_uv.w), float(pc.clamp_uv.z)));
-        vec4 t = texture(tex, (tc + 0.5) / pc.img_size);
-        float af = c.a;
-        vec3 rgb;
-        float a;
-        if (tfx == 1u) {
-            rgb = t.rgb;
-            a   = tcc ? t.a : af;
-        } else if (tfx == 0u) {
-            rgb = t.rgb * c.rgb;
-            a   = tcc ? t.a * af : af;
-        } else if (tfx == 2u) {
-            rgb = t.rgb * c.rgb + af * (128.0 / 255.0);
-            a   = tcc ? t.a + af : af;
-        } else {
-            rgb = t.rgb * c.rgb + af * (128.0 / 255.0);
-            a   = tcc ? t.a : af;
-        }
-        c = vec4(rgb, a);
-    } else {
-        c.rgb *= 128.0 / 255.0;
-    }
-#else
+#ifndef GS_FAST_LINEAR
     bool point = ((f >> 19) & 1u) != 0u;
     vec2 uv_q = (pc.flags.y != 0u && !fst)
               ? (v_stq.xy / max(v_stq.z, 1e-9)) * pc.tex_size : v_stq.xy;
@@ -168,18 +147,60 @@ void main() {
         return;
     }
     bool point_rows = point && ((f >> 29) & 1u) != 0u;
+#endif
+
 #ifdef DATE_SUBPASS
     bool datm = ((f >> 23) & 1u) != 0u;
     float ad = subpassLoad(dsttex).a;
     if ((ad >= 1.0) != datm) discard;
 #endif
 #if defined(AF3_ROAA_SUBPASS) && !defined(NO_DISCARD)
-    vec4 roaa_dst = subpassLoad(dsttex);
-    if ((f & (1u << 22)) != 0u) {
-        bool datm = ((f >> 23) & 1u) != 0u;
-        if ((roaa_dst.a >= 1.0) != datm) discard;
+    vec4 roaa_dst = vec4(0.0);
+    if (SPEC_DATE != 0u) {
+        roaa_dst = subpassLoad(dsttex);
+        if ((f & (1u << 22)) != 0u) {
+            bool datm = ((f >> 23) & 1u) != 0u;
+            if ((roaa_dst.a >= 1.0) != datm) discard;
+        }
     }
 #endif
+
+#ifdef GS_FAST_LINEAR
+    bool is_tex  = ((SPEC_FAST_MODE & 1u) != 0u) ? ((SPEC_FAST_MODE & 2u) != 0u) : (pc.flags.y != 0u);
+    bool is_fst  = ((SPEC_FAST_MODE & 1u) != 0u) ? ((SPEC_FAST_MODE & 4u) != 0u) : fst;
+    bool do_wrap = ((SPEC_FAST_MODE & 1u) != 0u) ? ((SPEC_FAST_MODE & 8u) != 0u) : true;
+    if (is_tex) {
+        vec2 tc = is_fst ? v_stq.xy : (v_stq.xy / max(v_stq.z, 1e-9)) * pc.tex_size;
+        if ((f & (1u << 25)) != 0u) tc -= 0.5;
+        if (do_wrap) {
+            uint wms = pc.flags.z & 3u, wmt = (pc.flags.z >> 2) & 3u;
+            if (wms == 1u) tc.x = clamp(tc.x, 0.0, max(pc.tex_size.x - 1.0, 0.0));
+            else if (wms == 2u) tc.x = clamp(tc.x, float(pc.clamp_uv.x), max(float(pc.clamp_uv.y), float(pc.clamp_uv.x)));
+            if (wmt == 1u) tc.y = clamp(tc.y, 0.0, max(pc.tex_size.y - 1.0, 0.0));
+            else if (wmt == 2u) tc.y = clamp(tc.y, float(pc.clamp_uv.z), max(float(pc.clamp_uv.w), float(pc.clamp_uv.z)));
+        }
+        vec4 t = texture(tex, (tc + 0.5) / pc.img_size);
+        float af = c.a;
+        vec3 rgb;
+        float a;
+        if (tfx == 1u) {
+            rgb = t.rgb;
+            a   = tcc ? t.a : af;
+        } else if (tfx == 0u) {
+            rgb = t.rgb * c.rgb;
+            a   = tcc ? t.a * af : af;
+        } else if (tfx == 2u) {
+            rgb = t.rgb * c.rgb + af * (128.0 / 255.0);
+            a   = tcc ? t.a + af : af;
+        } else {
+            rgb = t.rgb * c.rgb + af * (128.0 / 255.0);
+            a   = tcc ? t.a : af;
+        }
+        c = vec4(rgb, a);
+    } else {
+        c.rgb *= 128.0 / 255.0;
+    }
+#else
 
     if (pc.flags.y != 0u) {
         vec2 tc = uv_q;
@@ -260,7 +281,12 @@ void main() {
     }
 #endif
 
-    if (fge) c.rgb = mix(pc.fogcol.rgb, c.rgb, clamp(v_fog, 0.0, 1.0));
+#ifdef GS_FAST_LINEAR
+    bool do_fge = ((SPEC_FAST_MODE & 1u) != 0u) ? ((SPEC_FAST_MODE & 16u) != 0u) : fge;
+#else
+    bool do_fge = fge;
+#endif
+    if (do_fge) c.rgb = mix(pc.fogcol.rgb, c.rgb, clamp(v_fog, 0.0, 1.0));
 
 #ifndef NO_DISCARD
     if (ate) {
@@ -271,28 +297,34 @@ void main() {
 
 #ifdef AF3_ROAA_SUBPASS
 #ifndef NO_DISCARD
-    vec4 dst = roaa_dst;
+    vec4 dst = (SPEC_DATE != 0u) ? roaa_dst : subpassLoad(dsttex);
 #else
     vec4 dst = subpassLoad(dsttex);
 #endif
-    bool af3_keep_dst_a = ((f >> 30) & 1u) != 0u;
     float src_a_out = clamp(fba ? max(c.a, 1.0) : c.a, 0.0, 1.0);
-    float out_a = (af3_keep_dst_a && !gs_alpha_pass(atst, c.a, aref)) ? dst.a : src_a_out;
-    uint rbm = pc.mesh_pad;
-    if (rbm == 0u) {
+    float out_a;
+    if (SPEC_AF3_ATST == 8u) {
+        out_a = src_a_out;
+    } else if (SPEC_AF3_ATST < 8u) {
+        out_a = !gs_alpha_pass(SPEC_AF3_ATST, c.a, aref) ? dst.a : src_a_out;
+    } else {
+        bool af3_keep_dst_a = ((f >> 30) & 1u) != 0u;
+        out_a = (af3_keep_dst_a && !gs_alpha_pass(atst, c.a, aref)) ? dst.a : src_a_out;
+    }
+    if (SPEC_RBM == 0u) {
         out_color = vec4(clamp(c.rgb, 0.0, 2.0), out_a);
     } else {
         vec3 cs = clamp(c.rgb, 0.0, 1.0);
         float as = clamp(c.a, 0.0, 1.0);
         vec3 rgb;
-        if      (rbm == 1u) rgb = cs * as + dst.rgb * (1.0 - as);
-        else if (rbm == 2u) rgb = cs * as + dst.rgb;
-        else if (rbm == 3u) rgb = cs * as;
-        else if (rbm == 4u) rgb = dst.rgb - cs * as;
-        else if (rbm == 5u) rgb = cs * (1.0 - as) + dst.rgb * as;
-        else if (rbm == 6u) rgb = (cs - dst.rgb) * as;
-        else if (rbm == 7u) rgb = cs + dst.rgb * as;
-        else                rgb = dst.rgb * (1.0 - as);
+        if      (SPEC_RBM == 1u) rgb = cs * as + dst.rgb * (1.0 - as);
+        else if (SPEC_RBM == 2u) rgb = cs * as + dst.rgb;
+        else if (SPEC_RBM == 3u) rgb = cs * as;
+        else if (SPEC_RBM == 4u) rgb = dst.rgb - cs * as;
+        else if (SPEC_RBM == 5u) rgb = cs * (1.0 - as) + dst.rgb * as;
+        else if (SPEC_RBM == 6u) rgb = (cs - dst.rgb) * as;
+        else if (SPEC_RBM == 7u) rgb = cs + dst.rgb * as;
+        else                     rgb = dst.rgb * (1.0 - as);
         out_color = vec4(clamp(rgb, 0.0, 1.0), out_a);
     }
 #elif !defined(NO_DUAL_SRC_BLEND)
