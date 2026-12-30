@@ -7,6 +7,7 @@ layout(push_constant) uniform PC {
     vec4 bound;
     vec4 opts;
     vec4 grade;
+    vec4 xform;
 } pc;
 
 vec2 texel;

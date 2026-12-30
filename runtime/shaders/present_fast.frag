@@ -7,6 +7,7 @@ layout(push_constant) uniform PC {
     vec4 bound;
     vec4 opts;
     vec4 grade;
+    vec4 xform;
 } pc;
 void main() {
     out_color = vec4(texture(src, v_uv * pc.map.xy + pc.map.zw).rgb, 1.0);

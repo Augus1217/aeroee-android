@@ -1338,6 +1338,12 @@ int ps2_ui_event(const SDL_Event *e) {
     return 0;
 }
 
+static int g_ui_pre_rot = 0;
+
+void ps2_ui_set_pre_rot(int rot) {
+    g_ui_pre_rot = rot;
+}
+
 void ps2_ui_draw(VkCommandBuffer cmd) {
     if (!g_init) return;
     ps2_ui_viewport vp;
@@ -1412,7 +1418,39 @@ void ps2_ui_draw(VkCommandBuffer cmd) {
     ps2_ui_mobile_draw_simulated_frame(&vp);
 #endif
     ImGui::Render();
-    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
+    ImDrawData *dd = ImGui::GetDrawData();
+    if (dd && g_ui_pre_rot != 0) {
+        const float W = dd->DisplaySize.x;
+        const float H = dd->DisplaySize.y;
+        const int rot = g_ui_pre_rot;
+        for (int n = 0; n < dd->CmdListsCount; n++) {
+            ImDrawList *dl = dd->CmdLists[n];
+            ImDrawVert *vtx = dl->VtxBuffer.Data;
+            int nv = dl->VtxBuffer.Size;
+            for (int i = 0; i < nv; i++) {
+                float x = vtx[i].pos.x, y = vtx[i].pos.y;
+                if (rot == 1)      { vtx[i].pos.x = H - y; vtx[i].pos.y = x; }
+                else if (rot == 2) { vtx[i].pos.x = W - x; vtx[i].pos.y = H - y; }
+                else if (rot == 3) { vtx[i].pos.x = y;     vtx[i].pos.y = W - x; }
+            }
+            ImDrawCmd *cmds = dl->CmdBuffer.Data;
+            int nc = dl->CmdBuffer.Size;
+            for (int i = 0; i < nc; i++) {
+                ImVec4 r = cmds[i].ClipRect;
+                if (rot == 1)
+                    cmds[i].ClipRect = ImVec4(H - r.w, r.x, H - r.y, r.z);
+                else if (rot == 2)
+                    cmds[i].ClipRect = ImVec4(W - r.z, H - r.w, W - r.x, H - r.y);
+                else if (rot == 3)
+                    cmds[i].ClipRect = ImVec4(r.y, W - r.z, r.w, W - r.x);
+            }
+        }
+        if (rot == 1 || rot == 3) {
+            dd->DisplaySize = ImVec2(H, W);
+            dd->FramebufferScale = ImVec2(dd->FramebufferScale.y, dd->FramebufferScale.x);
+        }
+    }
+    ImGui_ImplVulkan_RenderDrawData(dd, cmd);
 }
 
 void ps2_ui_swapchain_changed(uint32_t image_count) {

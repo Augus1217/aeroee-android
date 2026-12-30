@@ -555,6 +555,9 @@ static VkSwapchainKHR swapchain;
 static VkFormat swap_format;
 static VkColorSpaceKHR swap_colorspace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 static VkExtent2D swap_extent;
+static u32 swap_logical_w, swap_logical_h;
+static int swap_pre_rot;
+static VkSurfaceTransformFlagBitsKHR swap_pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
 static int swap_identity_fallback;
 static volatile int surface_recreate;
 static VkImage swap_images[8];
@@ -562,6 +565,7 @@ static VkImageView swap_views[8];
 static VkFramebuffer swap_fbs[8];
 static VkSemaphore swap_rendered[8];
 static VkRenderPass present_rp;
+static VkRenderPass present_rp_dontcare;
 static int swap_dump_mode;
 static u32 swap_count;
 #ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
@@ -1028,8 +1032,8 @@ void ps2_vk_perf_snapshot(ps2_vk_perf_t *out) {
     out->tex_count = __atomic_load_n(&ntextures, __ATOMIC_ACQUIRE);
     out->tex_bytes = __atomic_load_n(&tex_bytes, __ATOMIC_RELAXED);
     out->npipes = npipes;
-    out->swap_w = swap_extent.width;
-    out->swap_h = swap_extent.height;
+    out->swap_w = swap_logical_w ? swap_logical_w : swap_extent.width;
+    out->swap_h = swap_logical_h ? swap_logical_h : swap_extent.height;
     out->rt_scale = (int)rt_scale;
     out->dual_src_blend_ok = dual_src_blend_ok;
     out->clip_distance_ok = clip_distance_ok;
@@ -1053,7 +1057,7 @@ typedef struct {
 
 _Static_assert(sizeof(gs_push) == 96, "gs_push must stay 96 bytes to match gs_push.glsl");
 
-typedef struct { float map[4]; float bound[4]; float opts[4]; float grade[4]; } present_push;
+typedef struct { float map[4]; float bound[4]; float opts[4]; float grade[4]; float xform[4]; } present_push;
 
 #define VKCHK(x) do { VkResult _r = (x); if (_r != VK_SUCCESS) { \
     ps2_log("vk: %s failed (%d) at %s:%d", #x, (int)_r, __FILE__, __LINE__); \
@@ -2030,14 +2034,36 @@ static int create_swapchain(void) {
     VKCHK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surface, &caps));
     SDL_GetWindowSizeInPixels(window, &w, &h);
     pre_transform = caps.currentTransform;
+    swap_pre_rot = 0;
     swap_identity_fallback = 0;
 #ifdef __ANDROID__
-    if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) {
-        pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-        if (caps.currentTransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
-            swap_identity_fallback = 1;
+    {
+        static int env_pre = -1;
+        int use_pre_rot = 0;
+        if (env_pre < 0) {
+            const char *e = getenv("PS2_VK_PRETRANSFORM");
+            env_pre = (e && *e == '0') ? 0 : 1;
+        }
+        if (env_pre && (caps.supportedTransforms & caps.currentTransform)) {
+            if (caps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR)
+                { swap_pre_rot = 1; use_pre_rot = 1; }
+            else if (caps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR)
+                { swap_pre_rot = 2; use_pre_rot = 1; }
+            else if (caps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR)
+                { swap_pre_rot = 3; use_pre_rot = 1; }
+            else if (caps.currentTransform == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+                { swap_pre_rot = 0; use_pre_rot = 1; }
+        }
+        if (use_pre_rot) {
+            pre_transform = caps.currentTransform;
+        } else if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) {
+            pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+            if (caps.currentTransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+                swap_identity_fallback = 1;
+        }
     }
 #endif
+    swap_pre_transform = pre_transform;
     swap_extent = caps.currentExtent;
     if (swap_extent.width == 0xFFFFFFFFu || (swap_identity_fallback && w > 0 && h > 0)) {
         swap_extent.width = (u32)w;
@@ -2048,6 +2074,24 @@ static int create_swapchain(void) {
         if (swap_extent.height > caps.maxImageExtent.height) swap_extent.height = caps.maxImageExtent.height;
     }
     if (swap_extent.width == 0 || swap_extent.height == 0) return 1;
+    if (swap_pre_rot == 1 || swap_pre_rot == 3) {
+        /* Android reports caps.currentExtent and SDL window size in rotated
+         * (logical landscape) space; when passing preTransform=ROTATE_90/270,
+         * VkSwapchainCreateInfoKHR.imageExtent MUST be unrotated (portrait). */
+        if (swap_extent.width > swap_extent.height) {
+            swap_logical_w = swap_extent.width;
+            swap_logical_h = swap_extent.height;
+            swap_extent.width = swap_logical_h;
+            swap_extent.height = swap_logical_w;
+        } else {
+            swap_logical_w = swap_extent.height;
+            swap_logical_h = swap_extent.width;
+        }
+    } else {
+        swap_logical_w = swap_extent.width;
+        swap_logical_h = swap_extent.height;
+    }
+    ps2_ui_set_pre_rot(swap_pre_rot);
 
     {
         VkResult r = vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &nf, fmts);
@@ -2198,11 +2242,15 @@ static int create_swapchain(void) {
         rpi.dependencyCount = 1;
         rpi.pDependencies = &dep;
         VKCHK(vkCreateRenderPass(dev, &rpi, NULL, &present_rp));
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        if (vkCreateRenderPass(dev, &rpi, NULL, &present_rp_dontcare) != VK_SUCCESS)
+            present_rp_dontcare = VK_NULL_HANDLE;
     }
-    ps2_aspect_set_display_size(swap_extent.width, swap_extent.height);
-    ps2_log("vk: swapchain %ux%u preTransform=0x%x (surface current=0x%x) format=%d usage=0x%x alpha=0x%x images=%u",
+    ps2_aspect_set_display_size(swap_logical_w, swap_logical_h);
+    ps2_log("vk: swapchain %ux%u (logical %ux%u) preTransform=0x%x (surface current=0x%x, pre_rot=%d) format=%d usage=0x%x alpha=0x%x images=%u",
             swap_extent.width, swap_extent.height,
-            (unsigned)pre_transform, (unsigned)caps.currentTransform,
+            swap_logical_w, swap_logical_h,
+            (unsigned)pre_transform, (unsigned)caps.currentTransform, swap_pre_rot,
             (int)swap_format, (unsigned)ci.imageUsage,
             (unsigned)ci.compositeAlpha, swap_count);
     ps2_ui_swapchain_changed(swap_count);
@@ -3004,7 +3052,7 @@ static int vk_init(void) {
     plc.setLayoutCount = 1;
     plc.pSetLayouts = &deslayout;
     pcr.size = sizeof(present_push);
-    pcr.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    pcr.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     VKCHK(vkCreatePipelineLayout(dev, &plc, NULL, &present_layout));
 
     memset(&sci, 0, sizeof(sci));
@@ -3242,7 +3290,7 @@ static int vk_init(void) {
 
     {
         u32 s;
-        auto_scale_target = (swap_extent.height + 447u) / 448u;
+        auto_scale_target = ((swap_logical_h ? swap_logical_h : swap_extent.height) + 447u) / 448u;
         s = choose_scale(rt_w, rt_h);
         if (create_targets(rt_w, rt_h, s) != 0
             && (s == 1u || create_targets(rt_w, rt_h, 1u) != 0))
@@ -4379,6 +4427,13 @@ static void colclip_resolve(VkCommandBuffer cmd, vk_target *t, vk_target *zt) {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, colclip_pipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                             present_layout, 0, 1, &t->fset, 0, NULL);
+    {
+        present_push zp;
+        memset(&zp, 0, sizeof(zp));
+        vkCmdPushConstants(cmd, present_layout,
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(zp), &zp);
+    }
     vkCmdDraw(cmd, 3, 1, 0, 0);
     t->snap_valid = 0;
     t->snap_alpha_valid = 0;
@@ -5081,7 +5136,7 @@ static void ov_prepare(void) {
     ov_show = 0;
     if (!ov_enabled() || !ov_seen || !present_h) return;
     k = env_k > 0 ? (u32)env_k
-                  : (swap_extent.height + present_h - 1u) / present_h;
+                  : ((swap_logical_h ? swap_logical_h : swap_extent.height) + present_h - 1u) / present_h;
 #ifdef __ANDROID__
     if (env_k <= 0) {
         u32 cap_k = rt_scale > 2u ? rt_scale : 2u;
@@ -5093,13 +5148,17 @@ static void ov_prepare(void) {
     if (k > lim) k = lim;
     if (k > RT_SCALE_MAX) k = RT_SCALE_MAX;
     if (k < 1u) k = 1u;
-    ps2_aspect_set_display_size(swap_extent.width, swap_extent.height);
+    ps2_aspect_set_display_size(swap_logical_w ? swap_logical_w : swap_extent.width,
+                                swap_logical_h ? swap_logical_h : swap_extent.height);
     float kh = (rep_aspect.mode != PS2_SCENE_ASPECT_4_3 && rep_aspect.k_horiz > 1.001f)
              ? rep_aspect.k_horiz : 1.0f;
     u32 want_w = (u32)floorf((float)(rt_w * k) * kh + 0.5f);
     u32 want_h = rt_h * k;
     if (want_w < rt_w * k) want_w = rt_w * k;
-    if (swap_extent.width >= rt_w * k && want_w > swap_extent.width) want_w = swap_extent.width;
+    {
+        u32 lw = swap_logical_w ? swap_logical_w : swap_extent.width;
+        if (lw >= rt_w * k && want_w > lw) want_w = lw;
+    }
     if (want_w > max_image_dim) want_w = max_image_dim;
     if (want_h > max_image_dim) want_h = max_image_dim;
     if (!ov_comp.created || ov_k != k || ov_cw != rt_w || ov_ch != rt_h
@@ -6680,7 +6739,8 @@ static void present_frame(VkCommandBuffer cmd, u32 image_index) {
     VkViewport vp;
     VkRect2D sc;
     present_push pp;
-    float sw = (float)swap_extent.width, sh = (float)swap_extent.height;
+    float sw = (float)(swap_logical_w ? swap_logical_w : swap_extent.width);
+    float sh = (float)(swap_logical_h ? swap_logical_h : swap_extent.height);
     float aspect_dst = sw / (sh > 0.0f ? sh : 1.0f);
     float aspect_src = aspect_dst;
     {   static float override_a = -1.0f;
@@ -6740,24 +6800,29 @@ static void present_frame(VkCommandBuffer cmd, u32 image_index) {
     clear.color.float32[3] = 1.0f;
     memset(&rbi, 0, sizeof(rbi));
     rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-    rbi.renderPass = present_rp;
+    rbi.renderPass = (!letterboxed && !present_blank && present_rp_dontcare)
+                   ? present_rp_dontcare : present_rp;
     rbi.framebuffer = swap_fbs[image_index];
     rbi.renderArea.extent = swap_extent;
     rbi.clearValueCount = 1;
     rbi.pClearValues = &clear;
     vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
 
-    vp.x = 0.0f; vp.y = 0.0f; vp.width = sw; vp.height = sh;
+    vp.x = 0.0f; vp.y = 0.0f;
+    vp.width = (float)swap_extent.width; vp.height = (float)swap_extent.height;
     vp.minDepth = 0.0f; vp.maxDepth = 1.0f;
     vkCmdSetViewport(cmd, 0, 1, &vp);
     {
+        s32 lwi = (s32)(swap_logical_w ? swap_logical_w : swap_extent.width);
+        s32 lhi = (s32)(swap_logical_h ? swap_logical_h : swap_extent.height);
         float ox = (1.0f - scale_x) * 0.5f, oy = (1.0f - scale_y) * 0.5f;
         s32 ix = (s32)(ox * sw + 0.5f), iy = (s32)(oy * sh + 0.5f);
         s32 iw = (s32)(scale_x * sw + 0.5f), ih = (s32)(scale_y * sh + 0.5f);
+        s32 sx = ix, sy = iy, sdw = iw, sdh = ih;
         if (ix < 0) ix = 0;
         if (iy < 0) iy = 0;
-        if (iw > (s32)swap_extent.width - ix) iw = (s32)swap_extent.width - ix;
-        if (ih > (s32)swap_extent.height - iy) ih = (s32)swap_extent.height - iy;
+        if (iw > lwi - ix) iw = lwi - ix;
+        if (ih > lhi - iy) ih = lhi - iy;
         pthread_mutex_lock(&g_present_rect_lock);
         g_present_rect.host_x = (float)ix;
         g_present_rect.host_y = (float)iy;
@@ -6771,9 +6836,17 @@ static void present_frame(VkCommandBuffer cmd, u32 image_index) {
         g_present_rect.guest_h = (float)present_h;
         g_present_rect_valid = (iw > 0 && ih > 0 && present_w > 0 && present_h > 0 && sw > 0.0f && sh > 0.0f);
         pthread_mutex_unlock(&g_present_rect_lock);
-        sc.offset.x = ix; sc.offset.y = iy;
-        sc.extent.width = iw > 0 ? (u32)iw : 0u;
-        sc.extent.height = ih > 0 ? (u32)ih : 0u;
+        if (swap_pre_rot == 1)      { sx = lhi - (iy + ih); sy = ix;              sdw = ih; sdh = iw; }
+        else if (swap_pre_rot == 2) { sx = lwi - (ix + iw); sy = lhi - (iy + ih); sdw = iw; sdh = ih; }
+        else if (swap_pre_rot == 3) { sx = iy;              sy = lwi - (ix + iw); sdw = ih; sdh = iw; }
+        else                        { sx = ix;              sy = iy;              sdw = iw; sdh = ih; }
+        if (sx < 0) { sdw += sx; sx = 0; }
+        if (sy < 0) { sdh += sy; sy = 0; }
+        if (sx + sdw > (s32)swap_extent.width)  sdw = (s32)swap_extent.width - sx;
+        if (sy + sdh > (s32)swap_extent.height) sdh = (s32)swap_extent.height - sy;
+        sc.offset.x = sx; sc.offset.y = sy;
+        sc.extent.width = sdw > 0 ? (u32)sdw : 0u;
+        sc.extent.height = sdh > 0 ? (u32)sdh : 0u;
         vkCmdSetScissor(cmd, 0, 1, &sc);
 
         memset(&pp, 0, sizeof(pp));
@@ -6796,6 +6869,7 @@ static void present_frame(VkCommandBuffer cmd, u32 image_index) {
                        || ps2_cfg.brightness != 0.0f || ps2_cfg.contrast != 1.0f
                        || ps2_cfg.gamma != 1.0f || ps2_cfg.saturation != 1.0f)
                     ? 1.0f : 0.0f;
+        pp.xform[0] = (float)swap_pre_rot;
     }
 
     {
@@ -6803,7 +6877,7 @@ static void present_frame(VkCommandBuffer cmd, u32 image_index) {
         static int logged_n;
         u64 key = ((u64)present_w << 40) | ((u64)present_h << 24)
                 | ((u64)(rep_aspect.mode & 3u) << 18)
-                | swap_extent.width
+                | (swap_logical_w ? swap_logical_w : swap_extent.width)
                 | ((u64)rt_scale << 56);
         if (key != last_key && logged_n < 16) {
             last_key = key;
@@ -6824,16 +6898,19 @@ static void present_frame(VkCommandBuffer cmd, u32 image_index) {
         }
     }
     if (!present_blank) {
+        u32 lw_ok = (u32)(scale_x * sw + 0.5f);
+        u32 lh_ok = (u32)(scale_y * sh + 0.5f);
         int use_fast = (present_fast_pipe != VK_NULL_HANDLE
                         && pp.grade[3] < 0.5f
                         && ps2_cfg.scale_filter == PS2_SCALE_BILINEAR
-                        && sc.extent.width >= present_w * rt_scale
-                        && sc.extent.height >= present_h * rt_scale);
+                        && lw_ok >= present_w * rt_scale
+                        && lh_ok >= present_h * rt_scale);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                           use_fast ? present_fast_pipe : present_pipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 present_layout, 0, 1, &shown->set, 0, NULL);
-        vkCmdPushConstants(cmd, present_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
+        vkCmdPushConstants(cmd, present_layout,
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(pp), &pp);
         vkCmdDraw(cmd, 3, 1, 0, 0);
     }
@@ -7479,11 +7556,17 @@ static void draw_and_present(void) {
     else if (r == VK_SUBOPTIMAL_KHR) {
 #ifdef __ANDROID__
         VkSurfaceCapabilitiesKHR pcaps;
-        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surface, &pcaps) == VK_SUCCESS
-            && pcaps.currentExtent.width != 0xFFFFFFFFu
-            && (pcaps.currentExtent.width != swap_extent.width
-                || pcaps.currentExtent.height != swap_extent.height)) {
-            swap_dirty = 1;
+        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surface, &pcaps) == VK_SUCCESS) {
+            u32 ew = pcaps.currentExtent.width, eh = pcaps.currentExtent.height;
+            int rot_swap = (pcaps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR
+                         || pcaps.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR);
+            if (pcaps.currentTransform != swap_pre_transform) {
+                swap_dirty = 1;
+            } else if (ew != 0xFFFFFFFFu) {
+                if (rot_swap && ew > eh) { u32 tmp = ew; ew = eh; eh = tmp; }
+                if (ew != swap_extent.width || eh != swap_extent.height)
+                    swap_dirty = 1;
+            }
         }
 #else
         if (!swap_identity_fallback) swap_dirty = 1;

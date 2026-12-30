@@ -51,6 +51,7 @@ void ps2_ui_set_mode(ps2_ui_mode mode);
 int  ps2_ui_needs_redraw(void);
 int  ps2_ui_blocks_game_input(void);
 void ps2_ui_draw(VkCommandBuffer cmd);
+void ps2_ui_set_pre_rot(int rot);
 void ps2_ui_swapchain_changed(uint32_t image_count);
 
 typedef struct {
