@@ -64,6 +64,10 @@ static _Atomic int   g_cam_hook_on = 1;
 static _Atomic int   g_sprite_fix_on = 1;
 static _Atomic u64   g_cam_calls = 0u;
 static _Atomic u64   g_cam_scaled = 0u;
+static _Atomic u64   g_cloud_calls = 0u;
+static _Atomic u64   g_cloud_scaled = 0u;
+static _Atomic u64   g_fx_calls = 0u;
+static _Atomic u64   g_fx_scaled = 0u;
 static _Atomic u32   g_last_ax_in_u = 0u;
 static _Atomic u32   g_last_cam_ra = 0u;
 static _Atomic int   g_guest_menus_locked = 0;
@@ -92,6 +96,44 @@ static const char *active_title_serial(void) {
 
 static float clamp_f(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static float aspect_rd_f32(u32 a) {
+    u32 u = ps2_r32(a);
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static void aspect_wr_f32(u32 a, float f) {
+    u32 u;
+    memcpy(&u, &f, 4);
+    ps2_w32(a, u);
+}
+
+static int compute_billboard_inv_scales(float *out_inv_x, float *out_inv_y, int *out_apply_fov) {
+    if (!atomic_load_explicit(&g_cam_hook_on, memory_order_relaxed)
+        || !atomic_load_explicit(&g_sprite_fix_on, memory_order_relaxed)) {
+        return 0;
+    }
+    ps2_aspect_state st;
+    ps2_aspect_ee_current(&st);
+    float fov_scale = ps2_aspect_u2f(atomic_load_explicit(&g_last_fov_scale_u, memory_order_relaxed));
+    if (!isfinite(fov_scale) || fov_scale < 0.70f || fov_scale > 1.60f)
+        fov_scale = 1.0f;
+
+    int apply_aspect = (st.mode != PS2_SCENE_ASPECT_4_3 && st.inv_k < 0.999f);
+    int apply_fov = (fabsf(fov_scale - 1.0f) > 0.0005f);
+    if (!apply_aspect && !apply_fov)
+        return 0;
+
+    if (out_inv_x)
+        *out_inv_x = (apply_aspect ? st.inv_k : 1.0f) * (apply_fov ? (1.0f / fov_scale) : 1.0f);
+    if (out_inv_y)
+        *out_inv_y = apply_fov ? (1.0f / fov_scale) : 1.0f;
+    if (out_apply_fov)
+        *out_apply_fov = apply_fov;
+    return 1;
 }
 
 static void fill_state(ps2_aspect_state *out, int mode, float k_horiz) {
@@ -648,6 +690,113 @@ void hook_aspect_flush(ps2_ctx *ctx) {
 #endif
 }
 
+void hook_aspect_cloud_field(ps2_ctx *ctx) {
+    float inv_x = 1.0f, inv_y = 1.0f;
+    int apply_fov = 0;
+    (void)ctx;
+    if (!ps2_spr) return;
+    atomic_fetch_add_explicit(&g_cloud_calls, 1u, memory_order_relaxed);
+    if (!compute_billboard_inv_scales(&inv_x, &inv_y, &apply_fov))
+        return;
+
+    float sx = 0.0f, sy = 0.0f;
+    memcpy(&sx, ps2_spr + 0xB0u, 4);
+    memcpy(&sy, ps2_spr + 0xB4u, 4);
+    float sx_in = sx, sy_in = sy;
+    if (isfinite(sx) && fabsf(sx) >= 1e-4f && fabsf(sx) <= 100000.0f) {
+        sx *= inv_x;
+        memcpy(ps2_spr + 0xB0u, &sx, 4);
+    }
+    if (apply_fov && isfinite(sy) && fabsf(sy) >= 1e-4f && fabsf(sy) <= 100000.0f) {
+        sy *= inv_y;
+        memcpy(ps2_spr + 0xB4u, &sy, 4);
+    }
+    atomic_fetch_add_explicit(&g_cloud_scaled, 1u, memory_order_relaxed);
+
+    static const char *s_logged_serial = NULL;
+    const char *ser = active_title_serial();
+    if (s_logged_serial != ser) {
+        s_logged_serial = ser;
+        ps2_log("aspect: cloud_field [%s] inv_x=%.4f inv_y=%.4f sx=%.2f->%.2f sy=%.2f->%.2f",
+                ser, (double)inv_x, (double)inv_y,
+                (double)sx_in, (double)sx, (double)sy_in, (double)sy);
+    }
+}
+
+void hook_aspect_fx_scale_20851(ps2_ctx *ctx) {
+    float inv_x = 1.0f, inv_y = 1.0f;
+    int apply_fov = 0;
+    if (!ps2_ram) return;
+    atomic_fetch_add_explicit(&g_fx_calls, 1u, memory_order_relaxed);
+    if (!compute_billboard_inv_scales(&inv_x, &inv_y, &apply_fov))
+        return;
+
+    /* At 0x00206860 (nop before div.s): s6 + 0x2C3F0 holds ax_pre, +4 holds ay_pre.
+     * $f1 holds ax_pre (divided at 0x00206898) and $f0 holds ay_pre (divided at 0x00206868). */
+    u32 base = ctx->r[22].uw[0] + 0x2C3F0u;
+    if (base < 0x00100000u || base + 8u >= PS2_RAM_SIZE)
+        return;
+
+    float ax = aspect_rd_f32(base);
+    float ay = aspect_rd_f32(base + 4u);
+    float ax_in = ax, ay_in = ay;
+    if (isfinite(ax) && fabsf(ax) >= 1e-4f && fabsf(ax) <= 100000.0f) {
+        ax *= inv_x;
+        aspect_wr_f32(base, ax);
+        ctx->f[1].f = ax;
+    }
+    if (apply_fov && isfinite(ay) && fabsf(ay) >= 1e-4f && fabsf(ay) <= 100000.0f) {
+        ay *= inv_y;
+        aspect_wr_f32(base + 4u, ay);
+        ctx->f[0].f = ay;
+    }
+    atomic_fetch_add_explicit(&g_fx_scaled, 1u, memory_order_relaxed);
+
+    static int s_logged = 0;
+    if (!s_logged) {
+        s_logged = 1;
+        ps2_log("aspect: fx_scale [SLUS-20851] base=0x%08X inv_x=%.4f inv_y=%.4f ax=%.4f->%.4f ay=%.4f->%.4f",
+                base, (double)inv_x, (double)inv_y,
+                (double)ax_in, (double)ax, (double)ay_in, (double)ay);
+    }
+}
+
+void hook_aspect_fx_scale_21346(ps2_ctx *ctx) {
+    float inv_x = 1.0f, inv_y = 1.0f;
+    int apply_fov = 0;
+    if (!ps2_ram) return;
+    atomic_fetch_add_explicit(&g_fx_calls, 1u, memory_order_relaxed);
+    if (!compute_billboard_inv_scales(&inv_x, &inv_y, &apply_fov))
+        return;
+
+    /* At 0x0017EE38 (before lwc1 $f0, 0x5ff0(s0) / lwc1 $f1, 0x5ff4(s0)):
+     * s0 + 0x5FF0 holds ax_pre, +4 holds ay_pre. Guest loads them immediately after. */
+    u32 base = ctx->r[16].uw[0] + 0x5FF0u;
+    if (base < 0x00100000u || base + 8u >= PS2_RAM_SIZE)
+        return;
+
+    float ax = aspect_rd_f32(base);
+    float ay = aspect_rd_f32(base + 4u);
+    float ax_in = ax, ay_in = ay;
+    if (isfinite(ax) && fabsf(ax) >= 1e-4f && fabsf(ax) <= 100000.0f) {
+        ax *= inv_x;
+        aspect_wr_f32(base, ax);
+    }
+    if (apply_fov && isfinite(ay) && fabsf(ay) >= 1e-4f && fabsf(ay) <= 100000.0f) {
+        ay *= inv_y;
+        aspect_wr_f32(base + 4u, ay);
+    }
+    atomic_fetch_add_explicit(&g_fx_scaled, 1u, memory_order_relaxed);
+
+    static int s_logged = 0;
+    if (!s_logged) {
+        s_logged = 1;
+        ps2_log("aspect: fx_scale [SLUS-21346] base=0x%08X inv_x=%.4f inv_y=%.4f ax=%.4f->%.4f ay=%.4f->%.4f",
+                base, (double)inv_x, (double)inv_y,
+                (double)ax_in, (double)ax, (double)ay_in, (double)ay);
+    }
+}
+
 void ps2_aspect_install_hooks(void) {
     if (g_cam_hook_installed || !ps2_ram) return;
 #ifdef PS2_CLEANROOM
@@ -700,6 +849,14 @@ void ps2_aspect_stats(u64 *cam_calls, u64 *cam_scaled, float *last_ax_in,
     if (last_cam_ra) *last_cam_ra = atomic_load_explicit(&g_last_cam_ra, memory_order_relaxed);
     if (last_scene_key)
         *last_scene_key = atomic_load_explicit(&g_cur_scene_key, memory_order_relaxed);
+}
+
+void ps2_aspect_billboard_stats(u64 *cloud_calls, u64 *cloud_scaled,
+                                u64 *fx_calls, u64 *fx_scaled) {
+    if (cloud_calls) *cloud_calls = atomic_load_explicit(&g_cloud_calls, memory_order_relaxed);
+    if (cloud_scaled) *cloud_scaled = atomic_load_explicit(&g_cloud_scaled, memory_order_relaxed);
+    if (fx_calls) *fx_calls = atomic_load_explicit(&g_fx_calls, memory_order_relaxed);
+    if (fx_scaled) *fx_scaled = atomic_load_explicit(&g_fx_scaled, memory_order_relaxed);
 }
 
 const char *ps2_aspect_mode_name(int mode) {

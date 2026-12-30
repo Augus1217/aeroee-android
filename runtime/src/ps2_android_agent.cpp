@@ -1732,11 +1732,13 @@ int ps2_agent_exec_command(const char *raw_cmd, char *out_json, int out_cap) {
             ps2_aspect_gs_current(&ast);
             u32 sw = 0, sh = 0, cam_ra = 0, skey = 0;
             u64 cam_calls = 0, cam_scaled = 0, guest_cleared = 0;
+            u64 cloud_calls = 0, cloud_scaled = 0, fx_calls = 0, fx_scaled = 0;
             u64 ee_frame_seq = 0, gs_mode_flips = 0;
             int guest_locked = 0, scene_tracked = 0, scene_is_stage = 0;
             float sa = 0.0f, last_ax = 0.0f;
             ps2_aspect_get_display_info(&sw, &sh, &sa);
             ps2_aspect_stats(&cam_calls, &cam_scaled, &last_ax, &cam_ra, &skey);
+            ps2_aspect_billboard_stats(&cloud_calls, &cloud_scaled, &fx_calls, &fx_scaled);
             ps2_aspect_guest_lock_stats(&guest_locked, &guest_cleared);
             ps2_aspect_debug_info(&scene_tracked, &scene_is_stage, &ee_frame_seq, &gs_mode_flips);
             std::snprintf(out_json, (size_t)out_cap,
@@ -1749,6 +1751,8 @@ int ps2_agent_exec_command(const char *raw_cmd, char *out_json, int out_cap) {
                 "\"cam_hook\":%s,\"sprite_fix\":%s,"
                 "\"guest_16_9_locked\":%s,\"guest_16_9_cleared\":%llu,"
                 "\"cam_calls\":%llu,\"cam_scaled\":%llu,"
+                "\"cloud_calls\":%llu,\"cloud_scaled\":%llu,"
+                "\"fx_calls\":%llu,\"fx_scaled\":%llu,"
                 "\"last_ax\":%.4f,\"last_cam_ra\":\"0x%08X\",\"scene_key\":\"%u.%u\"}",
                 ps2_cfg.aspect, ps2_aspect_mode_name(ast.mode),
                 scene_tracked ? "true" : "false", scene_is_stage ? "true" : "false",
@@ -1762,6 +1766,8 @@ int ps2_agent_exec_command(const char *raw_cmd, char *out_json, int out_cap) {
                 guest_locked ? "true" : "false",
                 (unsigned long long)guest_cleared,
                 (unsigned long long)cam_calls, (unsigned long long)cam_scaled,
+                (unsigned long long)cloud_calls, (unsigned long long)cloud_scaled,
+                (unsigned long long)fx_calls, (unsigned long long)fx_scaled,
                 (double)last_ax, cam_ra, (skey >> 8) & 0xFFu, skey & 0xFFu);
             return 1;
         }

@@ -52,10 +52,13 @@ void ps2_aspect_ee_current(ps2_aspect_state *out);
 void ps2_aspect_gs_set(int mode, float k_horiz);
 void ps2_aspect_gs_current(ps2_aspect_state *out);
 
-/* Clean-room ARM64 entry hooks (bound in ps2_cleanroom.c k_cleanroom_hooks). */
+/* Clean-room ARM64 entry hooks (bound in title profile hooks tables). */
 void hook_aspect_viewscreen(ps2_ctx *ctx);
 void hook_aspect_clipscreen(ps2_ctx *ctx);
 void hook_aspect_flush(ps2_ctx *ctx);
+void hook_aspect_cloud_field(ps2_ctx *ctx);
+void hook_aspect_fx_scale_20851(ps2_ctx *ctx);
+void hook_aspect_fx_scale_21346(ps2_ctx *ctx);
 
 /* Install EE camera hook (x86_64 ps2_hook fallback; no-op in PS2_CLEANROOM). */
 void ps2_aspect_install_hooks(void);
@@ -72,6 +75,8 @@ int  ps2_aspect_cam_hook_enabled(void);
 void ps2_aspect_set_cam_hook(int on);
 void ps2_aspect_stats(u64 *cam_calls, u64 *cam_scaled, float *last_ax_in,
                       u32 *last_cam_ra, u32 *last_scene_key);
+void ps2_aspect_billboard_stats(u64 *cloud_calls, u64 *cloud_scaled,
+                                u64 *fx_calls, u64 *fx_scaled);
 const char *ps2_aspect_mode_name(int mode);
 
 /* Custom Flight FOV & Dynamic Afterburner FOV Kick state. */

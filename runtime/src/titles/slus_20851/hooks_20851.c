@@ -251,6 +251,8 @@ const ps2_cleanroom_binding k_slus_20851_hooks[] = {
     { 0x00149298u, rn_tap_cr_group_30 },
     { 0x00160698u, hook_mission_render },
     { 0x001B0680u, rn_tap_cr_sun_ghost_enter },
+    { 0x001CFEE8u, hook_aspect_cloud_field },
+    { 0x00206860u, hook_aspect_fx_scale_20851 },
 #ifdef __ANDROID__
     { 0x00288D8Cu, hook_title_prompt_main },
     { 0x002B0390u, hook_title_prompt_arcade },
@@ -295,6 +297,8 @@ const ps2_symbol k_slus_20851_symbols[] = {
     { 0x00146568u, "hook_radar_map_cycle" },
 #endif
     { 0x00160698u, "hook_mission_render" },
+    { 0x001CFEE8u, "hook_aspect_cloud_field" },
+    { 0x00206860u, "hook_aspect_fx_scale_20851" },
 #ifdef __ANDROID__
     { 0x00288D8Cu, "hook_title_prompt_main" },
     { 0x002B0390u, "hook_title_prompt_arcade" },

@@ -1597,7 +1597,9 @@ const ps2_cleanroom_binding k_slus_21346_hooks[] = {
     { 0x00164B50u, rn_tap_cr_sun_flare_enter },
     { 0x00166288u, rn_tap_cr_sun_zsample_enter },
     { 0x001664B0u, rn_tap_cr_sun_chain_enter },
+    { 0x0016AA48u, hook_aspect_cloud_field },
     { 0x0016E678u, rn_tap_cr_sun_ghost_enter },
+    { 0x0017EE38u, hook_aspect_fx_scale_21346 },
     { 0x001D6EF8u, hook_mission_render },
 #ifdef __ANDROID__
     { 0x0023D1D8u, slus_21346_hook_cam_touch_flight },
@@ -1674,6 +1676,8 @@ const ps2_symbol k_slus_21346_symbols[] = {
     { 0x001497A4u, "hook_swg_text_id" },
     { 0x0014AA78u, "hook_swg_text_raw" },
 #endif
+    { 0x0016AA48u, "hook_aspect_cloud_field" },
+    { 0x0017EE38u, "hook_aspect_fx_scale_21346" },
     { 0x001D6EF8u, "hook_mission_render" },
 #ifdef __ANDROID__
     { 0x0023D1D8u, "hook_cam_touch_flight" },

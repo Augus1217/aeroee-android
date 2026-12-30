@@ -30,7 +30,7 @@ const ps2_title_profile_t *ps2_title_profile_slus_21346(void) {
         profile.save_prefix = "BASLUS-21346";
         profile.expected_elf_size = 3293064u;
         for (int i = 0; i < 32; i++) profile.expected_elf_sha256[i] = k_sha256[i];
-        profile.jit_version_salt = 14u;
+        profile.jit_version_salt = 15u;
         profile.dbc_version = 0x0310u;
         profile.nusndstr_seq_addr = 0x004233ECu;
         profile.default_text_hi = 0x00389720u;
