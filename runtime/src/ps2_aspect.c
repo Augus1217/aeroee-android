@@ -282,7 +282,7 @@ void ps2_aspect_enforce_guest_4_3(void) {
             if (!slus_21346_lock_logged) {
                 slus_21346_lock_logged = 1;
                 atomic_store_explicit(&g_guest_menus_locked, 1, memory_order_relaxed);
-                ps2_log("aspect: SLUS-21346 guest 16:9 lock active (002BFED8/003B3834/003FFBC4)");
+                ps2_log("aspect: SLUS-21346 guest 16:9 lock active (0014E370/0028AC5C/002BFED8/003B3834/003FFBC4 + CSWG UI lock)");
             }
             u32 opt = ps2_r32(0x003B3834u);
             if (opt != 0u) {

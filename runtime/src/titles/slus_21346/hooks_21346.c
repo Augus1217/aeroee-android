@@ -228,6 +228,24 @@ static void slus_21346_hook_mode_update(ps2_ctx *ctx) {
     }
 }
 
+static void slus_21346_hook_option_set_aspect(ps2_ctx *ctx) {
+    u32 argp = ctx->r[7].uw[0]; /* a3 -> ActionScript argument slot */
+    if (argp < 0x00100000u || argp + 4u >= PS2_RAM_SIZE) return;
+    u32 req = ps2_r32(argp);
+    if (req != 0u) {
+        ps2_w32(argp, 0u);
+        ps2_aspect_note_guest_16_9_cleared(0x0014E370u, req);
+    }
+}
+
+static void slus_21346_hook_save_aspect_apply(ps2_ctx *ctx) {
+    u32 req = ctx->r[16].uw[0]; /* s0 before sb s0, 36(v0) -> 0x003FFBC4 */
+    if (req != 0u) {
+        ctx->r[16].ud[0] = 0u;
+        ps2_aspect_note_guest_16_9_cleared(0x0028AC5Cu, req);
+    }
+}
+
 static void slus_21346_hook_set_aspect(ps2_ctx *ctx) {
     u32 req = ps2_arg(ctx, 1);
     if (req != 0u) {
@@ -771,6 +789,159 @@ static u32 swg_resolve_btn_visual_mc(u32 swg_data, u32 root_mov, u32 btn_mov, u3
     return cur;
 }
 
+static int swg_find_aspect_call_in_bc(u32 swg_data, u32 bc_addr, int *out_arg) {
+    if (bc_addr < 0x00100000u || bc_addr + 8u >= PS2_RAM_SIZE) return 0;
+    swg_bc_val_t stk[16];
+    int sp = 0;
+    u32 pc = bc_addr;
+    for (int step = 0; step < 128 && pc + 4u < PS2_RAM_SIZE; step++) {
+        u32 op = ps2_r32(pc);
+        pc += 4u;
+        if (op == 0u) break;
+        if (op == 0x2Eu) { /* ActionPush */
+            if (pc + 4u >= PS2_RAM_SIZE) break;
+            u32 nbytes = ps2_r32(pc);
+            pc += 4u;
+            if (nbytes > 256u) break;
+            u32 end = pc + (nbytes & ~3u);
+            if (end >= PS2_RAM_SIZE) break;
+            while (pc + 4u <= end) {
+                u32 t = ps2_r32(pc);
+                pc += 4u;
+                swg_bc_val_t v;
+                memset(&v, 0, sizeof(v));
+                if (t == 0u) {
+                    if (pc + 4u > end) break;
+                    u32 sidx = ps2_r32(pc);
+                    pc += 4u;
+                    if (swg_get_name(swg_data, 7u, sidx, v.path[0], sizeof(v.path[0]))) {
+                        v.kind = 1;
+                        v.nseg = 1;
+                    }
+                } else if (t == 1u) {
+                    if (pc + 4u > end) break;
+                    float fv = rd_f32_21346(pc);
+                    pc += 4u;
+                    if (isfinite(fv)) {
+                        v.kind = 2;
+                        v.ival = (int)fv;
+                    }
+                } else if (t == 4u) {
+                    if (pc + 4u > end) break;
+                    pc += 4u;
+                } else if (t == 5u) {
+                    if (pc + 4u > end) break;
+                    v.kind = 2;
+                    v.ival = (ps2_r32(pc) != 0u) ? 1 : 0;
+                    pc += 4u;
+                } else if (t == 6u) {
+                    if (pc + 8u > end) break;
+                    u64 bits = (u64)ps2_r32(pc) | ((u64)ps2_r32(pc + 4u) << 32);
+                    double dv = 0.0;
+                    memcpy(&dv, &bits, sizeof(dv));
+                    pc += 8u;
+                    if (isfinite(dv)) {
+                        v.kind = 2;
+                        v.ival = (int)dv;
+                    }
+                } else if (t == 7u) {
+                    if (pc + 4u > end) break;
+                    v.kind = 2;
+                    v.ival = (int)ps2_r32(pc);
+                    pc += 4u;
+                } else if (t == 2u || t == 3u) {
+                    /* null / undefined */
+                } else {
+                    break;
+                }
+                if (sp < 16) stk[sp++] = v;
+            }
+            pc = end;
+        } else if (op == 0x19u) { /* ActionGetVariable */
+            if (sp > 0 && stk[sp - 1].kind == 1) {
+                stk[sp - 1].kind = 3;
+                stk[sp - 1].nseg = 1;
+            }
+        } else if (op == 0x49u) { /* ActionGetMember */
+            if (sp >= 2) {
+                swg_bc_val_t m = stk[--sp];
+                swg_bc_val_t o = stk[--sp];
+                if (o.kind == 3 && m.kind == 1 && o.nseg < 8) {
+                    memcpy(o.path[o.nseg], m.path[0], 32);
+                    o.nseg++;
+                    stk[sp++] = o;
+                } else {
+                    swg_bc_val_t z;
+                    memset(&z, 0, sizeof(z));
+                    stk[sp++] = z;
+                }
+            }
+        } else if (op == 0x4Du) { /* ActionCallMethod */
+            if (sp >= 3) {
+                swg_bc_val_t meth = stk[--sp];
+                swg_bc_val_t obj  = stk[--sp];
+                swg_bc_val_t argc = stk[--sp];
+                (void)obj;
+                int narg = (argc.kind == 2 && argc.ival > 0) ? argc.ival : 0;
+                if (narg > sp) narg = sp;
+                if (meth.kind == 1 && strcmp(meth.path[0], "option_setAspect") == 0 && narg >= 1) {
+                    if (stk[sp - 1].kind == 2) {
+                        *out_arg = stk[sp - 1].ival;
+                        return 1;
+                    }
+                }
+                sp -= narg;
+                swg_bc_val_t z;
+                memset(&z, 0, sizeof(z));
+                if (sp < 16) stk[sp++] = z;
+            }
+        } else if (op == 0x3Du) { /* ActionCallFunction */
+            if (sp >= 2) {
+                swg_bc_val_t fn   = stk[--sp];
+                swg_bc_val_t argc = stk[--sp];
+                int narg = (argc.kind == 2 && argc.ival > 0) ? argc.ival : 0;
+                if (narg > sp) narg = sp;
+                if (fn.kind == 1 && strcmp(fn.path[0], "option_setAspect") == 0 && narg >= 1) {
+                    if (stk[sp - 1].kind == 2) {
+                        *out_arg = stk[sp - 1].ival;
+                        return 1;
+                    }
+                }
+                sp -= narg;
+                swg_bc_val_t z;
+                memset(&z, 0, sizeof(z));
+                if (sp < 16) stk[sp++] = z;
+            }
+        } else if (op == 0x17u) { /* Pop */
+            if (sp > 0) sp--;
+        } else if (op == 0x4Au) { /* SetMember */
+            if (sp >= 3) sp -= 3;
+            else sp = 0;
+        } else if (op == 0x34u || op == 0x35u) { /* Jump / If */
+            pc += 4u;
+        }
+    }
+    return 0;
+}
+
+static int swg_btn_sets_aspect_val(u32 swg_data, u32 btn_addr, int *out_arg) {
+    if (!out_arg || btn_addr < 0x00100000u || btn_addr + 24u >= PS2_RAM_SIZE) return 0;
+    u32 act_s = ps2_r32(btn_addr + 16u);
+    u32 act_e = ps2_r32(btn_addr + 20u);
+    if (act_s < 0x00100000u || act_e <= act_s || act_e >= PS2_RAM_SIZE) return 0;
+    u32 nev = (act_e - act_s) / 8u;
+    if (nev == 0u || nev > 16u) return 0;
+    u32 swg_base = ps2_r32(swg_data);
+    if (swg_base < 0x00100000u || swg_base >= PS2_RAM_SIZE) return 0;
+    for (u32 k = 0; k < nev; k++) {
+        u32 off = ps2_r32(act_s + k * 8u + 4u);
+        if (swg_find_aspect_call_in_bc(swg_data, swg_base + off, out_arg)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static u32 swg_find_child_mc_by_name(u32 swg_data, u32 parent, const char *name) {
     if (parent < 0x00100000u || parent + 240u >= PS2_RAM_SIZE || !name) return 0u;
     u32 ch = ps2_r32(parent + 232u);
@@ -926,6 +1097,14 @@ typedef struct {
     float   cur_bar[4];    /* exact opaque yellow bar rect [x0, y0, x1, y1] */
     u32     last_bar_rule;
     float   last_bar_dy;
+    int     locked_16_9_idx;
+    u32     last_locked_rule;
+    int     last_locked_idx;
+    u32     disabled_16_9_mc;
+    int     in_disabled_16_9_mc;
+    u32     dim_log_rule;
+    u32     dim_quad_hits;
+    u32     dim_text_hits;
     uint8_t valid_nav[PS2_MENU_TOUCH_MAX_ITEMS];
     uint8_t reachable[PS2_MENU_TOUCH_MAX_ITEMS];
     uint8_t has_direct[PS2_MENU_TOUCH_MAX_ITEMS];
@@ -962,6 +1141,15 @@ static void swg_union_rect(uint8_t *has, float box[4], float x0, float y0, float
 }
 
 static void slus_21346_hook_title_prompt(ps2_ctx *ctx) {
+    if (s_swg.in_disabled_16_9_mc > 0) {
+        s32 alpha_i = (s32)ctx->r[19].uw[0];
+        if (alpha_i > 0) {
+            s32 dimmed = (alpha_i * 44) >> 7;
+            if (dimmed < 1) dimmed = 1;
+            ctx->r[19].ud[0] = (u64)(u32)dimmed;
+            s_swg.dim_quad_hits++;
+        }
+    }
     int in_title = atomic_load_explicit(&g_21346_in_title, memory_order_relaxed);
     int track_swg = (s_swg.tracking && s_swg.active_idx >= 0 &&
                      s_swg.active_idx < (int)s_swg.cnt);
@@ -1060,8 +1248,13 @@ static void slus_21346_hook_title_prompt(ps2_ctx *ctx) {
 }
 
 static void slus_21346_hook_swg_movie_enter(ps2_ctx *ctx) {
-    if (!s_swg.tracking) return;
     u32 movie = ctx->r[4].uw[0];
+    if (s_swg.disabled_16_9_mc != 0u) {
+        if (s_swg.in_disabled_16_9_mc > 0 || movie == s_swg.disabled_16_9_mc) {
+            s_swg.in_disabled_16_9_mc++;
+        }
+    }
+    if (!s_swg.tracking) return;
     if (s_swg.depth < 32) {
         s_swg.stack[s_swg.depth] = s_swg.active_idx;
     }
@@ -1083,6 +1276,9 @@ static void slus_21346_hook_swg_movie_enter(ps2_ctx *ctx) {
 
 static void slus_21346_hook_swg_movie_exit(ps2_ctx *ctx) {
     (void)ctx;
+    if (s_swg.in_disabled_16_9_mc > 0) {
+        s_swg.in_disabled_16_9_mc--;
+    }
     if (!s_swg.tracking) return;
     if (s_swg.in_focus_mc > 0) {
         s_swg.in_focus_mc--;
@@ -1096,6 +1292,16 @@ static void slus_21346_hook_swg_movie_exit(ps2_ctx *ctx) {
 }
 
 static void slus_21346_hook_swg_text(ps2_ctx *ctx) {
+    if (s_swg.in_disabled_16_9_mc > 0) {
+        u32 col = ctx->r[9].uw[0]; /* t1: (a << 24) | (b << 16) | (g << 8) | r */
+        u32 a = (col >> 24) & 0xFFu;
+        if (a > 0u) {
+            u32 da = (a * 44u) >> 7;
+            if (da < 1u) da = 1u;
+            ctx->r[9].ud[0] = (u64)((col & 0x00FFFFFFu) | (da << 24));
+            s_swg.dim_text_hits++;
+        }
+    }
     if (!s_swg.tracking || s_swg.active_idx < 0 || s_swg.active_idx >= (int)s_swg.cnt) return;
     float x = (float)(s32)ctx->r[7].uw[0]; /* a3 */
     float y = (float)(s32)ctx->r[8].uw[0]; /* t0 */
@@ -1114,6 +1320,9 @@ static void slus_21346_hook_swg_draw_begin(ps2_ctx *ctx) {
     s_swg.in_focus_mc = 0;
     s_swg.has_cur_bar = 0;
     s_swg.cur_bar_exact = 0;
+    s_swg.locked_16_9_idx = -1;
+    s_swg.disabled_16_9_mc = 0u;
+    s_swg.in_disabled_16_9_mc = 0;
 
     if (!atomic_load_explicit(&g_21346_cswg_allow, memory_order_relaxed)) return;
     if (s_21346_menu_nesting > 0) return;
@@ -1140,6 +1349,58 @@ static void slus_21346_hook_swg_draw_begin(ps2_ctx *ctx) {
     if (btn_base < 0x00100000u || btn_end <= btn_base || btn_end >= PS2_RAM_SIZE) return;
     u32 max_btns = (btn_end - btn_base) / 44u;
     if (max_btns == 0u) return;
+
+    /* Lock guest SCREEN RATIO 16:9 button to CANT_THROUGH (4u) and dim its visual MC. */
+    int idx_4_3 = -1;
+    int idx_16_9 = -1;
+    u32 movie_4_3 = 0u;
+    u32 movie_16_9 = 0u;
+    u32 btn_16_9 = 0u;
+    u32 btn_id_16_9 = 0u;
+    for (u32 i = 0; i < cnt; i++) {
+        u32 btn_id = ps2_r32(entries + i * 36u);
+        if (btn_id >= max_btns) continue;
+        u32 btn = btn_base + btn_id * 44u;
+        if (btn + 44u >= PS2_RAM_SIZE) continue;
+        int arg_val = -1;
+        if (swg_btn_sets_aspect_val(swg_data, btn, &arg_val)) {
+            if (arg_val == 0) {
+                idx_4_3 = (int)i;
+                movie_4_3 = ps2_r32(btn + 32u);
+            } else if (arg_val == 1) {
+                idx_16_9 = (int)i;
+                btn_16_9 = btn;
+                btn_id_16_9 = btn_id;
+                movie_16_9 = ps2_r32(btn + 32u);
+            }
+        }
+    }
+    if (idx_16_9 >= 0 && btn_16_9 != 0u) {
+        s_swg.locked_16_9_idx = idx_16_9;
+        s_swg.last_locked_rule = rule;
+        s_swg.last_locked_idx = idx_16_9;
+        if (root_mov >= 0x00100000u && root_mov < PS2_RAM_SIZE) {
+            u32 mc = swg_resolve_btn_visual_mc(swg_data, root_mov, movie_16_9, btn_16_9);
+            if (!mc && movie_16_9 != root_mov && movie_16_9 != movie_4_3) {
+                mc = movie_16_9;
+            }
+            s_swg.disabled_16_9_mc = mc;
+        }
+        if (ps2_r32(btn_16_9 + 28u) != 4u) {
+            ps2_w32(btn_16_9 + 28u, 4u); /* CANT_THROUGH: FocusRule::moveFocus blocks focus */
+            char mc_nm[32] = "";
+            if (s_swg.disabled_16_9_mc >= 0x00100000u && s_swg.disabled_16_9_mc + 220u < PS2_RAM_SIZE) {
+                swg_get_name(swg_data, 3u, ps2_r32(s_swg.disabled_16_9_mc + 208u), mc_nm, sizeof(mc_nm));
+            }
+            ps2_log("aspect: locked SLUS-21346 CSWG SCREEN RATIO 16:9 button (rule=0x%08X btn=%u mc=0x%08X:%s movie=0x%08X)",
+                    rule, btn_id_16_9, s_swg.disabled_16_9_mc, mc_nm, movie_16_9);
+        }
+        if (cur_idx == idx_16_9 && idx_4_3 >= 0) {
+            ps2_w32(rule + 32u, (u32)idx_4_3);
+            ps2_w32(rule + 28u, (u32)idx_4_3);
+            cur_idx = idx_4_3;
+        }
+    }
 
     float aspect_x = 1.0f;
     if (renderer >= 0x00100000u && renderer + 40u < PS2_RAM_SIZE) {
@@ -1261,7 +1522,7 @@ static void slus_21346_hook_swg_draw_begin(ps2_ctx *ctx) {
             }
         }
     }
-    if (!has_edges) return;
+    if (!has_edges && s_swg.locked_16_9_idx < 0) return;
 
     int queue[PS2_MENU_TOUCH_MAX_ITEMS];
     int head = 0, tail = 0;
@@ -1277,7 +1538,7 @@ static void slus_21346_hook_swg_draw_begin(ps2_ctx *ctx) {
             }
         }
     }
-    if (tail < 2) return;
+    if (tail < 2 && s_swg.locked_16_9_idx < 0) return;
 
     int need_track = 0;
     for (u32 i = 0; i < cnt; i++) {
@@ -1329,8 +1590,18 @@ static void slus_21346_hook_swg_draw_begin(ps2_ctx *ctx) {
 
 static void slus_21346_hook_swg_draw_end(ps2_ctx *ctx) {
     (void)ctx;
+    if (s_swg.locked_16_9_idx >= 0 && s_swg.dim_log_rule != s_swg.rule) {
+        s_swg.dim_log_rule = s_swg.rule;
+        ps2_log("aspect: SLUS-21346 16:9 dim pass rule=0x%08X mc=0x%08X quad_hits=%u text_hits=%u",
+                s_swg.rule, s_swg.disabled_16_9_mc, s_swg.dim_quad_hits, s_swg.dim_text_hits);
+    }
+    s_swg.dim_quad_hits = 0u;
+    s_swg.dim_text_hits = 0u;
+    s_swg.disabled_16_9_mc = 0u;
+    s_swg.in_disabled_16_9_mc = 0;
     if (!s_swg.tracking) return;
     int has_cur_bar = s_swg.has_cur_bar;
+    int had_locked_16_9 = (s_swg.locked_16_9_idx >= 0);
     s_swg.tracking = 0;
     s_swg.depth = 0;
     s_swg.active_idx = -1;
@@ -1338,6 +1609,7 @@ static void slus_21346_hook_swg_draw_end(ps2_ctx *ctx) {
     s_swg.in_focus_mc = 0;
     s_swg.has_cur_bar = 0;
     s_swg.cur_bar_exact = 0;
+    s_swg.locked_16_9_idx = -1;
 
     u32 cnt = s_swg.cnt;
     if (cnt < 2u || cnt > PS2_MENU_TOUCH_MAX_ITEMS) return;
@@ -1410,7 +1682,7 @@ static void slus_21346_hook_swg_draw_end(ps2_ctx *ctx) {
         ok[i] = 1u;
         ok_count++;
     }
-    if (ok_count < 2 || !ok[s_swg.cur_idx]) return;
+    if (ok_count < (had_locked_16_9 ? 1 : 2) || !ok[s_swg.cur_idx]) return;
 
     /* Column alignment & non-overlap guard for vertical lists sharing an X column. */
     int col_members[PS2_MENU_TOUCH_MAX_ITEMS];
@@ -1521,6 +1793,28 @@ static void slus_21346_hook_swg_focus_jump(ps2_ctx *ctx) {
     if (rule < 0x00100000u || rule + 36u >= PS2_RAM_SIZE) return;
     int target = ps2_menu_touch_consume_focus_jump(rule, 0);
     if (target >= 0 && (u32)target < ps2_r32(rule + 20u)) {
+        if (s_swg.last_locked_rule == rule && target == s_swg.last_locked_idx) {
+            return;
+        }
+        u32 entries = ps2_r32(rule + 12u);
+        u32 player = ps2_r32(rule + 0u);
+        if (entries >= 0x00100000u && player >= 0x00100000u && player + 224u < PS2_RAM_SIZE) {
+            u32 btn_id = ps2_r32(entries + (u32)target * 36u);
+            u32 mem = ps2_r32(player + 220u);
+            if (mem >= 0x00100000u && mem + 24u < PS2_RAM_SIZE) {
+                u32 btn_base = ps2_r32(mem + 16u);
+                u32 btn_end = ps2_r32(mem + 20u);
+                if (btn_base >= 0x00100000u && btn_end > btn_base && btn_end < PS2_RAM_SIZE) {
+                    u32 max_btns = (btn_end - btn_base) / 44u;
+                    if (btn_id < max_btns) {
+                        u32 btn = btn_base + btn_id * 44u;
+                        if (btn + 32u < PS2_RAM_SIZE && (ps2_r32(btn + 28u) & 0xCu) != 0u) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         ctx->r[5].ud[0] = (u64)(u32)target;
     }
 }
@@ -1587,6 +1881,7 @@ const ps2_cleanroom_binding k_slus_21346_hooks[] = {
     { 0x001497A4u, slus_21346_hook_swg_text },
     { 0x0014AA78u, slus_21346_hook_swg_text },
 #endif
+    { 0x0014E370u, slus_21346_hook_option_set_aspect },
     { 0x0016124Cu, rn_tap_cr_sun_zsample_after },
     { 0x00161268u, rn_tap_cr_sun_zsample_after },
     { 0x001619E4u, rn_tap_cr_sun_chain_after },
@@ -1652,6 +1947,7 @@ const ps2_cleanroom_binding k_slus_21346_hooks[] = {
     { 0x00264340u, slus_21346_tap_group_264340 },
     { 0x00266990u, slus_21346_tap_group_266990 },
     { 0x0026CD68u, slus_21346_tap_group_26CD68 },
+    { 0x0028AC5Cu, slus_21346_hook_save_aspect_apply },
     { 0x00299EE8u, slus_21346_hook_slerp_clamp_dot },
     { 0x002BFED8u, slus_21346_hook_set_aspect },
     { 0x002C96DCu, slus_21346_hook_slerp_clamp_dot },
@@ -1676,6 +1972,7 @@ const ps2_symbol k_slus_21346_symbols[] = {
     { 0x001497A4u, "hook_swg_text_id" },
     { 0x0014AA78u, "hook_swg_text_raw" },
 #endif
+    { 0x0014E370u, "hook_option_set_aspect" },
     { 0x0016AA48u, "hook_aspect_cloud_field" },
     { 0x0017EE38u, "hook_aspect_fx_scale_21346" },
     { 0x001D6EF8u, "hook_mission_render" },
@@ -1689,6 +1986,7 @@ const ps2_symbol k_slus_21346_symbols[] = {
     { 0x00256CDCu, "hook_menu_draw_item_base" },
     { 0x00258914u, "hook_menu_draw_item_pause" },
 #endif
+    { 0x0028AC5Cu, "hook_save_aspect_apply" },
     { 0x002BFED8u, "hook_set_aspect" },
     { 0x002FC8A8u, "write" },
     { 0x002FEE90u, "sceSifInitRpc" },
