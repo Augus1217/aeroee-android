@@ -5139,7 +5139,8 @@ static void ov_prepare(void) {
                   : ((swap_logical_h ? swap_logical_h : swap_extent.height) + present_h - 1u) / present_h;
 #ifdef __ANDROID__
     if (env_k <= 0) {
-        u32 cap_k = rt_scale > 2u ? rt_scale : 2u;
+        u32 cap_k = (rt_scale <= 1u && ps2_cfg.anisotropy == 0) ? 1u
+                  : (rt_scale > 2u ? rt_scale : 2u);
         if (k > cap_k) k = cap_k;
     }
 #endif
@@ -5218,7 +5219,6 @@ static void ov_compose(VkCommandBuffer cmd, vk_frame *fr) {
     float sx_ov = (float)iw / (float)(rt_w ? rt_w : 1u);
     float sy_ov = (float)ih / (float)(rt_h ? rt_h : 1u);
     float line_w = (float)k, point_sz = (float)k;
-    VkImageBlit b;
     VkViewport vp;
     VkRenderingAttachmentInfo col, dep;
     VkRenderingInfo ri;
@@ -5248,16 +5248,68 @@ static void ov_compose(VkCommandBuffer cmd, vk_frame *fr) {
     if (point_sz > max_point_size) point_sz = max_point_size;
     end_active_rendering(cmd);
 
-    memset(&b, 0, sizeof b);
-    b.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    b.srcSubresource.layerCount = 1;
-    b.dstSubresource = b.srcSubresource;
-    b.srcOffsets[1].x = (s32)(rt_w * rt_scale);
-    b.srcOffsets[1].y = (s32)(rt_h * rt_scale);
-    b.srcOffsets[1].z = 1;
-    b.dstOffsets[1].x = (s32)iw;
-    b.dstOffsets[1].y = (s32)ih;
-    b.dstOffsets[1].z = 1;
+    u32 vx0 = 0, vy0 = 0, vw = rt_w, vh = rt_h;
+    if (present_w > 0u && present_h > 0u
+        && present_x + present_w <= rt_w && present_y + present_h <= rt_h) {
+        vx0 = present_x; vy0 = present_y; vw = present_w; vh = present_h;
+    }
+    s32 dx0 = (s32)floorf((float)vx0 * sx_ov);
+    s32 dy0 = (s32)floorf((float)vy0 * sy_ov);
+    s32 dx1 = (s32)ceilf((float)(vx0 + vw) * sx_ov);
+    s32 dy1 = (s32)ceilf((float)(vy0 + vh) * sy_ov);
+    if (dx0 < 0) dx0 = 0;
+    if (dy0 < 0) dy0 = 0;
+    if (dx1 > (s32)iw) dx1 = (s32)iw;
+    if (dy1 > (s32)ih) dy1 = (s32)ih;
+    if (dx1 <= dx0) { dx0 = 0; dx1 = (s32)iw; vx0 = 0; vw = rt_w; }
+    if (dy1 <= dy0) { dy0 = 0; dy1 = (s32)ih; vy0 = 0; vh = rt_h; }
+
+    VkImageBlit b[3];
+    u32 nblits = 1;
+    memset(b, 0, sizeof b);
+    b[0].srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b[0].srcSubresource.layerCount = 1;
+    b[0].dstSubresource = b[0].srcSubresource;
+    b[0].srcOffsets[0].x = (s32)(vx0 * rt_scale);
+    b[0].srcOffsets[0].y = (s32)(vy0 * rt_scale);
+    b[0].srcOffsets[1].x = (s32)((vx0 + vw) * rt_scale);
+    b[0].srcOffsets[1].y = (s32)((vy0 + vh) * rt_scale);
+    b[0].srcOffsets[1].z = 1;
+    b[0].dstOffsets[0].x = dx0;
+    b[0].dstOffsets[0].y = dy0;
+    b[0].dstOffsets[1].x = dx1;
+    b[0].dstOffsets[1].y = dy1;
+    b[0].dstOffsets[1].z = 1;
+    if (dy1 < (s32)ih && vh > 0u && (vy0 + vh) * rt_scale >= 1u) {
+        VkImageBlit *c = &b[nblits++];
+        c->srcSubresource = b[0].srcSubresource;
+        c->dstSubresource = b[0].dstSubresource;
+        c->srcOffsets[0].x = (s32)(vx0 * rt_scale);
+        c->srcOffsets[0].y = (s32)((vy0 + vh) * rt_scale - 1u);
+        c->srcOffsets[1].x = (s32)((vx0 + vw) * rt_scale);
+        c->srcOffsets[1].y = (s32)((vy0 + vh) * rt_scale);
+        c->srcOffsets[1].z = 1;
+        c->dstOffsets[0].x = dx0;
+        c->dstOffsets[0].y = dy1;
+        c->dstOffsets[1].x = dx1;
+        c->dstOffsets[1].y = dy1 + 1;
+        c->dstOffsets[1].z = 1;
+    }
+    if (dx1 < (s32)iw && vw > 0u && (vx0 + vw) * rt_scale >= 1u) {
+        VkImageBlit *c = &b[nblits++];
+        c->srcSubresource = b[0].srcSubresource;
+        c->dstSubresource = b[0].dstSubresource;
+        c->srcOffsets[0].x = (s32)((vx0 + vw) * rt_scale - 1u);
+        c->srcOffsets[0].y = (s32)(vy0 * rt_scale);
+        c->srcOffsets[1].x = (s32)((vx0 + vw) * rt_scale);
+        c->srcOffsets[1].y = (s32)((vy0 + vh) * rt_scale);
+        c->srcOffsets[1].z = 1;
+        c->dstOffsets[0].x = dx1;
+        c->dstOffsets[0].y = dy0;
+        c->dstOffsets[1].x = dx1 + 1;
+        c->dstOffsets[1].y = dy1;
+        c->dstOffsets[1].z = 1;
+    }
     barrier(cmd, src->color, VK_IMAGE_ASPECT_COLOR_BIT, src->layout,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             src_stage, src_access,
@@ -5267,7 +5319,7 @@ static void ov_compose(VkCommandBuffer cmd, vk_frame *fr) {
             ov_stage, ov_access,
             VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     vkCmdBlitImage(cmd, src->color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   ov_comp.color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
+                   ov_comp.color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, nblits, b,
                    k == rt_scale ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
     barrier(cmd, src->color, VK_IMAGE_ASPECT_COLOR_BIT,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -5299,8 +5351,10 @@ static void ov_compose(VkCommandBuffer cmd, vk_frame *fr) {
         rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         rbi.renderPass = get_rt_renderpass_ex(2u, 0, 1, 2);
         rbi.framebuffer = ov_comp.fb;
-        rbi.renderArea.extent.width = iw;
-        rbi.renderArea.extent.height = ih;
+        rbi.renderArea.offset.x = dx0;
+        rbi.renderArea.offset.y = dy0;
+        rbi.renderArea.extent.width = (u32)(dx1 - dx0);
+        rbi.renderArea.extent.height = (u32)(dy1 - dy0);
         rbi.clearValueCount = 2;
         rbi.pClearValues = clears;
         vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
@@ -9202,19 +9256,24 @@ static u32 ps2_vk_texture_ex(u64 key, u32 hash, const u8 *rgba, u32 w, u32 h,
                     __atomic_sub_fetch(&tex_bytes, bytes, __ATOMIC_RELAXED);
                 }
                 __atomic_store_n(&textures[victim_a].rgba, px, __ATOMIC_RELEASE);
-            } else if (textures[victim_a].rgba_alt || !need_no_growth) {
-                if (!textures[victim_a].rgba_alt) {
-                    textures[victim_a].rgba_alt = (u8 *)malloc(bytes);
-                    if (!textures[victim_a].rgba_alt) return 0xFFFFFFFFu;
-                    __atomic_add_fetch(&tex_bytes, bytes, __ATOMIC_RELAXED);
+            } else if (textures[victim_a].rgba_alt) {
+                memcpy(textures[victim_a].rgba_alt, rgba, bytes);
+                {   u8 *now_live = textures[victim_a].rgba_alt;
+                    textures[victim_a].rgba_alt = dst;
+                    __atomic_store_n(&textures[victim_a].rgba, now_live, __ATOMIC_RELEASE);
                 }
+            } else if (!need_no_growth && !soft_cap) {
+                textures[victim_a].rgba_alt = (u8 *)malloc(bytes);
+                if (!textures[victim_a].rgba_alt) return 0xFFFFFFFFu;
+                __atomic_add_fetch(&tex_bytes, bytes, __ATOMIC_RELAXED);
                 memcpy(textures[victim_a].rgba_alt, rgba, bytes);
                 {   u8 *now_live = textures[victim_a].rgba_alt;
                     textures[victim_a].rgba_alt = dst;
                     __atomic_store_n(&textures[victim_a].rgba, now_live, __ATOMIC_RELEASE);
                 }
             } else {
-                /* Last resort under hard memory cap: dst passed age check and no spare exists. */
+                /* victim_a passed min_age_a >= 6 (90 frames for soft_cap) against
+                 * tex_completed_seq, so dst is idle; reuse in-place without growing tex_bytes. */
                 memcpy(dst, rgba, bytes);
             }
             if (textures[victim_a].key != 0u) tex_index_remove(victim_a);
