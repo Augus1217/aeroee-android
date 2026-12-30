@@ -51,6 +51,23 @@ void ps2_pad_publish(int port, const ps2_pad_state *st) {
     pthread_mutex_unlock(&pad_lock);
 }
 
+u16 ps2_pad_host_buttons(int port) {
+    u16 b = 0u;
+    if (port < 0 || port >= PS2_PAD_PORTS) return 0u;
+    pthread_mutex_lock(&pad_lock);
+    b = ps2_pad_host[port].buttons;
+    pthread_mutex_unlock(&pad_lock);
+    return b;
+}
+
+void ps2_pad_clear_seen_mask(int port, u16 mask) {
+    if (port < 0 || port >= PS2_PAD_PORTS || mask == 0u) return;
+    pthread_mutex_lock(&pad_lock);
+    pad_poll[port].buttons &= (u16)~mask;
+    pad_seen[port] &= (u16)~mask;
+    pthread_mutex_unlock(&pad_lock);
+}
+
 static FILE *pad_rec_fp;
 static FILE *pad_play_fp;
 static ps2_pad_state *pad_play_buf;

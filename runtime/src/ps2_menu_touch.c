@@ -22,6 +22,8 @@
 #include <string.h>
 
 extern u64 ps2_kernel_vblank_count(void);
+extern u16 ps2_pad_host_buttons(int port);
+extern void ps2_pad_clear_seen_mask(int port, u16 mask);
 
 typedef enum {
     STEP_IDLE = 0,
@@ -29,11 +31,16 @@ typedef enum {
     STEP_MOVE_RELEASE,
     STEP_CONFIRM_DELAY,
     STEP_CONFIRM_PRESS,
-    STEP_BACK_PRESS
+    STEP_BACK_PRESS,
+    STEP_NAV_PRESS,
+    STEP_NAV_RELEASE
 } step_phase_t;
+
+#define PS2_MENU_NAV_QUEUE_CAP 12
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic u64 g_flight_field = 0u;
+static _Atomic u64 g_menu_override_field = 0u;
 
 /* UI scene tracker (AC5 UI state machine table at 0x003C7F88, machine 1). */
 #define AC5_UI_SCENE_TABLE     0x003C7F88u
@@ -47,7 +54,14 @@ static _Atomic u32 g_ui_minor = 0u;
 static _Atomic u32 g_ui_fn = 0u;
 static _Atomic u64 g_ui_field = 0u;
 static _Atomic u64 g_boot_mc_start_field = 0u;
+static _Atomic int g_direct_seen = 0;
+static _Atomic int g_direct_mode = PS2_TOUCH_SCREEN_NORMAL;
+static _Atomic int g_direct_arcade = 0;
+static _Atomic u64 g_direct_field = 0u;
+static _Atomic u64 g_direct_mc_start_field = 0u;
 static _Atomic int g_prompt_replace_on = 1;
+
+static int menu_touch_supported(void);
 
 /* Title "PRESS START BUTTON" sprite state (guarded by g_lock). */
 static ps2_title_prompt_state g_title_prompt = {0};
@@ -69,6 +83,7 @@ static int g_active_sel = -1;
 
 /* Synthetic pad stepper state (guarded by g_lock). */
 static step_phase_t g_step_phase = STEP_IDLE;
+static u32 g_step_target_ctrl = 0u;
 static int g_step_target_depth = -1;
 static int g_step_target_idx = -1;
 static int g_step_move_act = PS2_ACT_DOWN;
@@ -76,6 +91,150 @@ static int g_step_sel_before = -1;
 static int g_step_count = 0;
 static u64 g_step_start_field = 0u;
 static u64 g_step_phase_field = 0u;
+static int g_step_press_seen = 0;
+static int g_step_zero_seen = 0;
+static int g_jump_mode = PS2_MENU_JUMP_NONE;
+static int g_nav_target_valid = 0;
+static u32 g_nav_target_ctrl = 0u;
+static int g_nav_target_depth = -1;
+static int g_nav_target_idx = -1;
+static int8_t g_nav_queue[PS2_MENU_NAV_QUEUE_CAP];
+static int g_nav_head = 0;
+static int g_nav_tail = 0;
+static int g_nav_count = 0;
+static int g_nav_confirm_pending = 0;
+
+static u16 act_pad_mask(int act) {
+    return (act >= 0 && act < PS2_ACT_BUTTONS) ? (u16)(1u << act) : 0u;
+}
+
+static int nav_opposite_act(int act) {
+    switch (act) {
+    case PS2_ACT_UP:    return PS2_ACT_DOWN;
+    case PS2_ACT_DOWN:  return PS2_ACT_UP;
+    case PS2_ACT_LEFT:  return PS2_ACT_RIGHT;
+    case PS2_ACT_RIGHT: return PS2_ACT_LEFT;
+    default:            return -1;
+    }
+}
+
+static int nav_queue_has_locked(int act) {
+    for (int i = 0; i < g_nav_count; i++) {
+        int idx = (g_nav_head + i) % PS2_MENU_NAV_QUEUE_CAP;
+        if ((int)g_nav_queue[idx] == act) return 1;
+    }
+    return 0;
+}
+
+static int step_item_locked(int cur, int depth, int dir_act) {
+    int dir_i = -1;
+    switch (dir_act) {
+    case PS2_ACT_UP:    dir_i = 0; break;
+    case PS2_ACT_DOWN:  dir_i = 1; break;
+    case PS2_ACT_LEFT:  dir_i = 2; break;
+    case PS2_ACT_RIGHT: dir_i = 3; break;
+    default: return -1;
+    }
+
+    const ps2_menu_touch_item *by_idx[PS2_MENU_TOUCH_MAX_ITEMS];
+    uint8_t present[PS2_MENU_TOUCH_MAX_ITEMS];
+    uint8_t enabled[PS2_MENU_TOUCH_MAX_ITEMS];
+    memset(by_idx, 0, sizeof by_idx);
+    memset(present, 0, sizeof present);
+    memset(enabled, 0, sizeof enabled);
+    int has_graph = 0;
+    int max_idx = -1;
+
+    for (int i = 0; i < g_pub_count; i++) {
+        const ps2_menu_touch_item *it = &g_pub_items[i];
+        if ((int)it->depth != depth) continue;
+        int idx = (int)it->index;
+        if (idx >= 0 && idx < PS2_MENU_TOUCH_MAX_ITEMS) {
+            by_idx[idx] = it;
+            present[idx] = 1u;
+            enabled[idx] = it->enabled;
+            if (idx > max_idx) max_idx = idx;
+            if (it->nav[0] >= 0 || it->nav[1] >= 0 || it->nav[2] >= 0 || it->nav[3] >= 0) {
+                has_graph = 1;
+            }
+        }
+    }
+
+    if (has_graph) {
+        if (cur >= 0 && cur < PS2_MENU_TOUCH_MAX_ITEMS && by_idx[cur]) {
+            int next = (int)by_idx[cur]->nav[dir_i];
+            if (next >= 0 && next < PS2_MENU_TOUCH_MAX_ITEMS && by_idx[next] && by_idx[next]->enabled) {
+                /* Reject wrap-around edges in the same vertical column so swiping clamps at top/bottom. */
+                float cx_cur = 0.5f * (by_idx[cur]->x0 + by_idx[cur]->x1);
+                float cy_cur = 0.5f * (by_idx[cur]->y0 + by_idx[cur]->y1);
+                float cx_nxt = 0.5f * (by_idx[next]->x0 + by_idx[next]->x1);
+                float cy_nxt = 0.5f * (by_idx[next]->y0 + by_idx[next]->y1);
+                if (fabsf(cx_nxt - cx_cur) <= 40.0f) {
+                    if (dir_act == PS2_ACT_DOWN && cy_nxt < cy_cur - 2.0f) return -1;
+                    if (dir_act == PS2_ACT_UP   && cy_nxt > cy_cur + 2.0f) return -1;
+                }
+                return next;
+            }
+        }
+        return -1;
+    }
+
+    if (dir_act != PS2_ACT_UP && dir_act != PS2_ACT_DOWN) return -1;
+    int count = (g_active_max >= max_idx) ? (g_active_max + 1) : (max_idx + 1);
+    if (count <= 1 || count > PS2_MENU_TOUCH_MAX_ITEMS || cur < 0 || cur >= count) return -1;
+    int delta = (dir_act == PS2_ACT_DOWN) ? 1 : -1;
+    for (int p = cur + delta; p >= 0 && p < count; p += delta) {
+        if (present[p] && enabled[p]) {
+            return p;
+        }
+    }
+    return -1;
+}
+
+static int compute_move_dir_locked(int cur, int target, int depth);
+
+static int first_valid_edge_locked(int cur, int depth, int target) {
+    static const int kDirActs[4] = {
+        PS2_ACT_UP, PS2_ACT_DOWN, PS2_ACT_LEFT, PS2_ACT_RIGHT
+    };
+    int pref = compute_move_dir_locked(cur, target, depth);
+    for (int i = 0; i < g_pub_count; i++) {
+        const ps2_menu_touch_item *it = &g_pub_items[i];
+        if ((int)it->depth != depth || (int)it->index != cur) continue;
+        int pref_d = (pref == PS2_ACT_UP) ? 0 : (pref == PS2_ACT_DOWN) ? 1 :
+                     (pref == PS2_ACT_LEFT) ? 2 : 3;
+        if (it->nav[pref_d] >= 0) return pref;
+        for (int d = 0; d < 4; d++) {
+            if (it->nav[d] >= 0) return kDirActs[d];
+        }
+        break;
+    }
+    return pref;
+}
+
+static void nav_queue_clear_locked(void) {
+    g_nav_head = 0;
+    g_nav_tail = 0;
+    g_nav_count = 0;
+    g_nav_confirm_pending = 0;
+    g_nav_target_valid = 0;
+    g_nav_target_idx = -1;
+}
+
+static void nav_queue_push_locked(int act) {
+    if (g_nav_count >= PS2_MENU_NAV_QUEUE_CAP) return;
+    g_nav_queue[g_nav_tail] = (int8_t)act;
+    g_nav_tail = (g_nav_tail + 1) % PS2_MENU_NAV_QUEUE_CAP;
+    g_nav_count++;
+}
+
+static int nav_queue_pop_locked(void) {
+    if (g_nav_count <= 0) return -1;
+    int act = (int)g_nav_queue[g_nav_head];
+    g_nav_head = (g_nav_head + 1) % PS2_MENU_NAV_QUEUE_CAP;
+    g_nav_count--;
+    return act;
+}
 
 static void read_label(u32 str_ptr, char out[32]) {
     size_t pos = 0;
@@ -124,28 +283,15 @@ void hook_title_prompt_main(ps2_ctx *ctx) {
     if (eff > 1.0f) eff = 1.0f;
     eff *= (1.0f - black);
 
-    int rep = atomic_load_explicit(&g_prompt_replace_on, memory_order_relaxed);
-    if (rep) {
-        ctx->r[19].ud[0] = 0u;
-    }
-
     float gx0 = (float)(s32)ctx->r[22].uw[0]; /* s6 */
     float gy0 = (float)(s32)ctx->r[23].uw[0]; /* s7 */
     float gx1 = (float)(s32)ctx->r[17].uw[0]; /* s1 */
     float gy1 = (float)(s32)ctx->r[18].uw[0]; /* s2 */
-    u64 now = ps2_kernel_vblank_count();
 
-    pthread_mutex_lock(&g_lock);
-    g_title_prompt.active = 1;
-    g_title_prompt.is_arcade = 0;
-    g_title_prompt.suppressed = rep;
-    g_title_prompt.alpha = eff;
-    g_title_prompt.gx0 = gx0;
-    g_title_prompt.gy0 = gy0;
-    g_title_prompt.gx1 = gx1;
-    g_title_prompt.gy1 = gy1;
-    g_title_prompt.last_field = now;
-    pthread_mutex_unlock(&g_lock);
+    int rep = ps2_menu_touch_report_title_prompt(0, eff, gx0, gy0, gx1, gy1);
+    if (rep) {
+        ctx->r[19].ud[0] = 0u;
+    }
 }
 
 /* Arcade Title sprite draw (sub_2B0168 @ 0x002B0390, right before jal 0x002C77A0). */
@@ -161,61 +307,44 @@ void hook_title_prompt_arcade(ps2_ctx *ctx) {
     if (eff > 1.0f) eff = 1.0f;
     eff *= (1.0f - black);
 
-    int rep = atomic_load_explicit(&g_prompt_replace_on, memory_order_relaxed);
-    if (rep) {
-        ctx->r[16].ud[0] = 0u;
-    }
-
     float gx0 = (sp >= 0x00100000u && sp + 20u < PS2_RAM_SIZE) ? (float)(s32)ps2_r32(sp + 0u)  : 167.0f;
     float gy0 = (sp >= 0x00100000u && sp + 20u < PS2_RAM_SIZE) ? (float)(s32)ps2_r32(sp + 16u) : 392.0f;
     float gx1 = (float)(s32)ctx->r[17].uw[0]; /* s1 */
     float gy1 = (float)(s32)ctx->r[18].uw[0]; /* s2 */
-    u64 now = ps2_kernel_vblank_count();
 
-    pthread_mutex_lock(&g_lock);
-    g_title_prompt.active = 1;
-    g_title_prompt.is_arcade = 1;
-    g_title_prompt.suppressed = rep;
-    g_title_prompt.alpha = eff;
-    g_title_prompt.gx0 = gx0;
-    g_title_prompt.gy0 = gy0;
-    g_title_prompt.gx1 = gx1;
-    g_title_prompt.gy1 = gy1;
-    g_title_prompt.last_field = now;
-    pthread_mutex_unlock(&g_lock);
+    int rep = ps2_menu_touch_report_title_prompt(1, eff, gx0, gy0, gx1, gy1);
+    if (rep) {
+        ctx->r[16].ud[0] = 0u;
+    }
 }
 
 void hook_menu_player_control(ps2_ctx *ctx) {
     (void)ctx;
-    atomic_store_explicit(&g_flight_field, ps2_kernel_vblank_count(), memory_order_relaxed);
+    ps2_menu_touch_note_flight_active();
 }
 
 void hook_menu_tree_input(ps2_ctx *ctx) {
     u32 ctrl = ps2_arg(ctx, 0);
     if (ctrl < 0x00100000u || ctrl + 540u >= PS2_RAM_SIZE) return;
 
-    u64 now = ps2_kernel_vblank_count();
     int depth = (int)(s8)ps2_r8(ctrl + 469u);
     int max_i = (int)(s8)ps2_r8(ctrl + 470u);
     int sel   = (int)ps2_r8(ctrl + 471u);
-
-    pthread_mutex_lock(&g_lock);
-    g_input_field = now;
-    g_active_ctrl = ctrl;
-    g_active_depth = depth;
-    g_active_max = max_i;
-    g_active_sel = sel;
-    pthread_mutex_unlock(&g_lock);
+    int jumped = ps2_menu_touch_consume_direct_sel(ctrl, depth, max_i);
+    if (jumped >= 0 && jumped != sel) {
+        ps2_w8(ctrl + 471u, (u8)jumped);
+        sel = jumped;
+    }
+    ps2_menu_touch_publish_input(ctrl, depth, max_i, sel, 0);
+    ps2_menu_touch_set_jump_mode(PS2_MENU_JUMP_DIRECT_SEL);
 }
 
 void hook_menu_tree_draw_begin(ps2_ctx *ctx) {
     u32 ctrl = ps2_arg(ctx, 0);
-    g_work_count = 0;
-    if (ctrl >= 0x00100000u && ctrl + 32u < PS2_RAM_SIZE) {
-        g_work_draw_depth = (int)(s8)ps2_r8(ctrl + 20u);
-    } else {
-        g_work_draw_depth = 0;
-    }
+    int draw_depth = (ctrl >= 0x00100000u && ctrl + 32u < PS2_RAM_SIZE)
+                   ? (int)(s8)ps2_r8(ctrl + 20u)
+                   : 0;
+    ps2_menu_touch_draw_begin(draw_depth);
 }
 
 void hook_menu_tree_draw_item(ps2_ctx *ctx) {
@@ -224,7 +353,6 @@ void hook_menu_tree_draw_item(ps2_ctx *ctx) {
     u32 idx   = ps2_arg(ctx, 2);
     u32 level = ps2_arg(ctx, 3);
 
-    if (g_work_count >= PS2_MENU_TOUCH_MAX_ITEMS) return;
     if (item < 0x00100000u || item + 36u >= PS2_RAM_SIZE) return;
     if (level < 0x00100000u || level + 28u >= PS2_RAM_SIZE) return;
 
@@ -251,30 +379,17 @@ void hook_menu_tree_draw_item(ps2_ctx *ctx) {
                 : 1;
     int selected = (flags & 0x0010u) != 0u ? 1 : 0;
 
-    ps2_menu_touch_item *dst = &g_work_items[g_work_count++];
-    dst->depth = (uint8_t)(depth & 0xFFu);
-    dst->index = (uint8_t)(idx & 0xFFu);
-    dst->enabled = (uint8_t)enabled;
-    dst->selected = (uint8_t)selected;
-    dst->x0 = (float)x0;
-    dst->y0 = (float)y0;
-    dst->x1 = (float)x1;
-    dst->y1 = (float)y1;
-    dst->level_addr = level;
-    dst->node_addr = node;
-    read_label(ps2_r32(item + 24u), dst->label);
+    char label[32];
+    read_label(ps2_r32(item + 24u), label);
+    ps2_menu_touch_draw_add_item((uint8_t)(depth & 0xFFu), (uint8_t)(idx & 0xFFu),
+                                 (uint8_t)enabled, (uint8_t)selected,
+                                 (float)x0, (float)y0, (float)x1, (float)y1,
+                                 level, node, label);
 }
 
 void hook_menu_tree_draw_end(ps2_ctx *ctx) {
     (void)ctx;
-    u64 now = ps2_kernel_vblank_count();
-    pthread_mutex_lock(&g_lock);
-    if (g_work_count > 0) {
-        memcpy(g_pub_items, g_work_items, (size_t)g_work_count * sizeof(ps2_menu_touch_item));
-    }
-    g_pub_count = g_work_count;
-    g_pub_field = now;
-    pthread_mutex_unlock(&g_lock);
+    ps2_menu_touch_draw_end();
 }
 
 /* ---- Helpers ---- */
@@ -284,12 +399,73 @@ static int active_locked(u64 now) {
 }
 
 static int in_flight_now(u64 now) {
+    u64 mf = atomic_load_explicit(&g_menu_override_field, memory_order_relaxed);
+    if (mf > 0u && now <= mf + 6u) return 0;
     u64 ff = atomic_load_explicit(&g_flight_field, memory_order_relaxed);
     return (ff > 0u && now <= ff + 45u) ? 1 : 0;
 }
 
 static int compute_move_dir_locked(int cur, int target, int depth) {
     if (cur == target) return PS2_ACT_DOWN;
+
+    /* Check for optional 4-way navigation graph (CSWG front-end menus). */
+    const ps2_menu_touch_item *by_idx[PS2_MENU_TOUCH_MAX_ITEMS];
+    memset(by_idx, 0, sizeof by_idx);
+    int has_graph = 0;
+    for (int i = 0; i < g_pub_count; i++) {
+        const ps2_menu_touch_item *it = &g_pub_items[i];
+        if ((int)it->depth != depth) continue;
+        int idx = (int)it->index;
+        if (idx >= 0 && idx < PS2_MENU_TOUCH_MAX_ITEMS) {
+            by_idx[idx] = it;
+            if (it->nav[0] >= 0 || it->nav[1] >= 0 || it->nav[2] >= 0 || it->nav[3] >= 0) {
+                has_graph = 1;
+            }
+        }
+    }
+
+    if (has_graph && cur >= 0 && cur < PS2_MENU_TOUCH_MAX_ITEMS &&
+        target >= 0 && target < PS2_MENU_TOUCH_MAX_ITEMS &&
+        by_idx[cur] && by_idx[target]) {
+        static const int kDirActs[4] = {
+            PS2_ACT_UP, PS2_ACT_DOWN, PS2_ACT_LEFT, PS2_ACT_RIGHT
+        };
+        uint8_t visited[PS2_MENU_TOUCH_MAX_ITEMS];
+        int first_act[PS2_MENU_TOUCH_MAX_ITEMS];
+        int queue[PS2_MENU_TOUCH_MAX_ITEMS];
+        memset(visited, 0, sizeof visited);
+        memset(first_act, 0, sizeof first_act);
+        int head = 0, tail = 0;
+        visited[cur] = 1;
+        queue[tail++] = cur;
+        while (head < tail) {
+            int u = queue[head++];
+            const ps2_menu_touch_item *iu = by_idx[u];
+            if (!iu) continue;
+            for (int d = 0; d < 4; d++) {
+                int v = (int)iu->nav[d];
+                if (v < 0 || v >= PS2_MENU_TOUCH_MAX_ITEMS || !by_idx[v] || !by_idx[v]->enabled) {
+                    continue;
+                }
+                if (visited[v]) continue;
+                int act = (u == cur) ? kDirActs[d] : first_act[u];
+                if (v == target) return act;
+                visited[v] = 1;
+                first_act[v] = act;
+                if (tail < PS2_MENU_TOUCH_MAX_ITEMS) queue[tail++] = v;
+            }
+        }
+        float cx0 = 0.5f * (by_idx[cur]->x0 + by_idx[cur]->x1);
+        float cy0 = 0.5f * (by_idx[cur]->y0 + by_idx[cur]->y1);
+        float cx1 = 0.5f * (by_idx[target]->x0 + by_idx[target]->x1);
+        float cy1 = 0.5f * (by_idx[target]->y0 + by_idx[target]->y1);
+        float dx = cx1 - cx0;
+        float dy = cy1 - cy0;
+        if (fabsf(dx) > fabsf(dy)) {
+            return (dx > 0.0f) ? PS2_ACT_RIGHT : PS2_ACT_LEFT;
+        }
+        return (dy > 0.0f) ? PS2_ACT_DOWN : PS2_ACT_UP;
+    }
 
     uint8_t present[PS2_MENU_TOUCH_MAX_ITEMS];
     uint8_t enabled[PS2_MENU_TOUCH_MAX_ITEMS];
@@ -370,6 +546,195 @@ static int menu_touch_supported(void) {
 
 /* ---- Public API ---- */
 
+void ps2_menu_touch_publish_input(uint32_t ctrl, int depth, int max_idx,
+                                  int sel, int clear_flight) {
+    if (!menu_touch_supported()) return;
+    u64 now = ps2_kernel_vblank_count();
+    if (clear_flight) {
+        atomic_store_explicit(&g_menu_override_field, now, memory_order_relaxed);
+        atomic_store_explicit(&g_flight_field, 0u, memory_order_relaxed);
+    }
+    u16 host_btns = ps2_pad_host_buttons(0);
+    pthread_mutex_lock(&g_lock);
+    g_input_field = now;
+    g_active_ctrl = ctrl;
+    g_active_depth = depth;
+    g_active_max = max_idx;
+    g_active_sel = sel;
+    if (g_step_phase == STEP_NAV_PRESS || g_step_phase == STEP_MOVE_PRESS) {
+        u16 mask = act_pad_mask(g_step_move_act);
+        if (mask && (host_btns & mask) != 0u) g_step_press_seen++;
+    } else if (g_step_phase == STEP_NAV_RELEASE || g_step_phase == STEP_MOVE_RELEASE ||
+               g_step_phase == STEP_CONFIRM_DELAY) {
+        u16 mask = act_pad_mask(g_step_move_act);
+        if (mask && (host_btns & mask) == 0u) g_step_zero_seen = 1;
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+void ps2_menu_touch_set_jump_mode(int mode) {
+    if (mode < PS2_MENU_JUMP_NONE || mode > PS2_MENU_JUMP_FOCUS_HOOK) {
+        mode = PS2_MENU_JUMP_NONE;
+    }
+    pthread_mutex_lock(&g_lock);
+    if (g_jump_mode != mode) {
+        g_jump_mode = mode;
+        g_nav_target_valid = 0;
+        g_nav_target_idx = -1;
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+int ps2_menu_touch_consume_direct_sel(uint32_t ctrl, int depth, int max_idx) {
+    if (!menu_touch_supported()) return -1;
+    u64 now = ps2_kernel_vblank_count();
+    int ret = -1;
+    pthread_mutex_lock(&g_lock);
+    if (g_jump_mode == PS2_MENU_JUMP_DIRECT_SEL &&
+        g_nav_target_valid &&
+        g_nav_target_ctrl == ctrl &&
+        g_nav_target_depth == depth &&
+        g_nav_target_idx >= 0 &&
+        g_nav_target_idx <= max_idx) {
+        ret = g_nav_target_idx;
+        g_nav_target_valid = 0;
+        g_nav_target_idx = -1;
+        g_active_sel = ret;
+        if (g_nav_confirm_pending) {
+            g_nav_confirm_pending = 0;
+            g_step_phase = STEP_CONFIRM_PRESS;
+            g_step_target_ctrl = ctrl;
+            g_step_target_depth = depth;
+            g_step_target_idx = ret;
+            g_step_start_field = now;
+            g_step_phase_field = now;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return ret;
+}
+
+int ps2_menu_touch_consume_focus_jump(uint32_t ctrl, int depth) {
+    if (!menu_touch_supported()) return -1;
+    int ret = -1;
+    pthread_mutex_lock(&g_lock);
+    if (g_jump_mode == PS2_MENU_JUMP_FOCUS_HOOK &&
+        g_nav_target_valid &&
+        g_nav_target_ctrl == ctrl &&
+        g_nav_target_depth == depth &&
+        g_nav_target_idx >= 0 &&
+        g_nav_target_idx <= g_active_max) {
+        ret = g_nav_target_idx;
+        g_nav_target_valid = 0;
+        g_nav_target_idx = -1;
+        g_step_target_idx = ret;
+    }
+    pthread_mutex_unlock(&g_lock);
+    return ret;
+}
+void ps2_menu_touch_draw_begin(int draw_depth) {
+    g_work_count = 0;
+    g_work_draw_depth = draw_depth;
+}
+
+void ps2_menu_touch_draw_add_item_ex(uint8_t depth, uint8_t index,
+                                     uint8_t enabled, uint8_t selected,
+                                     float x0, float y0, float x1, float y1,
+                                     uint32_t level_addr, uint32_t node_addr,
+                                     const char *label, const int16_t nav[4]) {
+    if (!menu_touch_supported() || g_work_count >= PS2_MENU_TOUCH_MAX_ITEMS) return;
+    ps2_menu_touch_item *dst = &g_work_items[g_work_count++];
+    dst->depth = depth;
+    dst->index = index;
+    dst->enabled = enabled;
+    dst->selected = selected;
+    dst->x0 = x0;
+    dst->y0 = y0;
+    dst->x1 = x1;
+    dst->y1 = y1;
+    dst->level_addr = level_addr;
+    dst->node_addr = node_addr;
+    if (nav) {
+        for (int i = 0; i < 4; i++) dst->nav[i] = nav[i];
+    } else {
+        for (int i = 0; i < 4; i++) dst->nav[i] = -1;
+    }
+    if (label && label[0]) {
+        size_t n = strlen(label);
+        if (n > 31u) n = 31u;
+        memcpy(dst->label, label, n);
+        dst->label[n] = '\0';
+    } else {
+        dst->label[0] = '\0';
+    }
+}
+
+void ps2_menu_touch_draw_add_item(uint8_t depth, uint8_t index,
+                                  uint8_t enabled, uint8_t selected,
+                                  float x0, float y0, float x1, float y1,
+                                  uint32_t level_addr, uint32_t node_addr,
+                                  const char *label) {
+    ps2_menu_touch_draw_add_item_ex(depth, index, enabled, selected,
+                                    x0, y0, x1, y1,
+                                    level_addr, node_addr, label, NULL);
+}
+
+void ps2_menu_touch_draw_end(void) {
+    if (!menu_touch_supported()) return;
+    u64 now = ps2_kernel_vblank_count();
+    pthread_mutex_lock(&g_lock);
+    if (g_work_count > 0) {
+        memcpy(g_pub_items, g_work_items, (size_t)g_work_count * sizeof(ps2_menu_touch_item));
+    }
+    g_pub_count = g_work_count;
+    g_pub_field = now;
+    pthread_mutex_unlock(&g_lock);
+}
+
+void ps2_menu_touch_note_flight_active(void) {
+    atomic_store_explicit(&g_flight_field, ps2_kernel_vblank_count(), memory_order_relaxed);
+}
+
+int ps2_menu_touch_report_title_prompt(int is_arcade, float alpha,
+                                       float gx0, float gy0,
+                                       float gx1, float gy1) {
+    if (!menu_touch_supported()) return 0;
+    if (!isfinite(alpha) || alpha < 0.0f) alpha = 0.0f;
+    if (alpha > 1.0f) alpha = 1.0f;
+
+    int rep = atomic_load_explicit(&g_prompt_replace_on, memory_order_relaxed);
+    u64 now = ps2_kernel_vblank_count();
+
+    pthread_mutex_lock(&g_lock);
+    g_title_prompt.active = 1;
+    g_title_prompt.is_arcade = is_arcade ? 1 : 0;
+    g_title_prompt.suppressed = rep;
+    g_title_prompt.alpha = alpha;
+    g_title_prompt.gx0 = gx0;
+    g_title_prompt.gy0 = gy0;
+    g_title_prompt.gx1 = gx1;
+    g_title_prompt.gy1 = gy1;
+    g_title_prompt.last_field = now;
+    pthread_mutex_unlock(&g_lock);
+    return rep;
+}
+
+void ps2_menu_touch_note_scene_direct(int screen_mode, int is_arcade, int is_boot_mc_check) {
+    if (!menu_touch_supported()) return;
+    u64 now = ps2_kernel_vblank_count();
+    atomic_store_explicit(&g_direct_seen, 1, memory_order_relaxed);
+    atomic_store_explicit(&g_direct_mode, screen_mode, memory_order_relaxed);
+    atomic_store_explicit(&g_direct_arcade, is_arcade ? 1 : 0, memory_order_relaxed);
+    atomic_store_explicit(&g_direct_field, now, memory_order_relaxed);
+    if (screen_mode == PS2_TOUCH_SCREEN_BOOT && is_boot_mc_check) {
+        u64 expected = 0u;
+        atomic_compare_exchange_strong_explicit(&g_direct_mc_start_field, &expected, now,
+                                                memory_order_relaxed, memory_order_relaxed);
+    } else {
+        atomic_store_explicit(&g_direct_mc_start_field, 0u, memory_order_relaxed);
+    }
+}
+
 void ps2_menu_touch_note_scene(uint32_t obj, uint32_t tab,
                                uint32_t major, uint32_t minor, uint32_t fn) {
     (void)obj;
@@ -395,6 +760,37 @@ int ps2_menu_touch_screen_mode(void) {
     u64 now = ps2_kernel_vblank_count();
     if (in_flight_now(now)) return PS2_TOUCH_SCREEN_NORMAL;
     if (ps2_menu_touch_is_active()) return PS2_TOUCH_SCREEN_NORMAL;
+
+    if (atomic_load_explicit(&g_direct_seen, memory_order_relaxed)) {
+        int dm = atomic_load_explicit(&g_direct_mode, memory_order_relaxed);
+        u64 df = atomic_load_explicit(&g_direct_field, memory_order_relaxed);
+        int dfresh = (now <= df + 12u) ? 1 : 0;
+
+        if (dfresh && dm == PS2_TOUCH_SCREEN_TITLE) {
+            return PS2_TOUCH_SCREEN_TITLE;
+        }
+
+        pthread_mutex_lock(&g_lock);
+        u64 tp_field = g_title_prompt.last_field;
+        pthread_mutex_unlock(&g_lock);
+        if (tp_field > 0u && now <= tp_field + 8u) {
+            return PS2_TOUCH_SCREEN_TITLE;
+        }
+
+        if (ps2_perf_ipu_active() || (dfresh && dm == PS2_TOUCH_SCREEN_FMV)) {
+            return PS2_TOUCH_SCREEN_FMV;
+        }
+
+        if (dfresh && dm == PS2_TOUCH_SCREEN_BOOT) {
+            u64 mc0 = atomic_load_explicit(&g_direct_mc_start_field, memory_order_relaxed);
+            if (mc0 > 0u && now > mc0 + 90u) {
+                return PS2_TOUCH_SCREEN_NORMAL;
+            }
+            return PS2_TOUCH_SCREEN_BOOT;
+        }
+
+        return PS2_TOUCH_SCREEN_NORMAL;
+    }
 
     int ui_seen  = atomic_load_explicit(&g_ui_seen, memory_order_relaxed);
     u32 ui_major = atomic_load_explicit(&g_ui_major, memory_order_relaxed);
@@ -437,6 +833,13 @@ int ps2_menu_touch_screen_mode(void) {
 int ps2_menu_touch_is_arcade_title(void) {
     if (!menu_touch_supported()) return 0;
     u64 now = ps2_kernel_vblank_count();
+    if (atomic_load_explicit(&g_direct_seen, memory_order_relaxed)) {
+        int dm = atomic_load_explicit(&g_direct_mode, memory_order_relaxed);
+        u64 df = atomic_load_explicit(&g_direct_field, memory_order_relaxed);
+        if (now <= df + 12u && dm == PS2_TOUCH_SCREEN_TITLE) {
+            return atomic_load_explicit(&g_direct_arcade, memory_order_relaxed) ? 1 : 0;
+        }
+    }
     int ui_seen  = atomic_load_explicit(&g_ui_seen, memory_order_relaxed);
     u32 ui_major = atomic_load_explicit(&g_ui_major, memory_order_relaxed);
     u64 ui_field = atomic_load_explicit(&g_ui_field, memory_order_relaxed);
@@ -624,7 +1027,11 @@ int ps2_menu_touch_trigger(const ps2_menu_touch_hit *hit) {
 
     g_step_start_field = now;
     g_step_phase_field = now;
+    g_step_press_seen = 0;
+    g_step_zero_seen = 0;
     g_step_count = 0;
+    g_step_target_ctrl = g_active_ctrl;
+    nav_queue_clear_locked();
 
     if (hit->depth < g_active_depth) {
         g_step_phase = STEP_BACK_PRESS;
@@ -635,6 +1042,22 @@ int ps2_menu_touch_trigger(const ps2_menu_touch_hit *hit) {
         g_step_target_idx = hit->index;
         if (hit->index == g_active_sel) {
             g_step_phase = STEP_CONFIRM_PRESS;
+        } else if (g_jump_mode == PS2_MENU_JUMP_DIRECT_SEL) {
+            g_nav_target_valid = 1;
+            g_nav_target_ctrl = g_active_ctrl;
+            g_nav_target_depth = hit->depth;
+            g_nav_target_idx = hit->index;
+            g_nav_confirm_pending = 1;
+            g_step_phase = STEP_IDLE;
+        } else if (g_jump_mode == PS2_MENU_JUMP_FOCUS_HOOK) {
+            g_nav_target_valid = 1;
+            g_nav_target_ctrl = g_active_ctrl;
+            g_nav_target_depth = hit->depth;
+            g_nav_target_idx = hit->index;
+            g_nav_confirm_pending = 1;
+            g_step_phase = STEP_NAV_PRESS;
+            g_step_move_act = first_valid_edge_locked(g_active_sel, hit->depth, hit->index);
+            g_step_sel_before = g_active_sel;
         } else {
             g_step_phase = STEP_MOVE_PRESS;
             g_step_move_act = compute_move_dir_locked(g_active_sel, hit->index, hit->depth);
@@ -648,11 +1071,177 @@ int ps2_menu_touch_trigger(const ps2_menu_touch_hit *hit) {
     return 1;
 }
 
+void ps2_menu_touch_trigger_nav(int dir_act) {
+    if (!menu_touch_supported()) return;
+    if (dir_act != PS2_ACT_UP && dir_act != PS2_ACT_DOWN &&
+        dir_act != PS2_ACT_LEFT && dir_act != PS2_ACT_RIGHT) {
+        return;
+    }
+    u64 now = ps2_kernel_vblank_count();
+    u16 clear_mask = 0u;
+    pthread_mutex_lock(&g_lock);
+    if (!active_locked(now)) {
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
+    if (g_jump_mode == PS2_MENU_JUMP_DIRECT_SEL) {
+        int base = (g_nav_target_valid && g_nav_target_ctrl == g_active_ctrl &&
+                    g_nav_target_depth == g_active_depth)
+                 ? g_nav_target_idx : g_active_sel;
+        int next = step_item_locked(base, g_active_depth, dir_act);
+        if (next >= 0) {
+            g_nav_target_valid = 1;
+            g_nav_target_ctrl = g_active_ctrl;
+            g_nav_target_depth = g_active_depth;
+            g_nav_target_idx = next;
+        }
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
+    if (g_jump_mode == PS2_MENU_JUMP_FOCUS_HOOK) {
+        if (g_step_phase == STEP_CONFIRM_PRESS || g_step_phase == STEP_BACK_PRESS) {
+            pthread_mutex_unlock(&g_lock);
+            return;
+        }
+        int base = (g_nav_target_valid && g_nav_target_ctrl == g_active_ctrl &&
+                    g_nav_target_depth == g_active_depth)
+                 ? g_nav_target_idx : g_active_sel;
+        int next = step_item_locked(base, g_active_depth, dir_act);
+        if (next < 0) {
+            pthread_mutex_unlock(&g_lock);
+            return;
+        }
+        g_nav_target_valid = 1;
+        g_nav_target_ctrl = g_active_ctrl;
+        g_nav_target_depth = g_active_depth;
+        g_nav_target_idx = next;
+        if (g_step_phase != STEP_NAV_PRESS && g_step_phase != STEP_NAV_RELEASE) {
+            g_step_phase = STEP_NAV_PRESS;
+            g_step_move_act = first_valid_edge_locked(g_active_sel, g_active_depth, next);
+            g_step_sel_before = g_active_sel;
+            g_step_target_ctrl = g_active_ctrl;
+            g_step_target_depth = g_active_depth;
+            g_step_target_idx = next;
+            g_step_count = 0;
+            g_step_start_field = now;
+            g_step_phase_field = now;
+            g_step_press_seen = 0;
+            g_step_zero_seen = 0;
+        } else if (next == g_active_sel) {
+            clear_mask = act_pad_mask(g_step_move_act);
+            g_nav_target_valid = 0;
+            g_nav_target_idx = -1;
+            g_step_phase = STEP_IDLE;
+        }
+        pthread_mutex_unlock(&g_lock);
+        if (clear_mask) ps2_pad_clear_seen_mask(0, clear_mask);
+        return;
+    }
+    if (g_step_phase == STEP_NAV_PRESS || g_step_phase == STEP_NAV_RELEASE) {
+        if (g_active_ctrl == g_step_target_ctrl && g_active_depth == g_step_target_depth) {
+            int opp = nav_opposite_act(dir_act);
+            if (opp >= 0 && nav_queue_has_locked(opp)) {
+                nav_queue_clear_locked();
+            }
+            if (g_step_phase == STEP_NAV_PRESS && g_step_move_act == opp) {
+                clear_mask = act_pad_mask(opp);
+                if (g_step_press_seen == 0) {
+                    /* Opposite press has not been consumed by the game yet; flip immediately. */
+                    nav_queue_clear_locked();
+                    g_step_move_act = dir_act;
+                    g_step_sel_before = g_active_sel;
+                    g_step_phase_field = now;
+                    g_step_press_seen = 0;
+                    g_step_zero_seen = 0;
+                } else {
+                    /* Release the consumed opposite press cleanly, then move in dir_act. */
+                    nav_queue_clear_locked();
+                    nav_queue_push_locked(dir_act);
+                    g_step_phase = STEP_NAV_RELEASE;
+                    g_step_phase_field = now;
+                    g_step_zero_seen = 0;
+                }
+            } else {
+                int sim_sel = g_active_sel;
+                if (g_step_phase == STEP_NAV_PRESS) {
+                    int stepped = step_item_locked(sim_sel, g_active_depth, g_step_move_act);
+                    if (stepped >= 0) sim_sel = stepped;
+                }
+                for (int i = 0; i < g_nav_count; i++) {
+                    int qi = (g_nav_head + i) % PS2_MENU_NAV_QUEUE_CAP;
+                    int stepped = step_item_locked(sim_sel, g_active_depth, (int)g_nav_queue[qi]);
+                    if (stepped >= 0) sim_sel = stepped;
+                }
+                if (step_item_locked(sim_sel, g_active_depth, dir_act) >= 0) {
+                    nav_queue_push_locked(dir_act);
+                }
+            }
+            pthread_mutex_unlock(&g_lock);
+            if (clear_mask) ps2_pad_clear_seen_mask(0, clear_mask);
+            return;
+        }
+    }
+    if (g_step_phase == STEP_CONFIRM_PRESS || g_step_phase == STEP_BACK_PRESS) {
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
+    if (step_item_locked(g_active_sel, g_active_depth, dir_act) < 0) {
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
+    nav_queue_clear_locked();
+    g_step_phase = STEP_NAV_PRESS;
+    g_step_move_act = dir_act;
+    g_step_sel_before = g_active_sel;
+    g_step_target_ctrl = g_active_ctrl;
+    g_step_target_depth = g_active_depth;
+    g_step_target_idx = -1;
+    g_step_count = 0;
+    g_step_start_field = now;
+    g_step_phase_field = now;
+    g_step_press_seen = 0;
+    g_step_zero_seen = 0;
+    pthread_mutex_unlock(&g_lock);
+}
+
+void ps2_menu_touch_trigger_confirm(void) {
+    if (!menu_touch_supported()) return;
+    u64 now = ps2_kernel_vblank_count();
+    pthread_mutex_lock(&g_lock);
+    if (!active_locked(now)) {
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
+    if (g_nav_target_valid || g_step_phase == STEP_NAV_PRESS || g_step_phase == STEP_NAV_RELEASE) {
+        if (g_active_ctrl == g_step_target_ctrl && g_active_depth == g_step_target_depth) {
+            g_nav_confirm_pending = 1;
+            pthread_mutex_unlock(&g_lock);
+            return;
+        }
+        if (g_nav_target_valid && g_active_ctrl == g_nav_target_ctrl &&
+            g_active_depth == g_nav_target_depth) {
+            g_nav_confirm_pending = 1;
+            pthread_mutex_unlock(&g_lock);
+            return;
+        }
+    }
+    nav_queue_clear_locked();
+    g_step_phase = STEP_CONFIRM_PRESS;
+    g_step_target_ctrl = g_active_ctrl;
+    g_step_target_depth = g_active_depth;
+    g_step_target_idx = g_active_sel;
+    g_step_count = 0;
+    g_step_start_field = now;
+    g_step_phase_field = now;
+    pthread_mutex_unlock(&g_lock);
+}
+
 void ps2_menu_touch_trigger_back(void) {
     if (!menu_touch_supported()) return;
     u64 now = ps2_kernel_vblank_count();
     pthread_mutex_lock(&g_lock);
     if (active_locked(now)) {
+        nav_queue_clear_locked();
         g_step_phase = STEP_BACK_PRESS;
         g_step_start_field = now;
         g_step_phase_field = now;
@@ -664,17 +1253,28 @@ void ps2_menu_touch_trigger_back(void) {
 }
 
 void ps2_menu_touch_cancel(void) {
+    u16 clear_mask = 0u;
     pthread_mutex_lock(&g_lock);
+    if (g_step_phase == STEP_NAV_PRESS || g_step_phase == STEP_NAV_RELEASE ||
+        g_step_phase == STEP_MOVE_PRESS || g_step_phase == STEP_MOVE_RELEASE ||
+        g_step_phase == STEP_CONFIRM_DELAY) {
+        clear_mask = act_pad_mask(g_step_move_act);
+    }
+    nav_queue_clear_locked();
     g_step_phase = STEP_IDLE;
     g_step_target_depth = -1;
     g_step_target_idx = -1;
     g_step_count = 0;
+    g_step_press_seen = 0;
+    g_step_zero_seen = 0;
     pthread_mutex_unlock(&g_lock);
+    if (clear_mask) ps2_pad_clear_seen_mask(0, clear_mask);
 }
 
 void ps2_menu_touch_apply(float value[PS2_ACT_COUNT]) {
     if (!value || !menu_touch_supported()) return;
     u64 now = ps2_kernel_vblank_count();
+    u16 clear_mask = 0u;
 
     pthread_mutex_lock(&g_lock);
     if (g_step_phase == STEP_IDLE) {
@@ -686,19 +1286,26 @@ void ps2_menu_touch_apply(float value[PS2_ACT_COUNT]) {
 
     switch (g_step_phase) {
     case STEP_MOVE_PRESS:
-        if (!act || g_active_depth != g_step_target_depth ||
+        if (!act || g_active_ctrl != g_step_target_ctrl ||
+            g_active_depth != g_step_target_depth ||
             g_step_count >= 24 || (now - g_step_start_field) > 120u) {
+            clear_mask = act_pad_mask(g_step_move_act);
             g_step_phase = STEP_IDLE;
             break;
         }
         if (g_active_sel == g_step_target_idx) {
+            clear_mask = act_pad_mask(g_step_move_act);
             g_step_phase = STEP_CONFIRM_DELAY;
             g_step_phase_field = now;
+            g_step_zero_seen = 0;
             break;
         }
-        if (g_active_sel != g_step_sel_before || (now - g_step_phase_field) >= 4u) {
+        if (g_active_sel != g_step_sel_before || g_step_press_seen >= 2 ||
+            (now - g_step_phase_field) >= 3u) {
+            clear_mask = act_pad_mask(g_step_move_act);
             g_step_phase = STEP_MOVE_RELEASE;
             g_step_phase_field = now;
+            g_step_zero_seen = 0;
             g_step_count++;
             break;
         }
@@ -708,12 +1315,14 @@ void ps2_menu_touch_apply(float value[PS2_ACT_COUNT]) {
         break;
 
     case STEP_MOVE_RELEASE:
-        if (!act || g_active_depth != g_step_target_depth ||
+        if (!act || g_active_ctrl != g_step_target_ctrl ||
+            g_active_depth != g_step_target_depth ||
             g_step_count >= 24 || (now - g_step_start_field) > 120u) {
+            clear_mask = act_pad_mask(g_step_move_act);
             g_step_phase = STEP_IDLE;
             break;
         }
-        if ((now - g_step_phase_field) < 2u) {
+        if (!g_step_zero_seen && (now - g_step_phase_field) < 3u) {
             break;
         }
         if (g_active_sel == g_step_target_idx) {
@@ -724,6 +1333,8 @@ void ps2_menu_touch_apply(float value[PS2_ACT_COUNT]) {
             g_step_sel_before = g_active_sel;
             g_step_phase = STEP_MOVE_PRESS;
             g_step_phase_field = now;
+            g_step_press_seen = 0;
+            g_step_zero_seen = 0;
             if (g_step_move_act >= 0 && g_step_move_act < PS2_ACT_COUNT) {
                 if (value[g_step_move_act] < 1.0f) value[g_step_move_act] = 1.0f;
             }
@@ -731,11 +1342,12 @@ void ps2_menu_touch_apply(float value[PS2_ACT_COUNT]) {
         break;
 
     case STEP_CONFIRM_DELAY:
-        if (!act || g_active_depth != g_step_target_depth) {
+        if (!act || g_active_ctrl != g_step_target_ctrl ||
+            g_active_depth != g_step_target_depth) {
             g_step_phase = STEP_IDLE;
             break;
         }
-        if ((now - g_step_phase_field) >= 2u) {
+        if (g_step_zero_seen || (now - g_step_phase_field) >= 2u) {
             g_step_phase = STEP_CONFIRM_PRESS;
             g_step_phase_field = now;
             if (value[PS2_ACT_CROSS] < 1.0f) value[PS2_ACT_CROSS] = 1.0f;
@@ -758,10 +1370,87 @@ void ps2_menu_touch_apply(float value[PS2_ACT_COUNT]) {
         }
         break;
 
+    case STEP_NAV_PRESS:
+        if (!act || g_active_ctrl != g_step_target_ctrl ||
+            g_active_depth != g_step_target_depth) {
+            clear_mask = act_pad_mask(g_step_move_act);
+            nav_queue_clear_locked();
+            g_step_phase = STEP_IDLE;
+            break;
+        }
+        if (g_active_sel != g_step_sel_before || g_step_press_seen >= 2 ||
+            (now - g_step_phase_field) >= 3u) {
+            clear_mask = act_pad_mask(g_step_move_act);
+            if (g_nav_confirm_pending && !g_nav_target_valid &&
+                (g_step_target_idx < 0 || g_active_sel == g_step_target_idx)) {
+                g_nav_confirm_pending = 0;
+                g_step_phase = STEP_CONFIRM_PRESS;
+                g_step_phase_field = now;
+                if (value[PS2_ACT_CROSS] < 1.0f) value[PS2_ACT_CROSS] = 1.0f;
+                break;
+            }
+            g_step_phase = STEP_NAV_RELEASE;
+            g_step_phase_field = now;
+            g_step_zero_seen = 0;
+            break;
+        }
+        if (g_step_move_act >= 0 && g_step_move_act < PS2_ACT_COUNT) {
+            if (value[g_step_move_act] < 1.0f) value[g_step_move_act] = 1.0f;
+        }
+        break;
+
+    case STEP_NAV_RELEASE:
+        if (!act || g_active_ctrl != g_step_target_ctrl ||
+            g_active_depth != g_step_target_depth) {
+            clear_mask = act_pad_mask(g_step_move_act);
+            nav_queue_clear_locked();
+            g_step_phase = STEP_IDLE;
+            break;
+        }
+        if (!g_step_zero_seen && (now - g_step_phase_field) < 3u) {
+            break;
+        }
+        if (g_jump_mode == PS2_MENU_JUMP_FOCUS_HOOK && g_nav_target_valid &&
+            g_nav_target_idx >= 0 && g_nav_target_idx != g_active_sel) {
+            int next_act = first_valid_edge_locked(g_active_sel, g_active_depth, g_nav_target_idx);
+            g_step_move_act = next_act;
+            g_step_sel_before = g_active_sel;
+            g_step_target_idx = g_nav_target_idx;
+            g_step_phase = STEP_NAV_PRESS;
+            g_step_phase_field = now;
+            g_step_press_seen = 0;
+            g_step_zero_seen = 0;
+            if (next_act >= 0 && next_act < PS2_ACT_COUNT && value[next_act] < 1.0f) {
+                value[next_act] = 1.0f;
+            }
+            break;
+        }
+        {
+            int next_act = nav_queue_pop_locked();
+            if (next_act >= 0 && next_act < PS2_ACT_COUNT) {
+                g_step_move_act = next_act;
+                g_step_sel_before = g_active_sel;
+                g_step_phase = STEP_NAV_PRESS;
+                g_step_phase_field = now;
+                g_step_press_seen = 0;
+                g_step_zero_seen = 0;
+                if (value[next_act] < 1.0f) value[next_act] = 1.0f;
+            } else if (g_nav_confirm_pending) {
+                g_nav_confirm_pending = 0;
+                g_step_phase = STEP_CONFIRM_PRESS;
+                g_step_phase_field = now;
+                if (value[PS2_ACT_CROSS] < 1.0f) value[PS2_ACT_CROSS] = 1.0f;
+            } else {
+                g_step_phase = STEP_IDLE;
+            }
+        }
+        break;
+
     case STEP_IDLE:
     default:
         break;
     }
 
     pthread_mutex_unlock(&g_lock);
+    if (clear_mask) ps2_pad_clear_seen_mask(0, clear_mask);
 }

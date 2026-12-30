@@ -23,6 +23,7 @@ typedef struct {
     float    x0, y0, x1, y1;
     uint32_t level_addr;
     uint32_t node_addr;
+    int16_t  nav[4]; /* optional 4-way next index [UP, DOWN, LEFT, RIGHT]; -1 = none/linear */
     char     label[32];
 } ps2_menu_touch_item;
 
@@ -69,6 +70,34 @@ typedef struct {
 
 void ps2_menu_touch_note_scene(uint32_t obj, uint32_t tab,
                                uint32_t major, uint32_t minor, uint32_t fn);
+void ps2_menu_touch_note_scene_direct(int screen_mode, int is_arcade, int is_boot_mc_check);
+void ps2_menu_touch_note_flight_active(void);
+int  ps2_menu_touch_report_title_prompt(int is_arcade, float alpha,
+                                        float gx0, float gy0,
+                                        float gx1, float gy1);
+typedef enum {
+    PS2_MENU_JUMP_NONE = 0,
+    PS2_MENU_JUMP_DIRECT_SEL = 1,
+    PS2_MENU_JUMP_FOCUS_HOOK = 2
+} ps2_menu_jump_mode;
+
+void ps2_menu_touch_publish_input(uint32_t ctrl, int depth, int max_idx,
+                                  int sel, int clear_flight);
+void ps2_menu_touch_set_jump_mode(int mode);
+int  ps2_menu_touch_consume_direct_sel(uint32_t ctrl, int depth, int max_idx);
+int  ps2_menu_touch_consume_focus_jump(uint32_t ctrl, int depth);
+void ps2_menu_touch_draw_begin(int draw_depth);
+void ps2_menu_touch_draw_add_item(uint8_t depth, uint8_t index,
+                                  uint8_t enabled, uint8_t selected,
+                                  float x0, float y0, float x1, float y1,
+                                  uint32_t level_addr, uint32_t node_addr,
+                                  const char *label);
+void ps2_menu_touch_draw_add_item_ex(uint8_t depth, uint8_t index,
+                                     uint8_t enabled, uint8_t selected,
+                                     float x0, float y0, float x1, float y1,
+                                     uint32_t level_addr, uint32_t node_addr,
+                                     const char *label, const int16_t nav[4]);
+void ps2_menu_touch_draw_end(void);
 int  ps2_menu_touch_screen_mode(void);
 int  ps2_menu_touch_is_arcade_title(void);
 const char *ps2_menu_touch_screen_mode_name(int mode);
@@ -88,6 +117,8 @@ int  ps2_menu_touch_item_host_rect(const ps2_menu_touch_item *item,
                                    float *hx0, float *hy0,
                                    float *hx1, float *hy1);
 int  ps2_menu_touch_trigger(const ps2_menu_touch_hit *hit);
+void ps2_menu_touch_trigger_nav(int dir_act);
+void ps2_menu_touch_trigger_confirm(void);
 void ps2_menu_touch_trigger_back(void);
 void ps2_menu_touch_cancel(void);
 void ps2_menu_touch_apply(float value[PS2_ACT_COUNT]);

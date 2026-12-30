@@ -7,6 +7,9 @@
 #include "ps2_aspect.h"
 #include "ps2_runtime.h"
 #include "ps2_settings.h"
+#ifdef PS2_CLEANROOM
+#include "ps2_title_profile.h"
+#endif
 
 #include <math.h>
 #include <pthread.h>
@@ -288,35 +291,27 @@ void ps2_cam_touch_get_state(ps2_cam_touch_state *out) {
     pthread_mutex_unlock(&g_lock);
 }
 
-/* ---- Cleanroom Hook at 0x00126168 (EE Thread, 60 Hz) ---- */
-void hook_cam_touch_flight(ps2_ctx *ctx) {
-    u32 s4 = ctx->r[20].uw[0];
-    u32 sp = ctx->r[29].uw[0];
-    u32 fp = ctx->r[30].uw[0];
+/* ---- Title-Agnostic Flight Camera Core (EE Thread, 60 Hz) ---- */
+int ps2_cam_touch_step_flight(const ps2_cam_flight_frame *in,
+                              float *out_pitch_rad, float *out_yaw_rad) {
+    if (!in || !out_pitch_rad || !out_yaw_rad) return 0;
 
-    if (s4 < 0x00100000u || s4 + 336u >= PS2_RAM_SIZE) return;
-    if (sp < 0x00100000u || sp + 1320u >= PS2_RAM_SIZE) return;
-
-    u8 view_mode = ps2_r8(s4 + 314u);
-    u8 on_ground = ps2_r8(s4 + 321u);
-    u32 target_look = ps2_r32(sp + 1312u);
-    int locked = (fp != 0u) ? 1 : 0;
-    float game_pitch = rd_f32(s4 + 240u);
-    float game_yaw = rd_f32(s4 + 244u);
+    int view_mode = in->view_mode;
+    int on_ground = in->on_ground;
 
     atomic_store_explicit(&g_last_field, ps2_kernel_vblank_count(), memory_order_relaxed);
     atomic_store_explicit(&g_last_ee_frame, ps2_aspect_ee_frame_seq(), memory_order_relaxed);
 
     pthread_mutex_lock(&g_lock);
-    g_last_s4 = s4;
-    g_last_view_mode = (int)view_mode;
-    g_last_on_ground = (int)on_ground;
-    g_last_target_look = (target_look != 0u) ? 1 : 0;
-    g_last_locked = locked;
-    g_last_game_pitch = game_pitch;
-    g_last_game_yaw = game_yaw;
+    g_last_s4 = in->cam_ptr;
+    g_last_view_mode = view_mode;
+    g_last_on_ground = on_ground;
+    g_last_target_look = in->target_look ? 1 : 0;
+    g_last_locked = in->locked ? 1 : 0;
+    g_last_game_pitch = in->game_pitch_rad;
+    g_last_game_yaw = in->game_yaw_rad;
 
-    if (target_look != 0u || locked) {
+    if (in->target_look || in->locked) {
         g_yaw_rad = 0.0f;
         g_pitch_rad = 0.0f;
         g_virt_yaw_rad = 0.0f;
@@ -326,12 +321,12 @@ void hook_cam_touch_flight(ps2_ctx *ctx) {
         g_returning = 0;
         g_override_active = 0;
         pthread_mutex_unlock(&g_lock);
-        return;
+        return 0;
     }
 
     if (!g_override_active) {
         pthread_mutex_unlock(&g_lock);
-        return;
+        return 0;
     }
 
     const int sync_on = (ps2_cfg.gyro_limit_sync != 0 && g_gyro_overshoot_ok) ? 1 : 0;
@@ -343,15 +338,14 @@ void hook_cam_touch_flight(ps2_ctx *ctx) {
     sens = clampf_cam(sens, 0.30f, 3.00f);
     const float cap_cam_rad = clampf_cam(cap_dev_deg * sens, 1.0f, CAM_GYRO_OVERSHOOT_CAM_MAX_DEG) * CAM_DEG2RAD;
 
-    if (view_mode == 2u) {
-        /* Cockpit: respect per-aircraft canopy yaw & downward sill curve (degrees in s4).
-         * Matches flight camera math at 0x00125D08..0x00125E6C:
+    if (view_mode == 2) {
+        /* Cockpit: respect per-aircraft canopy yaw & downward sill curve (degrees).
          *   pitch > 0 looks UP (up to +PI/2 = +90 deg),
          *   pitch < 0 looks DOWN (clamped to piecewise-linear dashboard/sill limit). */
-        float raw_pos = rd_f32(s4 + 60u);
-        float raw_neg = rd_f32(s4 + 100u);
-        float max_pos_deg = isfinite(raw_pos) ? clampf_cam(raw_pos, 30.0f, 175.0f) : 120.0f;
-        float max_neg_deg = isfinite(raw_neg) ? clampf_cam(raw_neg, 30.0f, 175.0f) : 120.0f;
+        float max_pos_deg = (in->has_cockpit_curve && isfinite(in->max_pos_yaw_deg))
+            ? clampf_cam(in->max_pos_yaw_deg, 30.0f, 175.0f) : 120.0f;
+        float max_neg_deg = (in->has_cockpit_curve && isfinite(in->max_neg_yaw_deg))
+            ? clampf_cam(in->max_neg_yaw_deg, 30.0f, 175.0f) : 120.0f;
         float yaw_lo = -max_neg_deg * CAM_DEG2RAD;
         float yaw_hi =  max_pos_deg * CAM_DEG2RAD;
         if (sync_on) {
@@ -365,41 +359,37 @@ void hook_cam_touch_flight(ps2_ctx *ctx) {
         }
 
         float yaw_deg = g_yaw_rad * (180.0f / CAM_PI);
-        float raw_dc = rd_f32(s4 + 36u);
-        float d_center = isfinite(raw_dc) ? clampf_cam(raw_dc, 0.0f, 60.0f) : 12.0f;
+        float d_center = (in->has_cockpit_curve && isfinite(in->down_center_deg))
+            ? clampf_cam(in->down_center_deg, 0.0f, 60.0f) : 12.0f;
         float max_down_deg = d_center;
-        if (yaw_deg < 0.0f) {
-            float abs_y = -yaw_deg;
-            float r_my = rd_f32(s4 + 80u);
-            float r_dm = rd_f32(s4 + 84u);
-            float r_de = rd_f32(s4 + 104u);
-            float mid_y = isfinite(r_my) ? clampf_cam(r_my, 1.0f, max_neg_deg) : 1.0f;
-            float d_mid = isfinite(r_dm) ? clampf_cam(r_dm, 0.0f, 60.0f) : d_center;
-            float d_end = isfinite(r_de) ? clampf_cam(r_de, 0.0f, 60.0f) : d_mid;
-            if (abs_y <= mid_y) {
-                float t = clampf_cam(abs_y / mid_y, 0.0f, 1.0f);
-                max_down_deg = d_center + (d_mid - d_center) * t;
+        if (in->has_cockpit_curve) {
+            if (yaw_deg < 0.0f) {
+                float abs_y = -yaw_deg;
+                float mid_y = isfinite(in->neg_mid_yaw_deg) ? clampf_cam(in->neg_mid_yaw_deg, 1.0f, max_neg_deg) : 1.0f;
+                float d_mid = isfinite(in->neg_down_mid_deg) ? clampf_cam(in->neg_down_mid_deg, 0.0f, 60.0f) : d_center;
+                float d_end = isfinite(in->neg_down_end_deg) ? clampf_cam(in->neg_down_end_deg, 0.0f, 60.0f) : d_mid;
+                if (abs_y <= mid_y) {
+                    float t = clampf_cam(abs_y / mid_y, 0.0f, 1.0f);
+                    max_down_deg = d_center + (d_mid - d_center) * t;
+                } else {
+                    float span = max_neg_deg - mid_y;
+                    if (span < 1.0f) span = 1.0f;
+                    float t = clampf_cam((abs_y - mid_y) / span, 0.0f, 1.0f);
+                    max_down_deg = d_mid + (d_end - d_mid) * t;
+                }
             } else {
-                float span = max_neg_deg - mid_y;
-                if (span < 1.0f) span = 1.0f;
-                float t = clampf_cam((abs_y - mid_y) / span, 0.0f, 1.0f);
-                max_down_deg = d_mid + (d_end - d_mid) * t;
-            }
-        } else {
-            float r_my = rd_f32(s4 + 40u);
-            float r_dm = rd_f32(s4 + 44u);
-            float r_de = rd_f32(s4 + 64u);
-            float mid_y = isfinite(r_my) ? clampf_cam(r_my, 1.0f, max_pos_deg) : 1.0f;
-            float d_mid = isfinite(r_dm) ? clampf_cam(r_dm, 0.0f, 60.0f) : d_center;
-            float d_end = isfinite(r_de) ? clampf_cam(r_de, 0.0f, 60.0f) : d_mid;
-            if (yaw_deg <= mid_y) {
-                float t = clampf_cam(yaw_deg / mid_y, 0.0f, 1.0f);
-                max_down_deg = d_center + (d_mid - d_center) * t;
-            } else {
-                float span = max_pos_deg - mid_y;
-                if (span < 1.0f) span = 1.0f;
-                float t = clampf_cam((yaw_deg - mid_y) / span, 0.0f, 1.0f);
-                max_down_deg = d_mid + (d_end - d_mid) * t;
+                float mid_y = isfinite(in->pos_mid_yaw_deg) ? clampf_cam(in->pos_mid_yaw_deg, 1.0f, max_pos_deg) : 1.0f;
+                float d_mid = isfinite(in->pos_down_mid_deg) ? clampf_cam(in->pos_down_mid_deg, 0.0f, 60.0f) : d_center;
+                float d_end = isfinite(in->pos_down_end_deg) ? clampf_cam(in->pos_down_end_deg, 0.0f, 60.0f) : d_mid;
+                if (yaw_deg <= mid_y) {
+                    float t = clampf_cam(yaw_deg / mid_y, 0.0f, 1.0f);
+                    max_down_deg = d_center + (d_mid - d_center) * t;
+                } else {
+                    float span = max_pos_deg - mid_y;
+                    if (span < 1.0f) span = 1.0f;
+                    float t = clampf_cam((yaw_deg - mid_y) / span, 0.0f, 1.0f);
+                    max_down_deg = d_mid + (d_end - d_mid) * t;
+                }
             }
         }
         float extra_down = ps2_cfg.cockpit_down_extra_deg;
@@ -419,14 +409,27 @@ void hook_cam_touch_flight(ps2_ctx *ctx) {
             g_virt_pitch_rad = g_pitch_rad;
         }
     } else {
-        /* HUD (0) & 3rd-Person (1): unrestricted 360-degree yaw orbit. */
+        /* HUD (0) & 3rd-Person (1): unrestricted 360-degree yaw orbit (takeoff yaw clamped +-90 deg). */
         g_virt_yaw_rad = wrap_pi(g_virt_yaw_rad);
-        g_yaw_rad = g_virt_yaw_rad;
+        if (on_ground == 2 && view_mode == 1) {
+            float yaw_lim = 0.5f * CAM_PI;
+            if (sync_on) {
+                g_virt_yaw_rad = clampf_cam(g_virt_yaw_rad,
+                                            -yaw_lim - cap_cam_rad,
+                                            yaw_lim + cap_cam_rad);
+                g_yaw_rad = clampf_cam(g_virt_yaw_rad, -yaw_lim, yaw_lim);
+            } else {
+                g_yaw_rad = clampf_cam(g_virt_yaw_rad, -yaw_lim, yaw_lim);
+                g_virt_yaw_rad = g_yaw_rad;
+            }
+        } else {
+            g_yaw_rad = g_virt_yaw_rad;
+        }
         float pitch_lo = -1.3962634f;
         float pitch_hi =  1.3962634f;
-        if (on_ground == 1u) {
-            if (view_mode == 1u && pitch_lo < 0.0f) pitch_lo = 0.0f;
-            else if (view_mode == 0u && pitch_hi > 0.0f) pitch_hi = 0.0f;
+        if (on_ground == 1) {
+            if (view_mode == 1 && pitch_lo < 0.0f) pitch_lo = 0.0f;
+            else if (view_mode == 0 && pitch_hi > 0.0f) pitch_hi = 0.0f;
         }
         if (sync_on) {
             g_virt_pitch_rad = clampf_cam(g_virt_pitch_rad,
@@ -452,25 +455,71 @@ void hook_cam_touch_flight(ps2_ctx *ctx) {
             g_virt_pitch_rad = 0.0f;
             g_returning = 0;
             g_override_active = 0;
-            wr_f32(s4 + 240u, 0.0f);
-            wr_f32(s4 + 244u, 0.0f);
+            *out_pitch_rad = 0.0f;
+            *out_yaw_rad = 0.0f;
             pthread_mutex_unlock(&g_lock);
-            return;
+            return 1;
         }
     }
 
-    wr_f32(s4 + 240u, g_pitch_rad);
-    wr_f32(s4 + 244u, g_yaw_rad);
+    *out_pitch_rad = g_pitch_rad;
+    *out_yaw_rad = g_yaw_rad;
     pthread_mutex_unlock(&g_lock);
+    return 1;
 }
 
-/* ---- Native 4-Mode Square Map/Radar Zoom Cycling (0x00146568, EE Thread) ---- */
+/* ---- SLUS-20851 Cleanroom Hook Adapter at 0x00126168 (EE Thread, 60 Hz) ---- */
+void hook_cam_touch_flight(ps2_ctx *ctx) {
+    u32 s4 = ctx->r[20].uw[0];
+    u32 sp = ctx->r[29].uw[0];
+    u32 fp = ctx->r[30].uw[0];
+
+    if (s4 < 0x00100000u || s4 + 336u >= PS2_RAM_SIZE) return;
+    if (sp < 0x00100000u || sp + 1320u >= PS2_RAM_SIZE) return;
+
+    ps2_cam_flight_frame fr;
+    memset(&fr, 0, sizeof(fr));
+    fr.cam_ptr = s4;
+    fr.view_mode = (int)ps2_r8(s4 + 314u);
+    fr.on_ground = (int)ps2_r8(s4 + 321u);
+    fr.target_look = (ps2_r32(sp + 1312u) != 0u) ? 1 : 0;
+    fr.locked = (fp != 0u) ? 1 : 0;
+    fr.game_pitch_rad = rd_f32(s4 + 240u);
+    fr.game_yaw_rad = rd_f32(s4 + 244u);
+    fr.has_cockpit_curve = 1;
+    fr.down_center_deg = rd_f32(s4 + 36u);
+    fr.pos_mid_yaw_deg = rd_f32(s4 + 40u);
+    fr.pos_down_mid_deg = rd_f32(s4 + 44u);
+    fr.max_pos_yaw_deg = rd_f32(s4 + 60u);
+    fr.pos_down_end_deg = rd_f32(s4 + 64u);
+    fr.neg_mid_yaw_deg = rd_f32(s4 + 80u);
+    fr.neg_down_mid_deg = rd_f32(s4 + 84u);
+    fr.max_neg_yaw_deg = rd_f32(s4 + 100u);
+    fr.neg_down_end_deg = rd_f32(s4 + 104u);
+
+    float out_p = 0.0f, out_y = 0.0f;
+    if (ps2_cam_touch_step_flight(&fr, &out_p, &out_y)) {
+        wr_f32(s4 + 240u, out_p);
+        wr_f32(s4 + 244u, out_y);
+    }
+}
+
+/* ---- Native Square Map/Radar Zoom Cycling (Title-Agnostic Core + SLUS-20851 Adapter) ---- */
 static pthread_mutex_t g_radar_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic u64 g_radar_last_field = 0u;
 static int   g_radar_prev_pressed = 0;
 static int   g_radar_last_mode = 0;
+static int   g_radar_last_mode_count = 4;
 static float g_radar_last_zoom = 0.0f;
 static int   g_radar_last_ctrl_type = 0;
+
+int ps2_radar_map_title_mode_count(void) {
+#ifdef PS2_CLEANROOM
+    const ps2_title_profile_t *tp = ps2_title_get_active();
+    if (tp && tp->id == PS2_TITLE_SLUS_21346) return 3;
+#endif
+    return 4;
+}
 
 void ps2_radar_map_get_state(ps2_radar_map_state *out) {
     if (!out) return;
@@ -483,9 +532,59 @@ void ps2_radar_map_get_state(ps2_radar_map_state *out) {
 
     pthread_mutex_lock(&g_radar_lock);
     out->mode = g_radar_last_mode;
+    out->mode_count = g_radar_last_mode_count > 0 ? g_radar_last_mode_count : ps2_radar_map_title_mode_count();
     out->zoom = g_radar_last_zoom;
     out->ctrl_type = g_radar_last_ctrl_type;
     pthread_mutex_unlock(&g_radar_lock);
+}
+
+int ps2_radar_map_step(int cur_mode, float cur_zoom, int raw_pressed,
+                       int ctrl_type, int mode_count, int *out_rising) {
+    if (out_rising) *out_rising = 0;
+    if (!isfinite(cur_zoom)) cur_zoom = 0.0f;
+    if (mode_count < 2) mode_count = 2;
+
+    u64 now = ps2_kernel_vblank_count();
+    u64 prev_field = atomic_exchange_explicit(&g_radar_last_field, now, memory_order_relaxed);
+
+    if (!ps2_cfg.square_map_cycle) {
+        pthread_mutex_lock(&g_radar_lock);
+        g_radar_prev_pressed = 0;
+        g_radar_last_mode = 0;
+        g_radar_last_mode_count = mode_count;
+        g_radar_last_zoom = cur_zoom;
+        g_radar_last_ctrl_type = ctrl_type;
+        pthread_mutex_unlock(&g_radar_lock);
+        return 0;
+    }
+
+    if (ctrl_type != 3) {
+        int pressed = raw_pressed ? 1 : 0;
+        int rising = 0;
+
+        pthread_mutex_lock(&g_radar_lock);
+        if (prev_field == 0u || now > prev_field + 10u) {
+            g_radar_prev_pressed = pressed;
+        }
+        rising = (pressed && !g_radar_prev_pressed) ? 1 : 0;
+        g_radar_prev_pressed = pressed;
+        g_radar_last_mode = (cur_mode + rising) % mode_count;
+        g_radar_last_mode_count = mode_count;
+        g_radar_last_zoom = cur_zoom;
+        g_radar_last_ctrl_type = 3;
+        pthread_mutex_unlock(&g_radar_lock);
+
+        if (out_rising) *out_rising = rising;
+        return 1;
+    }
+
+    pthread_mutex_lock(&g_radar_lock);
+    g_radar_last_mode = cur_mode;
+    g_radar_last_mode_count = mode_count;
+    g_radar_last_zoom = cur_zoom;
+    g_radar_last_ctrl_type = ctrl_type;
+    pthread_mutex_unlock(&g_radar_lock);
+    return 0;
 }
 
 void hook_radar_map_cycle(ps2_ctx *ctx) {
@@ -495,46 +594,17 @@ void hook_radar_map_cycle(ps2_ctx *ctx) {
     u32 ctrl_type = ctx->r[7].uw[0] & 0xFFu;
     int mode = (int)(ps2_r8(radar + 1280u) & 3u);
     float zoom = rd_f32(radar + 1136u);
-    if (!isfinite(zoom)) zoom = 0.0f;
+    float raw_f12 = ctx->f[12].f;
+    int pressed = (isfinite(raw_f12) && raw_f12 > 0.5f) ? 1 : 0;
+    int rising = 0;
 
-    u64 now = ps2_kernel_vblank_count();
-    u64 prev_field = atomic_exchange_explicit(&g_radar_last_field, now, memory_order_relaxed);
-
-    if (!ps2_cfg.square_map_cycle) {
-        if (mode != 0) ps2_w8(radar + 1280u, 0u);
-        pthread_mutex_lock(&g_radar_lock);
-        g_radar_prev_pressed = 0;
-        g_radar_last_mode = 0;
-        g_radar_last_zoom = zoom;
-        g_radar_last_ctrl_type = (int)ctrl_type;
-        pthread_mutex_unlock(&g_radar_lock);
-        return;
+    if (!ps2_cfg.square_map_cycle && mode != 0) {
+        ps2_w8(radar + 1280u, 0u);
     }
 
-    if (ctrl_type != 3u) {
-        float raw_f12 = ctx->f[12].f;
-        int pressed = (isfinite(raw_f12) && raw_f12 > 0.5f) ? 1 : 0;
-        int rising = 0;
-
-        pthread_mutex_lock(&g_radar_lock);
-        if (prev_field == 0u || now > prev_field + 10u) {
-            g_radar_prev_pressed = pressed;
-        }
-        rising = (pressed && !g_radar_prev_pressed) ? 1 : 0;
-        g_radar_prev_pressed = pressed;
-        g_radar_last_mode = (mode + rising) & 3;
-        g_radar_last_zoom = zoom;
-        g_radar_last_ctrl_type = 3;
-        pthread_mutex_unlock(&g_radar_lock);
-
-        /* Route through AC5's native non-pressure 4-mode tap cycler (a3 == 3). */
+    if (ps2_radar_map_step(mode, zoom, pressed, (int)ctrl_type, 4, &rising)) {
+        /* Route through native non-pressure 4-mode tap cycler (a3 == 3). */
         ctx->r[7].ud[0] = 3u;
         ctx->f[12].f = rising ? 1.0f : 0.0f;
-    } else {
-        pthread_mutex_lock(&g_radar_lock);
-        g_radar_last_mode = mode;
-        g_radar_last_zoom = zoom;
-        g_radar_last_ctrl_type = (int)ctrl_type;
-        pthread_mutex_unlock(&g_radar_lock);
     }
 }

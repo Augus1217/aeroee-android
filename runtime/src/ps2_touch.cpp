@@ -362,6 +362,14 @@ bool         g_menu_back_held = false;
 SDL_FingerID g_menu_back_fid = 0;
 bool         g_menu_pad_toggle_held = false;
 SDL_FingerID g_menu_pad_toggle_fid = 0;
+bool         g_menu_gesture_active = false;
+SDL_FingerID g_menu_gesture_fid = 0;
+float        g_menu_gesture_down_x = 0.0f;
+float        g_menu_gesture_down_y = 0.0f;
+float        g_menu_gesture_anchor_y = 0.0f;
+Uint64       g_menu_gesture_down_ms = 0;
+bool         g_menu_gesture_swiping = false;
+bool         g_menu_gesture_moved = false;
 
 int          g_screen_mode_prev = PS2_TOUCH_SCREEN_NORMAL;
 bool         g_tap_start_active = false;
@@ -1403,6 +1411,9 @@ void clear_direct_menu_touches(void) {
     g_menu_finger_active = false;
     g_menu_back_held = false;
     g_menu_pad_toggle_held = false;
+    g_menu_gesture_active = false;
+    g_menu_gesture_swiping = false;
+    g_menu_gesture_moved = false;
 }
 #endif
 
@@ -1693,7 +1704,8 @@ bool any_touch_held(void) {
         if (g_fingers[i].active) return true;
     }
 #ifdef __ANDROID__
-    if (g_menu_finger_active || g_menu_back_held || g_menu_pad_toggle_held || g_tap_start_active || g_title_back_held) {
+    if (g_menu_finger_active || g_menu_back_held || g_menu_pad_toggle_held ||
+        g_menu_gesture_active || g_tap_start_active || g_title_back_held) {
         return true;
     }
 #endif
@@ -2542,6 +2554,17 @@ int ps2_touch_event(const SDL_Event *e) {
                     g_menu_finger_hit = hit;
                     return 1;
                 }
+                if (!g_menu_gesture_active) {
+                    g_menu_gesture_active = true;
+                    g_menu_gesture_fid = fid;
+                    g_menu_gesture_down_x = px;
+                    g_menu_gesture_down_y = py;
+                    g_menu_gesture_anchor_y = py;
+                    g_menu_gesture_down_ms = SDL_GetTicks();
+                    g_menu_gesture_swiping = false;
+                    g_menu_gesture_moved = false;
+                    return 1;
+                }
                 return 0;
             }
         } else if (e->type == SDL_EVENT_FINGER_MOTION) {
@@ -2561,6 +2584,41 @@ int ps2_touch_event(const SDL_Event *e) {
                         g_menu_finger_hit = hit;
                     } else {
                         g_menu_finger_hit.enabled = 0;
+                    }
+                    return 1;
+                }
+                if (g_menu_gesture_active && fid == g_menu_gesture_fid) {
+                    ensure_layout_ready();
+                    float dpi = g_safe_box.dpi > 0.2f ? g_safe_box.dpi : 1.0f;
+                    float u = std::max(8.0f, g_safe_box.u);
+                    float step_px = std::clamp(0.42f * u, 18.0f * dpi, 30.0f * dpi);
+                    float slop_px = std::max(8.0f * dpi, step_px * 0.32f);
+
+                    if (!g_menu_gesture_swiping) {
+                        float dx = px - g_menu_gesture_down_x;
+                        float dy = py - g_menu_gesture_down_y;
+                        if (std::fabs(dy) >= slop_px && std::fabs(dy) >= std::fabs(dx)) {
+                            g_menu_gesture_swiping = true;
+                            g_menu_gesture_moved = true;
+                            ps2_menu_touch_trigger_nav(dy < 0.0f ? PS2_ACT_UP : PS2_ACT_DOWN);
+                            g_menu_gesture_anchor_y = g_menu_gesture_down_y + (dy < 0.0f ? -slop_px : slop_px);
+                        } else if ((dx * dx + dy * dy) > (20.0f * dpi) * (20.0f * dpi)) {
+                            g_menu_gesture_moved = true;
+                        }
+                    }
+                    if (g_menu_gesture_swiping) {
+                        float dy = py - g_menu_gesture_anchor_y;
+                        while (std::fabs(dy) >= step_px) {
+                            if (dy < 0.0f) {
+                                ps2_menu_touch_trigger_nav(PS2_ACT_UP);
+                                g_menu_gesture_anchor_y -= step_px;
+                                dy += step_px;
+                            } else {
+                                ps2_menu_touch_trigger_nav(PS2_ACT_DOWN);
+                                g_menu_gesture_anchor_y += step_px;
+                                dy -= step_px;
+                            }
+                        }
                     }
                     return 1;
                 }
@@ -2592,6 +2650,18 @@ int ps2_touch_event(const SDL_Event *e) {
                         if (ps2_menu_touch_hit_test(e->tfinger.x, e->tfinger.y, &hit)) {
                             ps2_menu_touch_trigger(&hit);
                         }
+                    }
+                    return 1;
+                }
+                if (g_menu_gesture_active && fid == g_menu_gesture_fid) {
+                    bool is_tap = (e->type == SDL_EVENT_FINGER_UP) &&
+                                  !g_menu_gesture_swiping && !g_menu_gesture_moved &&
+                                  (SDL_GetTicks() - g_menu_gesture_down_ms) <= 450;
+                    g_menu_gesture_active = false;
+                    g_menu_gesture_swiping = false;
+                    g_menu_gesture_moved = false;
+                    if (is_tap) {
+                        ps2_menu_touch_trigger_confirm();
                     }
                     return 1;
                 }
@@ -2999,9 +3069,20 @@ void ps2_touch_draw(void) {
                     ImU32 sh_col, fg_col;
                     float sh_off;
                     if (!tp.is_arcade) {
-                        sh_col = IM_COL32(8, 12, 6, (int)(pa * 110.0f));
-                        fg_col = IM_COL32(132, 138, 60, (int)(pa * 230.0f));
-                        sh_off = 1.0f;
+                        bool is_21346 = false;
+#ifdef PS2_CLEANROOM
+                        const ps2_title_profile_t *prof = ps2_title_get_active();
+                        is_21346 = (prof && prof->id == PS2_TITLE_SLUS_21346);
+#endif
+                        if (is_21346) {
+                            sh_col = IM_COL32(18, 6, 4, (int)(pa * 145.0f));
+                            fg_col = IM_COL32(224, 178, 114, (int)(pa * 238.0f));
+                            sh_off = 1.25f;
+                        } else {
+                            sh_col = IM_COL32(8, 12, 6, (int)(pa * 110.0f));
+                            fg_col = IM_COL32(132, 138, 60, (int)(pa * 230.0f));
+                            sh_off = 1.0f;
+                        }
                     } else {
                         sh_col = IM_COL32(0, 0, 0, (int)(pa * 150.0f));
                         fg_col = IM_COL32(215, 238, 255, (int)(pa * 245.0f));
