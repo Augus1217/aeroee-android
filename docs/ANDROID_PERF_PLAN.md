@@ -421,7 +421,65 @@ Core engine optimization series targeting **Xiaomi 14T (`Mali-G615 MC6`, Dimensi
 
 ---
 
-## 13. Next-Session Optimization & Bugfix Roadmap (Prioritized)
+## 13. Mid-Range `2×Big + 6×LITTLE` & Mali-G57 MC2 Optimization Series (Samsung A24, Waves 1–4)
+
+Shared-core CPU affinity, memory, and Vulkan presentation optimization series targeting **Samsung Galaxy A24 (`SM-A245F`, MediaTek Helio G99 `MT6789` `2× Cortex-A76 @ 2.2 GHz + 6× Cortex-A55 @ 2.0 GHz`, `Mali-G57 MC2`, Vulkan `1.3.303`, `2340×1080`, `dualSrcBlend=1`, `shaderClipDistance=0`, `roaa=1`)** at **`1×` (`Preset Low`)**, cross-verified for zero regressions on **Xiaomi 14T (`Mali-G615 MC6`, `2712×1220`, `2×`)**.
+
+### Wave Breakdown (`8c4458c`..`add427d`)
+
+- **Wave 1 (`8c4458c`, `runtime/src/ps2_android.c`):** Fixed `android_probe_cpu_topology_locked()` for `2×Big + N×LITTLE` SoCs (`prime_n=2, big_n=0, little_n=6`), which previously pinned both `ac5_gfxq` and `SDLThread` (`render`) exclusively to in-order Cortex-A55 cores (`0x3f`) while leaving a Cortex-A76 idle. Added dedicated `g_render_mask` / `PS2_ADPF_THREAD_RENDER` (`EE -> cpu7 (0x80)`, `GFXQ/ac5_replay -> cpu6 (0x40)`, `RENDER -> cpu6..7 (0xC0)`, `BG_IO -> cpu0..5 (0x3f)`). 3-tier and filtered cpuset layouts (`14T: ee=0x80 gfxq=0x70 render=0x70 io=0x7f`) remain unchanged.
+- **Wave 2b (`26c139b`, `runtime/src/ps2_video.c`):** Added `tex_native_mip_levels()` to default `levels = 1u` on Android when `rt_scale <= 1u && ps2_cfg.anisotropy == 0` (`Preset Low`, overrideable via `PS2_MIP_CAP`), and returned `src` directly in `ps2_vk_texture_native()` for full-rect `levels == 1u` requests (skipping duplicate allocation, CPU `memcpy`, `VkImage`, and mipmap blit chains). Leaves `2×+` / `anisotropy > 0` untouched. *(Note: Wave 2a `VK_MAX_TEXTURES = 8192` / `TEXCACHE_N = 4096` was A/B-tested and rejected because `cutscene3d` uploads stayed `9,493` vs `9,587` while inflating Xiaomi 14T RSS by `+56–87 MB`.)*
+- **Wave 3 (`cad9502`, `runtime/shaders/present.{vert,frag}`, `present_fast.frag`, `runtime/include/ps2_ui.h`, `runtime/src/ps2_ui.cpp`, `runtime/src/ps2_video.c`):** Enabled native Android Vulkan swapchain `preTransform` (`ROTATE_90/180/270`, fallback `PS2_VK_PRETRANSFORM=0`) with physical portrait `swap_extent` (`1080×2340` on A24, `1220×2712` on 14T) separate from logical landscape `swap_logical_w/h`, `vec4 xform` NDC rotation in `present.vert`, zeroed `present_push` before `colclip_pipe`, in-place `ImDrawData` vertex/`ClipRect` rotation via `ps2_ui_set_pre_rot()`, rotated `VK_SUBOPTIMAL_KHR` extent check, and `present_rp_dontcare` (`LOAD_OP_DONT_CARE` when `!letterboxed && !present_blank`). Transitioned SurfaceFlinger on A24 from `CLIENT` to **`DEVICE`** hardware overlay composition (eliminating GPU rotation).
+- **Wave 4 (`add427d`, `runtime/src/ps2_video.c`):** Three surgical fixes driven by live Mission 1 telemetry:
+  1. `ov_compose()` bounds blits and `renderArea` to the visible `[present_x..present_x+present_w, present_y..present_y+present_h]` rect with 1-px edge-clamp blits so bilinear presentation never samples uninitialized texels.
+  2. `ov_prepare()` caps `ov_comp` to `1×` (`1040×896`, visible `1040×448`) when `rt_scale <= 1u && ps2_cfg.anisotropy == 0`, replacing `2×` (`2080×1792`, `8×` fewer visible pixels).
+  3. `ps2_vk_texture_ex()` reuses `victim_a` buffers in-place under `soft_cap` (after `min_age_a = 90` frames against `tex_completed_seq`) instead of allocating `rgba_alt`, cutting live `tex_bytes` growth and preventing heavy `hard_cap` eviction churn.
+
+### Table 13A — Samsung A24 (`SM-A245F`, `Mali-G57 MC2`, `2340×1080`, `1×`, `warmup=1`, `loops=2`, `rn_vp.fallback=0`, `unrec=0`)
+
+| Scene (`out/scenes/`) | Present | Base (`6f41dcc`) `gpu` / `wall` (`eff FPS`) | Wave 1 (`8c4458c`) `gpu` / `wall` (`eff FPS`) | Wave 2b (`26c139b`) `gpu` / `wall` (`eff FPS`) | Wave 3 (`cad9502`) `gpu` / `wall` (`eff FPS`) | **Wave 4 (`add427d`)** `gpu` / `wall` (`eff FPS`) | Speedup (`eff FPS`) | `rss` (Base → W4) | `mm` |
+| :--- | :---: | :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: |
+| `slus-21346_mission1-cutscene3d.gscap` | Off | `23.624` / `46.696` (`21.42`) | `24.439` / `34.097` (`29.35`) | `11.242` / `15.332` (`65.24`) | `11.996` / `15.987` (`62.55`) | **`12.309` / `16.439` (`60.84`)** | **`2.84×`** | `677.0 → 531.9 MB` (`-145.1`) | `0` |
+| `slus-21346_mission1-cutscene3d.gscap` | On | — | — | — | `11.717` (`1.252 up`) / `31.146` (`32.11`) | **`11.887` (`1.320 up`) / `31.388` (`31.86`)** | — (`84.13 gpu FPS`) | `531.7 MB` | `0` |
+| `slus-21346_mission1-closetoterrain.gscap` | Off | `12.410` / `37.897` (`26.48`) | `11.780` / `16.096` (`63.79`) | `9.821` / `13.016` (`76.89`) | — | **`11.023` / `14.586` (`68.56`)** | **`2.59×`** | `665.3 → 533.7 MB` (`-131.6`) | `2`* |
+| `slus-21346_mission1-closetoterrain.gscap` | On | `18.190` (`2.139 up`) / `56.721` (`17.90`) | `15.830` (`2.002 up`) / `32.202` (`31.69`) | `12.111` (`1.964 up`) / `28.067` (`35.64`) | `11.475` (`1.415 up`) / `28.681` (`34.92`) | **`11.750` (`1.417 up`) / `30.002` (`33.34`)** | **`1.86×`** (`-33.8%` up) | `667.3 → 533.6 MB` (`-133.7`) | `2`* |
+| `slus-21346_briefing3d.gscap` | Off | `4.222` / `33.484` (`29.87`) | `4.250` / `11.019` (`90.76`) | `4.228` / `10.998` (`90.92`) | — | **`4.234` / `10.980` (`91.08`)** | **`3.05×`** | `299.6 → 299.4 MB` | `0` |
+| `slus-20851_mission5-closetoterrain.gscap` | Off | `9.704` / `34.014` (`29.40`) | `10.743` / `13.926` (`71.85`) | `10.938` / `13.952` (`71.68`) | — | **`10.037` / `12.864` (`77.93`)** | **`2.65×`** | `481.3 → 422.7 MB` (`-58.6`) | `0` |
+
+*\*Pre-existing `mismatch=1/pass` (`mm=2`) identical across Baseline and Waves 1–4 on all GPUs. Note: `WITH PRESENT` lockstep replay includes ~15 ms FIFO wait + sequential CPU record (`~30 ms/f`); real-world async gameplay is measured live in Table 13B.*
+
+### Table 13B — Live Telemetry, Thermal & Pixel-Diff Verification on Samsung A24 (`1×`)
+
+| Workload / Metric | Wave 3 (`cad9502`) | **Wave 4 (`add427d`)** | Delta |
+| :--- | :---: | :---: | :---: |
+| **`SLUS-21346` Mission 1 Live (`10s`) — `vk.fps`** | `53.14 FPS` | **`59.56 FPS`** | **`+6.42 FPS` (+12.1%)** |
+| **`over_16ms` frames** | `111 / 542` (`20.5%`) | **`27 / 606` (`4.5%`)** | **`-75.7%`** |
+| **`gpu_ms.upscale` / `avg` (max)** | `4.706` / `16.063` (`36.936`) ms | **`2.279` / `14.684` (`22.395`) ms** | **`-51.6%` up / `-39.4%` spike** |
+| **`host_ms.record` / `total` (p50 / p95)** | `6.546` / `13.591` (`13.77 / 21.47`) ms | **`3.630` / `8.661` (`7.93 / 16.57`) ms** | **`-44.5%` rec / `-36.3%` total** |
+| **`vk.uploads` (`10s`) / `tex_count` / `tex_mb`** | `58,327` / `6,144` / `137.59 MB` | **`17,654` / `5,632` / `128.50 MB`** | **`-69.7%` uploads** |
+| **`mem.rss_mb` (HWM)** | `838.37` (`871.09`) MB | **`796.86` (`812.18`) MB** | **`-41.5` (`-58.9`) MB** |
+| **`gfxq.wait_field_ms` / `ov_comp`** | `1,858.08 ms` / `2× (2080×1792)` | **`129.99 ms` / `1× (1040×896)`** | **`-93.0%` wait / `8×` fewer visible px** |
+| **`Thermal Status` / `SKIN` (throttle `38.0°C`)** | `0` / `35.9°C` | **`0` / `37.5°C`** | **0 throttling** |
+| **`SLUS-20851` Live Sanity (`8s`)** | — | **`60.01 FPS`, `0 over_16ms`, `0 dropped`, `100.0%` RT, `313.8 MB` RSS** | `gpu=7.074 ms` (`3.547+3.528 up`) |
+
+- **SurfaceFlinger Composition (Wave 3):** Transitioned from `CLIENT` GPU rotation (`scale 2.1667 × 0.4615`) to **`DEVICE` hardware overlay** (`0` GPU rotation); upright UI & gameplay verified on both Samsung A24 and Xiaomi 14T.
+- **Pixel-Diff Verification (A24 `1×`, `512×448`):**
+  - `cutscene3d` Wave 4 vs pre-Wave-1 ref: `mean_abs=0.328962, max=20, >10=0.080%, >25=0.000%` (PS2-authentic bilinear `lod=0`, matching Wave 2b `0.319991`).
+  - `m1terrain` Wave 4 (`warmup=0`) vs Wave 2b: **bit-exact** (`mean_abs=0.000000, max=0, >10=0.000%, >25=0.000%`); vs pre-Wave-1 ref: `mean_abs=1.095459, max=40, >10=0.890%, >25=0.013%`. *(Note: capturing `m1terrain` with `warmup=1` triggers a pre-existing replay-harness mismatch artifact on field 5021.)*
+- **Stability:** `0` crashes in `logcat -b crash` on both Samsung A24 and Xiaomi 14T across all waves and live runs.
+
+### Table 13C — Xiaomi 14T (`Mali-G615 MC6`, `2712×1220`, `2×`) Cross-Device Regression Verification
+
+| Scene (`out/scenes/`) | Present | Wave E.2 (`6f41dcc`) `gpu` / `wall` (`eff FPS`) | **Wave 4 (`add427d`)** `gpu` / `wall` (`eff FPS`) | Delta (`eff FPS`) | `rss` (MB) | `mm` |
+| :--- | :---: | :--- | :--- | :---: | :---: | :---: |
+| `slus-21346_mission1-cutscene3d.gscap` | Off | `5.669` / `9.005` (`111.07`) | **`5.548` / `8.351` (`119.89`)** | **`+7.9%`** | `798.9` | `0` |
+| `slus-21346_mission1-closetoterrain.gscap` | Off | `4.492` / `6.583` (`152.45`) | **`4.724` / `6.299` (`158.82`)** | **`+4.2%`** | `792.1` | `2`* |
+| `slus-21346_mission1-closetoterrain.gscap` | On | *(W3: `4.714` / `16.395`, `61.00`)* | **`4.658` (`0.399 up`) / `15.959` (`62.79`)** | **`+2.9%` vs W3** | `791.3` | `2`* |
+| `slus-20851_mission5-closetoterrain.gscap` | Off | `3.955` / `5.310` (`189.66`) | **`3.936` / `5.127` (`195.08`)** | **`+2.9%`** | `587.6` | `0` |
+
+---
+
+## 14. Next-Session Optimization & Bugfix Roadmap (Prioritized)
 
 ### Completed (Moved Out of Backlog)
 - `SLUS-21346` 3D Stage `GSCAP2` benchmarking & `-ProfilePasses` across both Adreno 732 and Mali-G615 (Wave 1).
@@ -435,6 +493,7 @@ Core engine optimization series targeting **Xiaomi 14T (`Mali-G615 MC6`, Dimensi
   3. **Close-Range & General Terrain/Texture Corruption on Adreno GPUs (P0):** Reproduced deterministically on Pad 7 (`Adreno 732`) in `z_terrain_close.gscap` at `1x`, `2x`, and `3x` (`0` holes on Mali-G615). Initial `rn_vp_terrain.c` near-plane fallback only masked the close-range patch; a 17-variant `PS2_VK_DBG_MASK` sweep isolated the true universal root cause: on Qualcomm Adreno (`vendorID == 0x5143`), `NO_DISCARD` draws with `VK_COMPARE_OP_ALWAYS` + `depthWriteEnable = VK_TRUE` poison the hardware **LRZ (Low-Resolution Z)** bounds/direction state before reverse-Z (`GEQUAL`/`GREATER`) 3D draws, causing false `8×4`/`16×12` tile and bin-edge dropouts at any distance, altitude, or resolution. Fixed with a 2-line vendor-gated guard in `runtime/src/ps2_video.c` `draw_no_discard()` (zero `rn_vp_terrain.c` fallback, `~0.01 ms` cost: `8.32 -> 8.33 ms`). Verified `0` blue-hole pixels across `1x` (`292 -> 0`), `2x` (`114+120 -> 0`, `px_gt16 vs base = 234`), and `3x` (`191+193+273+630 -> 0`), `vk: Qualcomm Adreno LRZ guard active`, and **`exact=True mm=0`, `rn_fb=0`, `terr_decl=0`** across `z_stage1_pad7`, `z_hangar`, `z_terrain_close`, and `SLUS-20851 bench_stage1` on both devices.
   4. **Intermittent Subtitle Corruption (P1):** Fixed `gs_clut_vram_range()` (exact CSM1 `csa`/CSM2 `TEXCLUT` page invalidation), `trx_skip_abort_to_write()` uninitialized-buffer abort, `gs_trx_skip_coherent()` (`fmv_lin`/stale shadow rejection), and trailing padding qwords in `runtime/src/ps2_gs.c`, plus 2 new `ps2_gs_selftest()` unit tests and `PS2_NO_TRX_SKIP` diagnostic toggle. Verified all 4 host CI checks PASS and clean menu/briefing/hangar text rendering.
 - **Mali-G615 & Multi-Title Core Engine Optimization Series (Waves A–E.2, `9ae7d69`..`6f41dcc`):** Cut Mali-G615 GPU times **`2.05×–3.54×`** (`1.78–5.67 ms` across all 5 replay scenes at `2×`), reduced `SLUS-20851` Mission 5 close-to-terrain replay GPU time to **`3.955 ms`** (`189.66 eff FPS`, `591.1 MB` RSS), cut Adreno 732 GPU times by up to `-37.6%` on 4/5 scenes, verified `slus-21346_sun-test.gscap` (`7.148 ms`, `85.41 eff FPS`), and maintained bit-exact pixel diffs on both devices.
+- **Mid-Range `2×Big + 6×LITTLE` & Mali-G57 MC2 Optimization Series (Samsung A24, Waves 1–4, `8c4458c`..`add427d`):** Fixed `2×Big + N×LITTLE` CPU affinity (`g_render_mask`), skipped mipmap chains & reused full-rect native textures at `1×` Low Preset (`-132 to -145 MB` RSS), implemented native Android Vulkan swapchain `preTransform` + `LOAD_OP_DONT_CARE` (`DEVICE` hardware overlay, `-33.8%` upscale), bounded `ov_compose()` to the visible rect with `1×` Low Preset `ov_comp` cap, and reused `soft_cap` texture buffers in-place. Lifted A24 `1×` replay **`2.59×–3.05×`**, live `SLUS-21346` Mission 1 **`53.14 -> 59.56 FPS`** (`over_16ms 111 -> 27`, `uploads -69.7%`, `upscale 4.706 -> 2.279 ms`), `SLUS-20851` live sanity **`60.01 FPS`**, and improved Xiaomi 14T `2×` by **`+2.9%–7.9%`** with `0` crashes.
 
 ### Remaining Performance & Parity Targets
 5. **P1 — `SLUS-20851` Mali-G615 Live Soak & Remaining GPU/RSS Audit:** Validate live Mission Stage 5 telemetry after Waves A–E.2 (replay already dropped to `3.955 ms` / `591.1 MB` RSS), and audit any remaining live `SNAP_SELF` / `selfreads`, `Span #048`, `rt9`, `Span #008`, and heavy-scene Mali texture RSS.
