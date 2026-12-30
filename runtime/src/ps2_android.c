@@ -1735,9 +1735,11 @@ static int g_topo_probed;
 static int g_topo_ok;
 static cpu_set_t g_ee_mask;
 static cpu_set_t g_gfx_mask;
+static cpu_set_t g_render_mask;
 static cpu_set_t g_io_mask;
 static unsigned long long g_ee_bits;
 static unsigned long long g_gfx_bits;
+static unsigned long long g_render_bits;
 static unsigned long long g_io_bits;
 static atomic_uint g_perf_repin_epoch = 1u;
 static atomic_int  g_perf_focused = 1;
@@ -1761,12 +1763,14 @@ void ps2_android_perf_check_affinity(int slot, uint32_t *seen_epoch, int force_c
     if (ps2_kernel_is_paused()) return;
     uint32_t ep = atomic_load_explicit(&g_perf_repin_epoch, memory_order_acquire);
     if (!force_check && seen_epoch && *seen_epoch == ep) return;
-    const cpu_set_t *want = (slot == PS2_ADPF_THREAD_EE)    ? &g_ee_mask
-                          : (slot == PS2_ADPF_THREAD_BG_IO) ? &g_io_mask
-                                                            : &g_gfx_mask;
-    unsigned long long want_bits = (slot == PS2_ADPF_THREAD_EE)    ? g_ee_bits
-                                 : (slot == PS2_ADPF_THREAD_BG_IO) ? g_io_bits
-                                                                   : g_gfx_bits;
+    const cpu_set_t *want = (slot == PS2_ADPF_THREAD_EE)     ? &g_ee_mask
+                          : (slot == PS2_ADPF_THREAD_BG_IO)  ? &g_io_mask
+                          : (slot == PS2_ADPF_THREAD_RENDER) ? &g_render_mask
+                                                             : &g_gfx_mask;
+    unsigned long long want_bits = (slot == PS2_ADPF_THREAD_EE)     ? g_ee_bits
+                                 : (slot == PS2_ADPF_THREAD_BG_IO)  ? g_io_bits
+                                 : (slot == PS2_ADPF_THREAD_RENDER) ? g_render_bits
+                                                                    : g_gfx_bits;
     if (want_bits == 0ull) return;
     cpu_set_t cur;
     CPU_ZERO(&cur);
@@ -1810,9 +1814,11 @@ static void android_probe_cpu_topology_locked(void) {
     g_topo_ok = 0;
     CPU_ZERO(&g_ee_mask);
     CPU_ZERO(&g_gfx_mask);
+    CPU_ZERO(&g_render_mask);
     CPU_ZERO(&g_io_mask);
     g_ee_bits = 0ull;
     g_gfx_bits = 0ull;
+    g_render_bits = 0ull;
     g_io_bits = 0ull;
 
     cpu_set_t allowed;
@@ -1869,12 +1875,42 @@ static void android_probe_cpu_topology_locked(void) {
             allowed_n, little_n, big_n, prime_n, min_f, max_f);
 
     if (prime_n >= 1 && big_n >= 1) {
+        /* 3-tier SoC (e.g., 1+4+3 or 1+3+4): Prime -> EE, Big -> GFXQ/Render. */
         g_ee_mask = prime_set;
         g_ee_bits = prime_bits;
         g_gfx_mask = big_set;
         g_gfx_bits = big_bits;
+        g_render_mask = big_set;
+        g_render_bits = big_bits;
         g_topo_ok = 1;
-    } else if (big_n == 0 && prime_n >= 1 && little_n >= 1) {
+    } else if (big_n == 0 && prime_n >= 2 && top_prime >= 0) {
+        /* 2-tier SoC with >= 2 top Big cores (e.g., 2xA76 + 6xA55 Helio G99 / SD 6xx,
+         * or 4xBig + 4xLITTLE): NEVER trap gfxq/render on LITTLE cores.
+         * Dedicate top_prime to EE, remaining Big core(s) to GFXQ, and let Render
+         * share Big cores on 2-Big SoCs (or remaining Big cores on >=3-Big SoCs). */
+        CPU_SET(top_prime, &g_ee_mask);
+        g_ee_bits = (1ull << top_prime);
+        g_gfx_mask = prime_set;
+        CPU_CLR(top_prime, &g_gfx_mask);
+        g_gfx_bits = prime_bits & ~(1ull << top_prime);
+        if (prime_n == 2) {
+            g_render_mask = prime_set;
+            g_render_bits = prime_bits;
+        } else {
+            g_render_mask = g_gfx_mask;
+            g_render_bits = g_gfx_bits;
+        }
+        if (little_n > 0) {
+            for (int c = 0; c < 64; c++) {
+                if (CPU_ISSET(c, &allowed) && !CPU_ISSET(c, &prime_set)) {
+                    CPU_SET(c, &g_io_mask);
+                    g_io_bits |= (1ull << c);
+                }
+            }
+        }
+        g_topo_ok = 1;
+    } else if (big_n == 0 && prime_n == 1 && little_n >= 1) {
+        /* 2-tier cpuset with 1 top core (e.g., Android-filtered 1 Prime + 3..4 Big). */
         cpu_set_t other_set;
         unsigned long long other_bits = 0ull;
         CPU_ZERO(&other_set);
@@ -1887,20 +1923,17 @@ static void android_probe_cpu_topology_locked(void) {
         g_ee_bits = prime_bits;
         g_gfx_mask = other_set;
         g_gfx_bits = other_bits;
-        g_topo_ok = 1;
-    } else if (big_n == 0 && prime_n >= 2 && top_prime >= 0) {
-        CPU_SET(top_prime, &g_ee_mask);
-        g_ee_bits = (1ull << top_prime);
-        g_gfx_mask = prime_set;
-        CPU_CLR(top_prime, &g_gfx_mask);
-        g_gfx_bits = prime_bits & ~(1ull << top_prime);
+        g_render_mask = other_set;
+        g_render_bits = other_bits;
         g_topo_ok = 1;
     }
     if (g_topo_ok) {
-        for (int c = 0; c < 64; c++) {
-            if (CPU_ISSET(c, &allowed) && !CPU_ISSET(c, &g_ee_mask)) {
-                CPU_SET(c, &g_io_mask);
-                g_io_bits |= (1ull << c);
+        if (g_io_bits == 0ull) {
+            for (int c = 0; c < 64; c++) {
+                if (CPU_ISSET(c, &allowed) && !CPU_ISSET(c, &g_ee_mask)) {
+                    CPU_SET(c, &g_io_mask);
+                    g_io_bits |= (1ull << c);
+                }
             }
         }
         if (g_io_bits == 0ull) {
@@ -1908,6 +1941,8 @@ static void android_probe_cpu_topology_locked(void) {
             for (int c = 0; c < 64; c++)
                 if (CPU_ISSET(c, &allowed)) g_io_bits |= (1ull << c);
         }
+        ps2_log("perf: affinity masks ee=0x%llx gfxq=0x%llx render=0x%llx io=0x%llx",
+                g_ee_bits, g_gfx_bits, g_render_bits, g_io_bits);
     }
 }
 
@@ -1957,8 +1992,8 @@ static void android_pin_perf_thread_locked(int slot, int32_t tid) {
         mask = &g_gfx_mask;
         bits = g_gfx_bits;
     } else if (slot == PS2_ADPF_THREAD_RENDER) {
-        mask = &g_gfx_mask;
-        bits = g_gfx_bits;
+        mask = &g_render_mask;
+        bits = g_render_bits;
     }
     if (!mask || bits == 0ull) return;
     int rc = sched_setaffinity(0, sizeof(*mask), mask);
