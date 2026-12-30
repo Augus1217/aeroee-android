@@ -57,7 +57,7 @@ void ps2_pad_publish(int port, const ps2_pad_state *st);
 #else
 #define VK_MAX_VERTS     (1u << 20)
 #define VK_MAX_DRAWS     (1u << 16)
-#define VK_MAX_TEXTURES  8192
+#define VK_MAX_TEXTURES  6144
 #define VK_TEX_BYTES     (512u << 20)
 #define VK_STAGING_BYTES (16u << 20)
 #define VK_COLCLIP_FMT   VK_FORMAT_R32G32B32A32_SFLOAT
@@ -8921,6 +8921,23 @@ void ps2_vk_native_draw(const ps2_vk_native *nd, const ps2_vk_vertex *v, int n) 
 static u32 ps2_vk_texture_ex(u64 key, u32 hash, const u8 *rgba, u32 w, u32 h,
                              u32 want_levels);
 
+static u32 tex_native_mip_levels(u32 w, u32 h) {
+    u32 levels = 1u;
+    while ((w >> levels) || (h >> levels)) levels++;
+#ifdef __ANDROID__
+    if (rt_scale <= 1u && ps2_cfg.anisotropy == 0 && levels > 1u) {
+        static int env_cap = -1;
+        if (env_cap < 0) {
+            const char *e = getenv("PS2_MIP_CAP");
+            env_cap = (e && *e) ? atoi(e) : 1;
+        }
+        if (env_cap > 0 && levels > (u32)env_cap)
+            levels = (u32)env_cap;
+    }
+#endif
+    return levels;
+}
+
 u32 ps2_vk_texture_native(u32 src, u32 x, u32 y, u32 w, u32 h) {
     static u8 *buf;
     static size_t cap;
@@ -8934,9 +8951,12 @@ u32 ps2_vk_texture_native(u32 src, u32 x, u32 y, u32 w, u32 h) {
     if (!px || s->levels > 1u || x >= s->w || y >= s->h) return 0xFFFFFFFFu;
     if (w > s->w - x) w = s->w - x;
     if (h > s->h - y) h = s->h - y;
-    if (!w || !h) return 0xFFFFFFFFu;
-    while ((w >> levels) || (h >> levels)) levels++;
-    if (levels <= 1u) return 0xFFFFFFFFu;
+    if (!w || !h || (w <= 1u && h <= 1u)) return 0xFFFFFFFFu;
+    levels = tex_native_mip_levels(w, h);
+    if (levels == 1u && x == 0u && y == 0u && w == s->w && h == s->h) {
+        s->rec_seq = tex_rec_seq;
+        return src;
+    }
     key = (1ull << 63) | ((s->key * 0x9E3779B97F4A7C15ull) >> 1);
     key ^= ((u64)x << 42) ^ ((u64)y << 30) ^ ((u64)w << 16) ^ (u64)h;
     key |= 1ull << 63;
@@ -8975,11 +8995,10 @@ u32 ps2_vk_texture_native_find(u64 key, u32 hash, u32 w, u32 h) {
 
 u32 ps2_vk_texture_native_rgba(u64 key, u32 hash, const u8 *rgba, u32 w, u32 h) {
     u32 idx, levels = 1;
-    if (!vk_ready || !w || !h) return 0xFFFFFFFFu;
+    if (!vk_ready || !w || !h || (w <= 1u && h <= 1u)) return 0xFFFFFFFFu;
     idx = ps2_vk_texture_native_find(key, hash, w, h);
     if (idx != 0xFFFFFFFFu) return idx;
-    while ((w >> levels) || (h >> levels)) levels++;
-    if (levels <= 1u) return 0xFFFFFFFFu;
+    levels = tex_native_mip_levels(w, h);
     key |= 1ull << 63;
     return ps2_vk_texture_ex(key, hash, rgba, w, h, levels);
 }
