@@ -151,6 +151,7 @@ static void slus_21346_hook_mode_update(ps2_ctx *ctx) {
             case 0x003D8298u: major = 16u; break; /* CModeSceneViewer / Campaign */
             case 0x003CE5E0u:
             case 0x003CEA30u: major = 17u; break; /* CModeWakeLogo / Memorycard */
+            case 0x003CE4F0u: major = 18u; break; /* ModeMissionTitle */
             default:          major = 0u;  break;
             }
         }
@@ -179,6 +180,7 @@ static void slus_21346_hook_mode_update(ps2_ctx *ctx) {
         case 0x003CE460u: /* ModeMovieViewer */
         case 0x003D5EA0u: /* ModeBriefingMovie */
         case 0x003CF390u: /* CModeCM */
+        case 0x003CE4F0u: /* ModeMissionTitle */
             smode = PS2_TOUCH_SCREEN_FMV;
             break;
         default:
@@ -187,6 +189,9 @@ static void slus_21346_hook_mode_update(ps2_ctx *ctx) {
         }
         atomic_store_explicit(&g_21346_in_title, (vptr == 0x003CEF00u) ? 1 : 0, memory_order_relaxed);
         ps2_menu_touch_note_scene_direct(smode, 0, is_boot_mc);
+        if (vptr == 0x003CE4F0u) {
+            ps2_menu_touch_clear_transition();
+        }
         int cswg_allow = 0;
         if (smode == PS2_TOUCH_SCREEN_NORMAL && !is_stage) {
             switch (vptr) {

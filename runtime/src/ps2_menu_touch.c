@@ -50,8 +50,9 @@ static _Atomic u64 g_last_title_field = 0u;
 #define AC5_UI_MAJOR_TITLE        15u
 #define AC5_UI_MAJOR_MAIN_MENU    16u
 #define AC5_UI_MAJOR_BOOT         17u
-#define AC5_UI_MAJOR_FMV          18u
-#define AC5_UI_MAJOR_MISSION_MENU 23u
+#define AC5_UI_MAJOR_FMV           18u
+#define AC5_UI_MAJOR_MISSION_TITLE 21u
+#define AC5_UI_MAJOR_MISSION_MENU  23u
 #define AC5_UI_MAJOR_ARCADE_TL    42u
 static _Atomic int g_ui_seen = 0;
 static _Atomic u32 g_ui_major = 0u;
@@ -741,6 +742,8 @@ void ps2_menu_touch_note_scene_direct(int screen_mode, int is_arcade, int is_boo
     atomic_store_explicit(&g_direct_field, now, memory_order_relaxed);
     if (screen_mode == PS2_TOUCH_SCREEN_TITLE) {
         atomic_store_explicit(&g_last_title_field, now, memory_order_relaxed);
+    } else if (screen_mode == PS2_TOUCH_SCREEN_FMV) {
+        atomic_store_explicit(&g_flight_field, 0u, memory_order_relaxed);
     }
     if (screen_mode == PS2_TOUCH_SCREEN_BOOT && is_boot_mc_check) {
         u64 expected = 0u;
@@ -765,6 +768,9 @@ void ps2_menu_touch_note_scene(uint32_t obj, uint32_t tab,
     if (major == AC5_UI_MAJOR_TITLE || major == AC5_UI_MAJOR_ARCADE_TL ||
         ((major == AC5_UI_MAJOR_MAIN_MENU || major == AC5_UI_MAJOR_MISSION_MENU) && minor < 4u)) {
         atomic_store_explicit(&g_last_title_field, now, memory_order_relaxed);
+    } else if (major == AC5_UI_MAJOR_MISSION_TITLE) {
+        atomic_store_explicit(&g_flight_field, 0u, memory_order_relaxed);
+        ps2_menu_touch_clear_transition();
     }
     if (major == AC5_UI_MAJOR_BOOT && minor == 4u) {
         u64 expected = 0u;
@@ -829,7 +835,8 @@ int ps2_menu_touch_screen_mode(void) {
         return PS2_TOUCH_SCREEN_TITLE;
     }
 
-    if (ps2_perf_ipu_active() || (ui_fresh && ui_major == AC5_UI_MAJOR_FMV)) {
+    if (ps2_perf_ipu_active() ||
+        (ui_fresh && (ui_major == AC5_UI_MAJOR_FMV || ui_major == AC5_UI_MAJOR_MISSION_TITLE))) {
         return PS2_TOUCH_SCREEN_FMV;
     }
 
