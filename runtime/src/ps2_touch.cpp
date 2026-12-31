@@ -2733,6 +2733,49 @@ int ps2_touch_event(const SDL_Event *e) {
         }
         return 1;
     }
+
+    if (!dual_only && ps2_menu_touch_is_transition()) {
+        ComputedButton btn_menu, btn_toggle, btn_back;
+        compute_direct_menu_chrome(&btn_menu, &btn_toggle, &btn_back);
+
+        if (e->type == SDL_EVENT_FINGER_DOWN) {
+            if (hit_button(btn_toggle, px, py)) {
+                g_menu_pad_toggle_held = true;
+                g_menu_pad_toggle_fid = fid;
+                return 1;
+            }
+            if (!g_menu_pad_override) {
+                if (hit_button(btn_menu, px, py)) {
+                    clear_all_touches();
+                    clear_direct_menu_touches();
+                    ps2_ui_set_visible(!ps2_ui_visible());
+                    return 1;
+                }
+                return 1;
+            }
+        } else if (e->type == SDL_EVENT_FINGER_MOTION) {
+            if (g_menu_pad_toggle_held && fid == g_menu_pad_toggle_fid) {
+                return 1;
+            }
+            if (!g_menu_pad_override) {
+                return 1;
+            }
+        } else {
+            if (g_menu_pad_toggle_held && fid == g_menu_pad_toggle_fid) {
+                g_menu_pad_toggle_held = false;
+                if (e->type == SDL_EVENT_FINGER_UP && hit_button_ex(btn_toggle, px, py, 1.40f)) {
+                    clear_all_touches();
+                    clear_direct_menu_touches();
+                    ps2_menu_touch_cancel();
+                    g_menu_pad_override = !g_menu_pad_override;
+                }
+                return 1;
+            }
+            if (!g_menu_pad_override) {
+                return 1;
+            }
+        }
+    }
 #endif
 
     if (e->type == SDL_EVENT_FINGER_DOWN) {
@@ -2867,15 +2910,17 @@ void ps2_touch_apply(float value[PS2_ACT_COUNT]) {
     ps2_menu_touch_set_prompt_replace((menu_prompt_cap && g_enabled && !g_auto_hidden && !g_editor_active && g_cfg.title_prompt_tap) ? 1 : 0);
 
     bool menu_active = (ps2_menu_touch_is_active() != 0);
-    if (!menu_active) {
+    bool menu_transition = (!menu_active && ps2_menu_touch_is_transition() != 0);
+    bool menu_chrome = menu_active || menu_transition;
+    if (!menu_chrome) {
         g_menu_pad_override = false;
     }
-    bool direct_menu = menu_active && !g_menu_pad_override && g_enabled && !g_editor_active;
+    bool direct_menu = menu_chrome && !g_menu_pad_override && g_enabled && !g_editor_active;
     if (direct_menu != g_direct_menu_prev) {
         clear_all_touches();
         clear_direct_menu_touches();
         ps2_cam_touch_reset();
-        if (!menu_active) ps2_menu_touch_cancel();
+        if (!menu_chrome) ps2_menu_touch_cancel();
         g_direct_menu_prev = direct_menu;
     }
 
@@ -3026,6 +3071,20 @@ void ps2_touch_draw(void) {
         }
     }
 
+    if (ps2_menu_touch_is_transition() && !g_menu_pad_override) {
+        ComputedButton btn_menu, btn_toggle, btn_back;
+        compute_direct_menu_chrome(&btn_menu, &btn_toggle, &btn_back);
+        draw_custom_pill(dl, btn_menu, "MENU", false, menu_alpha, true, ps2_android_update_available() != 0);
+        if (idle_fade > 0.001f) {
+            draw_custom_pill(dl, btn_toggle, "PAD", g_menu_pad_toggle_held, btn_alpha, true, false);
+            draw_custom_pill(dl, btn_back, "BACK", false, btn_alpha, false, false);
+        }
+        if (vp.simulated) {
+            dl->PopClipRect();
+        }
+        return;
+    }
+
     int screen_mode = ps2_menu_touch_screen_mode();
     if (screen_mode != PS2_TOUCH_SCREEN_NORMAL) {
         ComputedButton btn_menu, btn_toggle, btn_back;
@@ -3141,7 +3200,7 @@ void ps2_touch_draw(void) {
         }
 
 #ifdef __ANDROID__
-        if (ps2_menu_touch_is_active() && g_menu_pad_override) {
+        if ((ps2_menu_touch_is_active() || ps2_menu_touch_is_transition()) && g_menu_pad_override) {
             ComputedButton btn_menu, btn_toggle, btn_back;
             compute_direct_menu_chrome(&btn_menu, &btn_toggle, &btn_back);
             draw_custom_pill(dl, btn_toggle, "TOUCH", g_menu_pad_toggle_held, btn_alpha, true, false);

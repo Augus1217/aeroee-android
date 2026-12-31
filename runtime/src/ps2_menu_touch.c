@@ -41,13 +41,18 @@ typedef enum {
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic u64 g_flight_field = 0u;
 static _Atomic u64 g_menu_override_field = 0u;
+#define PS2_MENU_TRANSITION_HOLD_FIELDS 75u /* ~1.25s at 60 Hz */
+static _Atomic u64 g_last_valid_pub_field = 0u;
+static _Atomic u64 g_last_title_field = 0u;
 
 /* UI scene tracker (AC5 UI state machine table at 0x003C7F88, machine 1). */
-#define AC5_UI_SCENE_TABLE     0x003C7F88u
-#define AC5_UI_MAJOR_TITLE     15u
-#define AC5_UI_MAJOR_BOOT      17u
-#define AC5_UI_MAJOR_FMV       18u
-#define AC5_UI_MAJOR_ARCADE_TL 42u
+#define AC5_UI_SCENE_TABLE        0x003C7F88u
+#define AC5_UI_MAJOR_TITLE        15u
+#define AC5_UI_MAJOR_MAIN_MENU    16u
+#define AC5_UI_MAJOR_BOOT         17u
+#define AC5_UI_MAJOR_FMV          18u
+#define AC5_UI_MAJOR_MISSION_MENU 23u
+#define AC5_UI_MAJOR_ARCADE_TL    42u
 static _Atomic int g_ui_seen = 0;
 static _Atomic u32 g_ui_major = 0u;
 static _Atomic u32 g_ui_minor = 0u;
@@ -685,14 +690,21 @@ void ps2_menu_touch_draw_end(void) {
     pthread_mutex_lock(&g_lock);
     if (g_work_count > 0) {
         memcpy(g_pub_items, g_work_items, (size_t)g_work_count * sizeof(ps2_menu_touch_item));
+        atomic_store_explicit(&g_last_valid_pub_field, now, memory_order_relaxed);
     }
     g_pub_count = g_work_count;
     g_pub_field = now;
     pthread_mutex_unlock(&g_lock);
 }
 
+void ps2_menu_touch_clear_transition(void) {
+    atomic_store_explicit(&g_last_valid_pub_field, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_last_title_field, 0u, memory_order_relaxed);
+}
+
 void ps2_menu_touch_note_flight_active(void) {
     atomic_store_explicit(&g_flight_field, ps2_kernel_vblank_count(), memory_order_relaxed);
+    ps2_menu_touch_clear_transition();
 }
 
 int ps2_menu_touch_report_title_prompt(int is_arcade, float alpha,
@@ -704,6 +716,7 @@ int ps2_menu_touch_report_title_prompt(int is_arcade, float alpha,
 
     int rep = atomic_load_explicit(&g_prompt_replace_on, memory_order_relaxed);
     u64 now = ps2_kernel_vblank_count();
+    atomic_store_explicit(&g_last_title_field, now, memory_order_relaxed);
 
     pthread_mutex_lock(&g_lock);
     g_title_prompt.active = 1;
@@ -726,6 +739,9 @@ void ps2_menu_touch_note_scene_direct(int screen_mode, int is_arcade, int is_boo
     atomic_store_explicit(&g_direct_mode, screen_mode, memory_order_relaxed);
     atomic_store_explicit(&g_direct_arcade, is_arcade ? 1 : 0, memory_order_relaxed);
     atomic_store_explicit(&g_direct_field, now, memory_order_relaxed);
+    if (screen_mode == PS2_TOUCH_SCREEN_TITLE) {
+        atomic_store_explicit(&g_last_title_field, now, memory_order_relaxed);
+    }
     if (screen_mode == PS2_TOUCH_SCREEN_BOOT && is_boot_mc_check) {
         u64 expected = 0u;
         atomic_compare_exchange_strong_explicit(&g_direct_mc_start_field, &expected, now,
@@ -746,6 +762,10 @@ void ps2_menu_touch_note_scene(uint32_t obj, uint32_t tab,
     atomic_store_explicit(&g_ui_minor, minor, memory_order_relaxed);
     atomic_store_explicit(&g_ui_fn, fn, memory_order_relaxed);
     atomic_store_explicit(&g_ui_field, now, memory_order_relaxed);
+    if (major == AC5_UI_MAJOR_TITLE || major == AC5_UI_MAJOR_ARCADE_TL ||
+        ((major == AC5_UI_MAJOR_MAIN_MENU || major == AC5_UI_MAJOR_MISSION_MENU) && minor < 4u)) {
+        atomic_store_explicit(&g_last_title_field, now, memory_order_relaxed);
+    }
     if (major == AC5_UI_MAJOR_BOOT && minor == 4u) {
         u64 expected = 0u;
         atomic_compare_exchange_strong_explicit(&g_boot_mc_start_field, &expected, now,
@@ -901,6 +921,23 @@ int ps2_menu_touch_is_active(void) {
     int act = active_locked(now);
     pthread_mutex_unlock(&g_lock);
     return act;
+}
+
+int ps2_menu_touch_is_transition(void) {
+    if (!menu_touch_supported()) return 0;
+    u64 now = ps2_kernel_vblank_count();
+    if (in_flight_now(now)) return 0;
+    if (ps2_menu_touch_is_active()) return 0;
+    if (ps2_menu_touch_screen_mode() != PS2_TOUCH_SCREEN_NORMAL) return 0;
+    u64 last_pub = atomic_load_explicit(&g_last_valid_pub_field, memory_order_relaxed);
+    if (last_pub > 0u && now >= last_pub && (now - last_pub) <= PS2_MENU_TRANSITION_HOLD_FIELDS) {
+        return 1;
+    }
+    u64 last_title = atomic_load_explicit(&g_last_title_field, memory_order_relaxed);
+    if (last_title > 0u && now >= last_title && (now - last_title) <= PS2_MENU_TRANSITION_HOLD_FIELDS) {
+        return 1;
+    }
+    return 0;
 }
 
 int ps2_menu_touch_in_flight(void) {

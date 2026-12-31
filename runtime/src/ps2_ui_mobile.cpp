@@ -1314,13 +1314,8 @@ void mobile_tab_gamepad(const ps2_ui_viewport &vp) {
     }
 
     if (has_cap_cam_touch()) {
-        int map_modes = ps2_radar_map_title_mode_count();
-        const char *lbl = (map_modes == 3)
-            ? "3-Mode Map Cycle on Square (Mini / Zoom / Full Map)"
-            : "4-Mode Map Cycle on Square (0% / 33% / 66% / 100%)";
-        const char *hint = (map_modes == 3)
-            ? "Replaces PS2 analog pressure-sensitive Square hold with 3 native tap-to-cycle radar/map modes (Mini, Zoom, Full Map) for modern controllers and touch controls."
-            : "Replaces PS2 analog pressure-sensitive Square hold with 4 native tap-to-cycle radar/map modes for modern controllers and touch controls.";
+        const char *lbl = "3-Mode Map Cycle on Square (0% / 50% / 100%)";
+        const char *hint = "Replaces PS2 analog pressure-sensitive Square hold with 3 tap-to-cycle radar/map zoom levels (0% Default, 50% Zoom, 100% Full Map) for modern controllers and touch controls.";
         bool sq_cycle = ps2_cfg.square_map_cycle != 0;
         if (ImGui::Checkbox(lbl, &sq_cycle)) {
             ps2_cfg.square_map_cycle = sq_cycle ? 1 : 0;

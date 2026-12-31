@@ -70,19 +70,18 @@ typedef struct {
     int      active;
     int      enabled;
     int      mode;       /* 0..mode_count-1 */
-    int      mode_count; /* 4 on SLUS-20851 (0/33/66/100%), 3 on SLUS-21346 (Mini/Zoom/Full) */
+    int      mode_count; /* 3 (0% / 50% / 100%) */
     float    zoom;       /* guest radar zoom float */
     int      ctrl_type;
     uint64_t last_field;
 } ps2_radar_map_state;
 
-/* Shared rising-edge tap cycler & telemetry updater for Square map/radar zoom.
- * Returns 1 if square_map_cycle is enabled and the caller should route through
- * the title's native non-pressure tap cycler (setting *out_rising to 0 or 1). */
-int  ps2_radar_map_step(int cur_mode, float cur_zoom, int raw_pressed,
-                        int ctrl_type, int mode_count, int *out_rising);
+/* Shared rising-edge 3-mode tap cycler (0% / 50% / 100%) & telemetry updater
+ * for Square map/radar zoom. Returns 1 if square_map_cycle is enabled and writes
+ * the active mode (0=Default, 1=50%, 2=100%) to *out_mode. */
+int  ps2_radar_map_step(int mission_reset, float cur_zoom, int raw_pressed, int *out_mode);
 
-/* Returns native radar map mode count for the active title (4 on SLUS-20851, 3 on SLUS-21346). */
+/* Returns radar map cycle mode count (3: 0% / 50% / 100%). */
 int  ps2_radar_map_title_mode_count(void);
 
 void ps2_radar_map_get_state(ps2_radar_map_state *out);

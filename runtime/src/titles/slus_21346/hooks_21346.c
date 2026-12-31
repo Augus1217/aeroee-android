@@ -211,6 +211,9 @@ static void slus_21346_hook_mode_update(ps2_ctx *ctx) {
             }
         }
         atomic_store_explicit(&g_21346_cswg_allow, cswg_allow, memory_order_relaxed);
+        if (smode == PS2_TOUCH_SCREEN_NORMAL && !cswg_allow) {
+            ps2_menu_touch_clear_transition();
+        }
     }
 #endif
 
@@ -325,28 +328,20 @@ static void slus_21346_hook_cam_touch_flight(ps2_ctx *ctx) {
 }
 
 static void slus_21346_hook_radar_map_cycle(ps2_ctx *ctx) {
-    static u8 s_radar_was_cycled = 0u;
     u32 radar = ctx->r[4].uw[0];
     if (radar < 0x00100000u || radar + 884u >= PS2_RAM_SIZE) return;
 
-    int has_full = (ps2_r8(radar + 879u) != 0u) ? 1 : 0;
-    int mode_count = has_full ? 3 : 2;
-    int mode = (int)ps2_r8(radar + 877u);
-    if (mode >= mode_count) mode = 0;
+    u32 frame_cnt = ps2_r32(radar + 760u);
     float zoom = rd_f32_21346(radar + 768u);
     if (!isfinite(zoom)) zoom = 0.0f;
     float raw_f12 = ctx->f[12].f;
     int pressed = (isfinite(raw_f12) && raw_f12 > 0.5f) ? 1 : 0;
+    int mode = 0;
 
-    int rising = 0;
-    if (ps2_radar_map_step(mode, zoom, pressed, 0, mode_count, &rising)) {
-        s_radar_was_cycled = 1u;
-        ps2_w8(radar + 240u, 0u);
-        ctx->f[12].f = rising ? 1.0f : 0.0f;
-    } else if (s_radar_was_cycled) {
-        s_radar_was_cycled = 0u;
+    if (ps2_radar_map_step(frame_cnt <= 2u, zoom, pressed, &mode)) {
+        /* Route through native analog pressure zoom engine (radar+240 == 1): 0% / 50% / 100%. */
         ps2_w8(radar + 240u, 1u);
-        ps2_w8(radar + 877u, 0u);
+        ctx->f[12].f = (mode == 0) ? 0.0f : (mode == 1) ? 0.50f : 1.0f;
     }
 }
 
@@ -626,10 +621,14 @@ typedef struct {
 
 static int swg_find_visual_path_in_bc(u32 swg_data, u32 bc_addr, char segs[8][32], int *out_nseg) {
     if (bc_addr < 0x00100000u || bc_addr + 8u >= PS2_RAM_SIZE) return 0;
-    swg_bc_val_t stk[16];
+    swg_bc_val_t stk[32];
     int sp = 0;
+    char eq_var[32];
+    int  eq_val = -1;
+    int  has_eq = 0;
+    eq_var[0] = '\0';
     u32 pc = bc_addr;
-    for (int step = 0; step < 96 && pc + 4u < PS2_RAM_SIZE; step++) {
+    for (int step = 0; step < 160 && pc + 4u < PS2_RAM_SIZE; step++) {
         u32 op = ps2_r32(pc);
         pc += 4u;
         if (op == 0u) break;
@@ -653,12 +652,20 @@ static int swg_find_visual_path_in_bc(u32 swg_data, u32 bc_addr, char segs[8][32
                         v.kind = 1;
                         v.nseg = 1;
                     }
+                } else if (t == 1u) {
+                    if (pc + 4u > end) break;
+                    float fv = rd_f32_21346(pc);
+                    pc += 4u;
+                    if (isfinite(fv)) {
+                        v.kind = 2;
+                        v.ival = (int)fv;
+                    }
                 } else if (t == 7u) {
                     if (pc + 4u > end) break;
                     v.kind = 2;
                     v.ival = (int)ps2_r32(pc);
                     pc += 4u;
-                } else if (t == 1u || t == 4u || t == 5u) {
+                } else if (t == 4u || t == 5u) {
                     if (pc + 4u > end) break;
                     pc += 4u;
                 } else if (t == 6u) {
@@ -669,7 +676,7 @@ static int swg_find_visual_path_in_bc(u32 swg_data, u32 bc_addr, char segs[8][32
                 } else {
                     break;
                 }
-                if (sp < 16) stk[sp++] = v;
+                if (sp < 32) stk[sp++] = v;
             }
             pc = end;
         } else if (op == 0x19u) { /* ActionGetVariable */
@@ -677,6 +684,59 @@ static int swg_find_visual_path_in_bc(u32 swg_data, u32 bc_addr, char segs[8][32
                 stk[sp - 1].kind = 3;
                 stk[sp - 1].nseg = 1;
             }
+        } else if (op == 0x1Au || op == 0x37u) { /* ActionSetVariable / ActionDefineLocal */
+            if (sp >= 2) {
+                sp--; /* val */
+                swg_bc_val_t name = stk[--sp];
+                if (has_eq && name.kind == 1 && strcmp(name.path[0], eq_var) == 0) {
+                    has_eq = 0;
+                }
+            } else {
+                sp = 0;
+            }
+        } else if (op == 0x44u) { /* ActionEquals2 */
+            swg_bc_val_t z;
+            memset(&z, 0, sizeof(z));
+            if (sp >= 2) {
+                swg_bc_val_t rhs = stk[--sp];
+                swg_bc_val_t lhs = stk[--sp];
+                if (lhs.kind == 3 && lhs.nseg == 1 && rhs.kind == 2) {
+                    memcpy(eq_var, lhs.path[0], sizeof(eq_var));
+                    eq_val = rhs.ival;
+                    has_eq = 1;
+                } else if (rhs.kind == 3 && rhs.nseg == 1 && lhs.kind == 2) {
+                    memcpy(eq_var, rhs.path[0], sizeof(eq_var));
+                    eq_val = lhs.ival;
+                    has_eq = 1;
+                }
+            } else {
+                sp = 0;
+            }
+            if (sp < 32) stk[sp++] = z;
+        } else if (op == 0x42u) { /* ActionAdd2 */
+            swg_bc_val_t res;
+            memset(&res, 0, sizeof(res));
+            if (sp >= 2) {
+                swg_bc_val_t rhs = stk[--sp];
+                swg_bc_val_t lhs = stk[--sp];
+                if (lhs.kind == 1 && rhs.kind == 3 && rhs.nseg == 1 &&
+                    has_eq && strcmp(rhs.path[0], eq_var) == 0) {
+                    snprintf(res.path[0], sizeof(res.path[0]), "%s%d", lhs.path[0], eq_val);
+                    res.kind = 1;
+                    res.nseg = 1;
+                } else if (lhs.kind == 1 && rhs.kind == 2) {
+                    snprintf(res.path[0], sizeof(res.path[0]), "%s%d", lhs.path[0], rhs.ival);
+                    res.kind = 1;
+                    res.nseg = 1;
+                } else if (lhs.kind == 1 && rhs.kind == 1) {
+                    snprintf(res.path[0], sizeof(res.path[0]), "%s%s", lhs.path[0], rhs.path[0]);
+                    res.kind = 1;
+                    res.nseg = 1;
+                }
+            } else {
+                sp = 0;
+            }
+            if (sp < 32) stk[sp++] = res;
         } else if (op == 0x49u) { /* ActionGetMember */
             if (sp >= 2) {
                 swg_bc_val_t m = stk[--sp];
@@ -698,8 +758,11 @@ static int swg_find_visual_path_in_bc(u32 swg_data, u32 bc_addr, char segs[8][32
                 swg_bc_val_t argc = stk[--sp];
                 int narg = (argc.kind == 2 && argc.ival > 0) ? argc.ival : 0;
                 if (narg > sp) narg = sp;
+                const swg_bc_val_t *arg0 = (narg >= 1 && sp >= 1) ? &stk[sp - 1] : NULL;
+                int skip_normal = (has_eq && arg0 && arg0->kind == 1 &&
+                                   strcmp(arg0->path[0], "normal") == 0);
                 sp -= narg;
-                if (obj.kind == 3 && obj.nseg >= 2 && meth.kind == 1 &&
+                if (!skip_normal && obj.kind == 3 && obj.nseg >= 2 && meth.kind == 1 &&
                     (strcmp(meth.path[0], "gotoAndStop") == 0 ||
                      strcmp(meth.path[0], "gotoAndPlay") == 0)) {
                     const char *last = obj.path[obj.nseg - 1];
@@ -708,6 +771,10 @@ static int swg_find_visual_path_in_bc(u32 swg_data, u32 bc_addr, char segs[8][32
                         strcmp(last, "cur") != 0 &&
                         strncmp(last, "help", 4) != 0 &&
                         strncmp(last, "info", 4) != 0 &&
+                        strcmp(last, "contents") != 0 &&
+                        strcmp(last, "mcA") != 0 &&
+                        strcmp(last, "mcB") != 0 &&
+                        strcmp(last, "mcC") != 0 &&
                         strcmp(obj.path[0], "SWG") != 0) {
                         for (int k = 0; k < obj.nseg; k++) {
                             memcpy(segs[k], obj.path[k], 32);
@@ -718,13 +785,43 @@ static int swg_find_visual_path_in_bc(u32 swg_data, u32 bc_addr, char segs[8][32
                 }
                 swg_bc_val_t z;
                 memset(&z, 0, sizeof(z));
-                if (sp < 16) stk[sp++] = z;
+                if (sp < 32) stk[sp++] = z;
             }
+        } else if (op == 0x3Du) { /* ActionCallFunction */
+            if (sp >= 2) {
+                sp--; /* fn */
+                swg_bc_val_t argc = stk[--sp];
+                int narg = (argc.kind == 2 && argc.ival > 0) ? argc.ival : 0;
+                if (narg > sp) narg = sp;
+                sp -= narg;
+            } else {
+                sp = 0;
+            }
+            swg_bc_val_t z;
+            memset(&z, 0, sizeof(z));
+            if (sp < 32) stk[sp++] = z;
+        } else if (op == 0x13u || op == 0x4Bu || op == 0x4Cu) { /* Not / Inc / Dec */
+            swg_bc_val_t z;
+            memset(&z, 0, sizeof(z));
+            if (sp > 0) stk[sp - 1] = z;
+        } else if (op == 0x5Cu || op == 0x0Fu || op == 0x10u || op == 0x11u ||
+                   op == 0x12u || op == 0x45u || op == 0x46u || op == 0x47u || op == 0x48u) {
+            swg_bc_val_t z;
+            memset(&z, 0, sizeof(z));
+            if (sp >= 2) sp -= 2;
+            else sp = 0;
+            if (sp < 32) stk[sp++] = z;
         } else if (op == 0x17u) { /* Pop */
             if (sp > 0) sp--;
         } else if (op == 0x4Au) { /* SetMember */
             if (sp >= 3) sp -= 3;
             else sp = 0;
+        } else if (op == 0x2Fu) { /* ActionJump */
+            pc += 4u;
+            has_eq = 0;
+        } else if (op == 0x32u) { /* ActionIf */
+            if (sp > 0) sp--;
+            pc += 4u;
         } else if (op == 0x34u || op == 0x35u) { /* Jump / If */
             pc += 4u;
         }

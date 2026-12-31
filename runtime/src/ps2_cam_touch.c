@@ -521,21 +521,17 @@ void hook_cam_touch_flight(ps2_ctx *ctx) {
     }
 }
 
-/* ---- Native Square Map/Radar Zoom Cycling (Title-Agnostic Core + SLUS-20851 Adapter) ---- */
+/* ---- Native Square Map/Radar Zoom Cycling (Title-Agnostic 3-Mode Core: 0% / 50% / 100%) ---- */
 static pthread_mutex_t g_radar_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic u64 g_radar_last_field = 0u;
 static int   g_radar_prev_pressed = 0;
 static int   g_radar_last_mode = 0;
-static int   g_radar_last_mode_count = 4;
+static int   g_radar_last_mode_count = 3;
 static float g_radar_last_zoom = 0.0f;
 static int   g_radar_last_ctrl_type = 0;
 
 int ps2_radar_map_title_mode_count(void) {
-#ifdef PS2_CLEANROOM
-    const ps2_title_profile_t *tp = ps2_title_get_active();
-    if (tp && tp->id == PS2_TITLE_SLUS_21346) return 3;
-#endif
-    return 4;
+    return 3;
 }
 
 void ps2_radar_map_get_state(ps2_radar_map_state *out) {
@@ -555,11 +551,9 @@ void ps2_radar_map_get_state(ps2_radar_map_state *out) {
     pthread_mutex_unlock(&g_radar_lock);
 }
 
-int ps2_radar_map_step(int cur_mode, float cur_zoom, int raw_pressed,
-                       int ctrl_type, int mode_count, int *out_rising) {
-    if (out_rising) *out_rising = 0;
+int ps2_radar_map_step(int mission_reset, float cur_zoom, int raw_pressed, int *out_mode) {
+    if (out_mode) *out_mode = 0;
     if (!isfinite(cur_zoom)) cur_zoom = 0.0f;
-    if (mode_count < 2) mode_count = 2;
 
     u64 now = ps2_kernel_vblank_count();
     u64 prev_field = atomic_exchange_explicit(&g_radar_last_field, now, memory_order_relaxed);
@@ -568,60 +562,55 @@ int ps2_radar_map_step(int cur_mode, float cur_zoom, int raw_pressed,
         pthread_mutex_lock(&g_radar_lock);
         g_radar_prev_pressed = 0;
         g_radar_last_mode = 0;
-        g_radar_last_mode_count = mode_count;
+        g_radar_last_mode_count = 3;
         g_radar_last_zoom = cur_zoom;
-        g_radar_last_ctrl_type = ctrl_type;
+        g_radar_last_ctrl_type = 0;
         pthread_mutex_unlock(&g_radar_lock);
         return 0;
     }
 
-    if (ctrl_type != 3) {
-        int pressed = raw_pressed ? 1 : 0;
-        int rising = 0;
-
-        pthread_mutex_lock(&g_radar_lock);
-        if (prev_field == 0u || now > prev_field + 10u) {
-            g_radar_prev_pressed = pressed;
-        }
-        rising = (pressed && !g_radar_prev_pressed) ? 1 : 0;
-        g_radar_prev_pressed = pressed;
-        g_radar_last_mode = (cur_mode + rising) % mode_count;
-        g_radar_last_mode_count = mode_count;
-        g_radar_last_zoom = cur_zoom;
-        g_radar_last_ctrl_type = 3;
-        pthread_mutex_unlock(&g_radar_lock);
-
-        if (out_rising) *out_rising = rising;
-        return 1;
-    }
+    int pressed = raw_pressed ? 1 : 0;
+    int mode = 0;
 
     pthread_mutex_lock(&g_radar_lock);
-    g_radar_last_mode = cur_mode;
-    g_radar_last_mode_count = mode_count;
+    if (mission_reset) {
+        g_radar_last_mode = 0;
+        g_radar_prev_pressed = pressed;
+    } else if (prev_field == 0u || now > prev_field + 10u) {
+        g_radar_prev_pressed = pressed;
+    }
+    int rising = (pressed && !g_radar_prev_pressed) ? 1 : 0;
+    g_radar_prev_pressed = pressed;
+    if (rising) {
+        g_radar_last_mode = (g_radar_last_mode + 1) % 3;
+    }
+    g_radar_last_mode_count = 3;
     g_radar_last_zoom = cur_zoom;
-    g_radar_last_ctrl_type = ctrl_type;
+    g_radar_last_ctrl_type = 0;
+    mode = g_radar_last_mode;
     pthread_mutex_unlock(&g_radar_lock);
-    return 0;
+
+    if (out_mode) *out_mode = mode;
+    return 1;
 }
 
 void hook_radar_map_cycle(ps2_ctx *ctx) {
     u32 radar = ctx->r[4].uw[0];
     if (radar < 0x00100000u || radar + 1284u >= PS2_RAM_SIZE) return;
 
-    u32 ctrl_type = ctx->r[7].uw[0] & 0xFFu;
-    int mode = (int)(ps2_r8(radar + 1280u) & 3u);
+    u32 frame_cnt = ps2_r32(radar + 1128u);
     float zoom = rd_f32(radar + 1136u);
     float raw_f12 = ctx->f[12].f;
     int pressed = (isfinite(raw_f12) && raw_f12 > 0.5f) ? 1 : 0;
-    int rising = 0;
+    int mode = 0;
 
-    if (!ps2_cfg.square_map_cycle && mode != 0) {
+    if (ps2_r8(radar + 1280u) != 0u) {
         ps2_w8(radar + 1280u, 0u);
     }
 
-    if (ps2_radar_map_step(mode, zoom, pressed, (int)ctrl_type, 4, &rising)) {
-        /* Route through native non-pressure 4-mode tap cycler (a3 == 3). */
-        ctx->r[7].ud[0] = 3u;
-        ctx->f[12].f = rising ? 1.0f : 0.0f;
+    if (ps2_radar_map_step(frame_cnt <= 2u, zoom, pressed, &mode)) {
+        /* Route through native analog zoom engine (a3 == 0): 0% / 50% / 100%. */
+        ctx->r[7].ud[0] = 0u;
+        ctx->f[12].f = (mode == 0) ? 0.0f : (mode == 1) ? 0.70f : 1.0f;
     }
 }

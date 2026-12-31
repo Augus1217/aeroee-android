@@ -71,6 +71,8 @@ typedef struct {
 void ps2_menu_touch_note_scene(uint32_t obj, uint32_t tab,
                                uint32_t major, uint32_t minor, uint32_t fn);
 void ps2_menu_touch_note_scene_direct(int screen_mode, int is_arcade, int is_boot_mc_check);
+void ps2_menu_touch_clear_transition(void);
+int  ps2_menu_touch_is_transition(void);
 void ps2_menu_touch_note_flight_active(void);
 int  ps2_menu_touch_report_title_prompt(int is_arcade, float alpha,
                                         float gx0, float gy0,

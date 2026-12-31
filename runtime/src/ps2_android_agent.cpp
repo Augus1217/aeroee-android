@@ -2124,6 +2124,7 @@ int ps2_agent_exec_command(const char *raw_cmd, char *out_json, int out_cap) {
 #ifdef __ANDROID__
             ps2_menu_touch_snapshot snap{};
             ps2_menu_touch_get_snapshot(&snap);
+            int in_trans = ps2_menu_touch_is_transition();
             int smode = ps2_menu_touch_screen_mode();
             ps2_title_prompt_state tp{};
             ps2_menu_touch_get_title_prompt(&tp);
@@ -2141,7 +2142,7 @@ int ps2_agent_exec_command(const char *raw_cmd, char *out_json, int out_cap) {
                     pos = (pos + add < (size_t)out_cap) ? (pos + add) : (size_t)(out_cap - 1);
                 }
             };
-            app("{\"ok\":true,\"active\":%s,\"screen_mode\":\"%s\",\"in_flight\":%s,\"depth\":%d,\"sel\":%d,\"max\":%d,"
+            app("{\"ok\":true,\"active\":%s,\"transition\":%s,\"screen_mode\":\"%s\",\"in_flight\":%s,\"depth\":%d,\"sel\":%d,\"max\":%d,"
                 "\"stepping\":%s,\"step_target_depth\":%d,\"step_target_idx\":%d,"
                 "\"draw_field\":%llu,\"input_field\":%llu,"
                 "\"title_prompt\":{\"active\":%s,\"is_arcade\":%s,\"suppressed\":%s,\"alpha\":%.3f},"
@@ -2149,6 +2150,7 @@ int ps2_agent_exec_command(const char *raw_cmd, char *out_json, int out_cap) {
                 "\"host_w\":%.1f,\"host_h\":%.1f,\"swap_w\":%.1f,\"swap_h\":%.1f,"
                 "\"guest_w\":%.1f,\"guest_h\":%.1f},\"items\":[",
                 snap.active ? "true" : "false",
+                in_trans ? "true" : "false",
                 ps2_menu_touch_screen_mode_name(smode),
                 snap.in_flight ? "true" : "false",
                 snap.active_depth, snap.active_sel, snap.active_max,
