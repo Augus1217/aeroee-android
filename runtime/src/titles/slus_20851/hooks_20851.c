@@ -124,6 +124,23 @@ static void slus_20851_hook_wingman_static(ps2_ctx *ctx) {
     }
 }
 
+static void slus_20851_hook_wingman_zoom_input(ps2_ctx *ctx) {
+    /* Allow D-Pad wingman commands at 0x001284D8 (c.eq.s $f1, $f0) while map is zoomed. */
+    ctx->f[1].f = 0.0f;
+}
+
+static void slus_20851_hook_wingman_zoom_hud(ps2_ctx *ctx) {
+    /* At 0x001342DC (c.eq.s $f1, $f0): when wingman command popup bit (s0+876+27 & 1) is
+     * active, route to the native D-Pad command prompt instead of clearing it at 0x00134354.
+     * Once the popup timer (0x00149238) expires, zoomed 50%/100% map returns automatically. */
+    u32 radar = ctx->r[16].uw[0]; /* s0 */
+    if (radar >= 0x00100000u && radar + 912u < PS2_RAM_SIZE) {
+        if ((ps2_r8(radar + 876u + 27u) & 1u) != 0u) {
+            ctx->f[1].f = 0.0f;
+        }
+    }
+}
+
 static void slus_20851_hook_ccip_ugb_x(ps2_ctx *ctx) {
     ctx->r[19].sd[0] = (s64)ps2_aspect_compress_hud_x(ctx->r[19].sw[0]);
 }
@@ -226,6 +243,8 @@ const ps2_cleanroom_binding k_slus_20851_hooks[] = {
     { 0x00126168u, hook_cam_touch_flight },
     { 0x001281B8u, hook_menu_player_control },
 #endif
+    { 0x001284D8u, slus_20851_hook_wingman_zoom_input },
+    { 0x001342DCu, slus_20851_hook_wingman_zoom_hud },
     { 0x00134598u, rn_tap_cr_group_0 },
     { 0x00134EB0u, rn_tap_cr_group_1 },
     { 0x00135378u, rn_tap_cr_group_2 },
@@ -319,6 +338,8 @@ const ps2_symbol k_slus_20851_symbols[] = {
     { 0x00126168u, "hook_cam_touch_flight" },
     { 0x001281B8u, "hook_menu_player_control" },
 #endif
+    { 0x001284D8u, "hook_wingman_zoom_input" },
+    { 0x001342DCu, "hook_wingman_zoom_hud" },
     { 0x00140A78u, "hook_wingman_static" },
     { 0x00142D2Cu, "hook_ccip_ugb_x" },
     { 0x001435E0u, "hook_ccip_bdsp_x" },
