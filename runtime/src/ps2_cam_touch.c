@@ -246,6 +246,9 @@ void ps2_cam_touch_reset(void) {
     g_returning = 0;
     g_override_active = 0;
     g_rstick_yield_field = 0u;
+    g_last_target_look = 0;
+    g_last_game_yaw = 0.0f;
+    g_last_game_pitch = 0.0f;
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -303,6 +306,7 @@ int ps2_cam_touch_step_flight(const ps2_cam_flight_frame *in,
     atomic_store_explicit(&g_last_ee_frame, ps2_aspect_ee_frame_seq(), memory_order_relaxed);
 
     pthread_mutex_lock(&g_lock);
+    int prev_target_look = g_last_target_look;
     g_last_s4 = in->cam_ptr;
     g_last_view_mode = view_mode;
     g_last_on_ground = on_ground;
@@ -322,6 +326,17 @@ int ps2_cam_touch_step_flight(const ps2_cam_flight_frame *in,
         g_override_active = 0;
         pthread_mutex_unlock(&g_lock);
         return 0;
+    }
+
+    if (prev_target_look && !in->target_look && !g_touch_held) {
+        g_yaw_rad = wrap_pi(in->game_yaw_rad);
+        g_pitch_rad = in->game_pitch_rad;
+        g_virt_yaw_rad = g_yaw_rad;
+        g_virt_pitch_rad = g_pitch_rad;
+        g_gyro_overshoot_ok = 0;
+        g_touch_drag_accum = 0.0f;
+        g_override_active = 1;
+        g_returning = 1;
     }
 
     if (!g_override_active) {
@@ -453,6 +468,8 @@ int ps2_cam_touch_step_flight(const ps2_cam_flight_frame *in,
             g_pitch_rad = 0.0f;
             g_virt_yaw_rad = 0.0f;
             g_virt_pitch_rad = 0.0f;
+            g_last_game_yaw = 0.0f;
+            g_last_game_pitch = 0.0f;
             g_returning = 0;
             g_override_active = 0;
             *out_pitch_rad = 0.0f;
