@@ -51,7 +51,9 @@ void main() {
     float X = (s.x + (0.5 - k.xoff) * w) * pc.inv_size.x - w;
     float Y = (s.y + (0.5 - k.yoff) * w) * pc.inv_size.y - w;
     float zlim = min(16777215.0, k.zmax);
-    float Z = min(max(s.z * k.zscale, 0.0), zlim * max(w, 0.0)) / k.zmax;
+    float Z = pc.mesh_pad != 0u
+        ? (s.z * k.zscale) / k.zmax
+        : min(max(s.z * k.zscale, 0.0), zlim * max(w, 0.0)) / k.zmax;
     gl_Position = vec4(X, Y, Z, w);
 
     vec4 cc = k.c[0] * p.x + k.c[1] * p.y + k.c[2] * p.z + k.c[3];

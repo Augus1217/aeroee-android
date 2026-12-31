@@ -667,7 +667,7 @@ static VkDescriptorSetLayout mesh_slayout;
 static VkPipeline present_pipe, present_fast_pipe;
 static VkShaderModule gs_zfs, colclip_fs;
 static VkPipeline colclip_pipe;
-static int zcopy_ok, colclip_ok, dual_src_blend_ok, clip_distance_ok;
+static int zcopy_ok, colclip_ok, dual_src_blend_ok, clip_distance_ok, depth_clamp_ok;
 static int roaa_color_ok, feedback_loop_ok, adreno_gpu;
 static VkRenderPass rt_rps[4][3][2][3];
 static VkRenderPass rt_rp_compat_mode[4];
@@ -1568,6 +1568,7 @@ static VkPipeline get_pipeline_ex(u32 topology, u32 blend, u32 depth, u32 mesh,
     memset(&rs, 0, sizeof(rs));
     rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.depthClampEnable = (mesh && depth_clamp_ok) ? VK_TRUE : VK_FALSE;
     rs.cullMode = cull ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
     rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     rs.lineWidth = 1.0f;
@@ -2810,6 +2811,12 @@ static int vk_init(void) {
             clip_distance_ok = 0;
             ps2_log("vk: shaderClipDistance unavailable on this GPU; using non-clip mesh vertex shader");
         }
+        if (supported.depthClamp) {
+            f2.features.depthClamp = VK_TRUE;
+            depth_clamp_ok = 1;
+        } else {
+            depth_clamp_ok = 0;
+        }
         if (supported.samplerAnisotropy) f2.features.samplerAnisotropy = VK_TRUE;
         else max_aniso = 0.0f;
         if (supported.wideLines) f2.features.wideLines = VK_TRUE;
@@ -2818,8 +2825,8 @@ static int vk_init(void) {
         else max_point_size = 1.0f;
         if (max_line_width < 1.0f) max_line_width = 1.0f;
         if (max_point_size < 1.0f) max_point_size = 1.0f;
-        ps2_log("vk: features: dualSrcBlend=%d shaderClipDistance=%d wideLines=%d largePoints=%d",
-                dual_src_blend_ok, clip_distance_ok,
+        ps2_log("vk: features: dualSrcBlend=%d shaderClipDistance=%d depthClamp=%d wideLines=%d largePoints=%d",
+                dual_src_blend_ok, clip_distance_ok, depth_clamp_ok,
                 (int)f2.features.wideLines, (int)f2.features.largePoints);
     }
     {
@@ -6691,7 +6698,7 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
         pc.fogcol[1] = (float)((d->fogcol >> 8) & 0xFF) / 255.0f;
         pc.fogcol[2] = (float)((d->fogcol >> 16) & 0xFF) / 255.0f;
         pc.mesh_block = d->native == PS2_VK_NATIVE_MESH ? d->mblock : 0u;
-        pc.mesh_pad = 0u;
+        pc.mesh_pad = (d->native == PS2_VK_NATIVE_MESH && depth_clamp_ok) ? 1u : 0u;
         if (!have_pc) {
             vkCmdPushConstants(cmd, gs_layout,
                                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,

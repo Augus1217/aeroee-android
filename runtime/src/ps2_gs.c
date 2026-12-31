@@ -709,7 +709,9 @@ static void gs_mip_level(u32 lod, u32 psm, u32 *tbp, u32 *tbw,
     if (!lod) return;
     if ((tex1_reg() >> 9) & 1ull) {
         for (i = 0; i < lod; i++) {
-            *tbp += *w * *h * bits / 8u;
+            u32 step_w = *tbw > *w ? *tbw : *w;
+            u32 bytes = (step_w * *h * bits) / 8u;
+            *tbp += (bytes + 255u) & ~255u;
             *tbw = *tbw > 64u ? *tbw >> 1 : 64u;
             *w = *w > 1u ? *w >> 1 : 1u;
             *h = *h > 1u ? *h >> 1 : 1u;
@@ -4503,7 +4505,7 @@ void ps2_gs_native_state(ps2_vk_state *st) {
     fill_defer_tex = sw && !verify;
     fill_state(st);
     fill_defer_tex = 0;
-    if (sw && st->tme && !st->tex_rt && st->tex_index != 0xFFFFFFFFu && st->tex_lod == 0u
+    if (sw && st->tme && !st->tex_rt && st->tex_index != 0xFFFFFFFFu
         && ps2_vk_enabled() && ps2_vk_mesh_material_ok(st)) {
         u32 iw, ih, x0 = 0, y0 = 0, w, h, idx;
         if (st->tex_index == GS_TEX_DEFERRED) { iw = fill_defer_w; ih = fill_defer_h; }
@@ -4519,7 +4521,7 @@ void ps2_gs_native_state(ps2_vk_state *st) {
         if (w > iw - x0) w = iw - x0;
         if (h > ih - y0) h = ih - y0;
         idx = 0xFFFFFFFFu;
-        {
+        if (st->tex_lod == 0u) {
             static u8 *buf;
             static size_t cap;
             u32 hash;
@@ -4554,7 +4556,7 @@ void ps2_gs_native_state(ps2_vk_state *st) {
             }
         }
         if (idx == 0xFFFFFFFFu) {
-            st_uprec.fallback++;
+            if (st->tex_lod == 0u) st_uprec.fallback++;
             if (st->tex_index == GS_TEX_DEFERRED) native_state_decode(st);
             if (st->tex_index != 0xFFFFFFFFu)
                 idx = ps2_vk_texture_native(st->tex_index, x0, y0, w, h);
