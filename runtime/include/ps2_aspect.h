@@ -47,6 +47,8 @@ void ps2_aspect_debug_info(int *scene_tracked, int *scene_is_stage,
 /* EE thread: recompute current frame aspect mode & factor from live scene state. */
 void ps2_aspect_ee_update(ps2_aspect_state *out);
 void ps2_aspect_ee_current(ps2_aspect_state *out);
+/* Compress an unscaled 4:3 HUD X coordinate ([0..512]) around screen center for widescreen alignment. */
+s32  ps2_aspect_compress_hud_x(s32 x_4_3);
 
 /* GS / replay thread: receive frame-exact RN_TAG_ASPECT from gfxq stream. */
 void ps2_aspect_gs_set(int mode, float k_horiz);

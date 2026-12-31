@@ -116,6 +116,26 @@ void slus_20851_hook_slerp_clamp_dot(ps2_ctx *ctx) {
     if (clamped) ps2_cleanroom_note_slerp_clamp();
 }
 
+static void slus_20851_hook_wingman_static(ps2_ctx *ctx) {
+    u32 sp = ctx->r[29].uw[0];
+    if (sp >= 0x00100000u && sp + 392u < PS2_RAM_SIZE) {
+        ps2_w32(sp + 384u, 0u);
+        ps2_w32(sp + 388u, 0u);
+    }
+}
+
+static void slus_20851_hook_ccip_ugb_x(ps2_ctx *ctx) {
+    ctx->r[19].sd[0] = (s64)ps2_aspect_compress_hud_x(ctx->r[19].sw[0]);
+}
+
+static void slus_20851_hook_ccip_bdsp_x(ps2_ctx *ctx) {
+    ctx->r[21].sd[0] = (s64)ps2_aspect_compress_hud_x(ctx->r[21].sw[0]);
+}
+
+static void slus_20851_hook_ccip_gpb_x(ps2_ctx *ctx) {
+    ctx->r[18].sd[0] = (s64)ps2_aspect_compress_hud_x(ctx->r[18].sw[0]);
+}
+
 const ps2_cleanroom_binding k_slus_20851_overrides[] = {
     { 0x0032FF68u, hle_write },
     { 0x00331320u, hle_sceSifInitRpc },
@@ -233,18 +253,22 @@ const ps2_cleanroom_binding k_slus_20851_hooks[] = {
     { 0x0013FB70u, rn_tap_cr_group_22 },
     { 0x00140780u, rn_tap_cr_group_23 },
     { 0x00140A20u, rn_tap_cr_group_24 },
+    { 0x00140A78u, slus_20851_hook_wingman_static },
     { 0x001410D0u, rn_tap_cr_group_25 },
     { 0x00141478u, rn_tap_cr_group_26 },
     { 0x00141AC8u, rn_tap_cr_group_27 },
     { 0x00141EC8u, rn_tap_cr_group_28 },
     { 0x00142708u, rn_tap_cr_spw_saam },
     { 0x00142A38u, rn_tap_cr_group_29 },
+    { 0x00142D2Cu, slus_20851_hook_ccip_ugb_x },
     { 0x00142F48u, rn_tap_cr_spw_rcl },
     { 0x001431E0u, rn_tap_cr_spw_bdsp },
+    { 0x001435E0u, slus_20851_hook_ccip_bdsp_x },
     { 0x00143808u, rn_tap_cr_spw_rcam },
     { 0x00143B98u, rn_tap_cr_spw_ecmp },
     { 0x00143D00u, rn_tap_cr_spw_tls },
     { 0x00143E60u, rn_tap_cr_spw_gpb },
+    { 0x001443A0u, slus_20851_hook_ccip_gpb_x },
 #ifdef __ANDROID__
     { 0x00146568u, hook_radar_map_cycle },
 #endif
@@ -294,6 +318,12 @@ const ps2_symbol k_slus_20851_symbols[] = {
 #ifdef __ANDROID__
     { 0x00126168u, "hook_cam_touch_flight" },
     { 0x001281B8u, "hook_menu_player_control" },
+#endif
+    { 0x00140A78u, "hook_wingman_static" },
+    { 0x00142D2Cu, "hook_ccip_ugb_x" },
+    { 0x001435E0u, "hook_ccip_bdsp_x" },
+    { 0x001443A0u, "hook_ccip_gpb_x" },
+#ifdef __ANDROID__
     { 0x00146568u, "hook_radar_map_cycle" },
 #endif
     { 0x00160698u, "hook_mission_render" },

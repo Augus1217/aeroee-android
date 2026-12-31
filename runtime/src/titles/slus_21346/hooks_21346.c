@@ -254,6 +254,14 @@ static void slus_21346_hook_set_aspect(ps2_ctx *ctx) {
     }
 }
 
+static void slus_21346_hook_ccip_s0_x(ps2_ctx *ctx) {
+    ctx->r[16].sd[0] = (s64)ps2_aspect_compress_hud_x(ctx->r[16].sw[0]);
+}
+
+static void slus_21346_hook_ccip_s1_x(ps2_ctx *ctx) {
+    ctx->r[17].sd[0] = (s64)ps2_aspect_compress_hud_x(ctx->r[17].sw[0]);
+}
+
 static void slus_21346_hook_slerp_clamp_dot(ps2_ctx *ctx) {
     /* Clamp IEEE-754 RN +1 ULP dot/dot^2 overshoot in SLUS_213.46 quaternion SLERP
      * sites (0x001073F8, 0x00299EE8, 0x002C96DC) right before (1.0f - $f1):
@@ -1913,12 +1921,15 @@ const ps2_cleanroom_binding k_slus_21346_hooks[] = {
     { 0x002497B8u, slus_21346_tap_group_2497B8 },
     { 0x00249E88u, slus_21346_tap_spw_saam },
     { 0x0024A250u, slus_21346_tap_spw_ugb },
+    { 0x0024A524u, slus_21346_hook_ccip_s0_x },
     { 0x0024A790u, slus_21346_tap_spw_rcl },
     { 0x0024AA40u, slus_21346_tap_spw_bdsp },
+    { 0x0024AD94u, slus_21346_hook_ccip_s1_x },
     { 0x0024B058u, slus_21346_tap_spw_rcam },
     { 0x0024B438u, slus_21346_tap_spw_ecmp },
     { 0x0024B630u, slus_21346_tap_spw_tls },
     { 0x0024B7F8u, slus_21346_tap_spw_gpb },
+    { 0x0024BC44u, slus_21346_hook_ccip_s0_x },
 #ifdef __ANDROID__
     { 0x0024D9D8u, slus_21346_hook_radar_map_cycle },
 #endif
@@ -1978,6 +1989,11 @@ const ps2_symbol k_slus_21346_symbols[] = {
     { 0x001D6EF8u, "hook_mission_render" },
 #ifdef __ANDROID__
     { 0x0023D1D8u, "hook_cam_touch_flight" },
+#endif
+    { 0x0024A524u, "hook_ccip_ugb_x" },
+    { 0x0024AD94u, "hook_ccip_bdsp_x" },
+    { 0x0024BC44u, "hook_ccip_gpb_x" },
+#ifdef __ANDROID__
     { 0x0024D9D8u, "hook_radar_map_cycle" },
     { 0x00256250u, "hook_menu_update" },
     { 0x002569E0u, "hook_menu_draw_enter" },

@@ -245,14 +245,12 @@ static int claim_frontend(const struct ps2_vk_state *st, int kind,
 static int is_world_hud_site(u32 site) {
     if (is_slus_21346()) {
         static const struct { u32 lo, hi; } k_world_21346[] = {
-            { 0x00245D98u, 0x00246BB0u }, /* 3D marker passes 1 & 2 */
             { 0x00246BB0u, 0x00247760u }, /* Off-screen arrows & isolated 0x00246EA8 */
             { 0x00247760u, 0x002483E8u }, /* 3D gun pipper / lead reticle */
-            { 0x002490D0u, 0x00249E88u }, /* 3D friendly/target/missile/waypoint markers */
+            { 0x00249470u, 0x00249E88u }, /* 3D friendly/target/missile/waypoint markers (excl. 0x002490D0 fixed gun sight) */
             { 0x0024A250u, 0x0024B058u }, /* SPW UGB/RCL/BDSP 3D reticles */
             { 0x0024B7F8u, 0x0024BF90u }, /* SPW GPB 3D CCIP reticle */
             { 0x0024F818u, 0x00250400u }, /* Target boxes & isolated 0x0024FA68 */
-            { 0x0025E670u, 0x0025EBF8u }, /* CIndicatorHudVelocity 3D FPM */
         };
         for (u32 i = 0; i < sizeof(k_world_21346) / sizeof(k_world_21346[0]); i++) {
             if (site >= k_world_21346[i].lo && site < k_world_21346[i].hi) return 1;
@@ -260,13 +258,9 @@ static int is_world_hud_site(u32 site) {
         return 0;
     }
     static const struct { u32 lo, hi; } k_world[] = {
-        { 0x00134598u, 0x00134EACu },
-        { 0x00134EB0u, 0x00135378u },
-        { 0x00137010u, 0x00137258u }, /* Velocity vector / FPM (3D-projected via 0x00321068) */
         { 0x00137C10u, 0x00138A58u }, /* Target lock-on boxes, labels & outer highlight frames */
         { 0x00138A58u, 0x00139250u }, /* Off-screen target arrows */
         { 0x0013E920u, 0x0013F65Cu },
-        { 0x00140780u, 0x00140A20u },
         { 0x001410D0u, 0x00141478u },
         { 0x00141478u, 0x00141AC4u },
         { 0x00142A38u, 0x00142F44u }, /* UGB / UGBL 3D CCIP reticle */

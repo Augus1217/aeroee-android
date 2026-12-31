@@ -50,8 +50,12 @@ static const rn_hud_elem_cfg k_defaults[] = {
     { "alt_tape",     "Altitude Tape Bracket",      0x00136688u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
     { "compass",      "Heading Compass",            0x00136A68u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
     { "pitch_ladder", "Pitch Ladder",               0x00137258u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
-    { "boresight",    "Center Waterline",           0x00136E88u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
-    { "weapons",      "Weapons & Damage",           0x0013E300u, RN_HUD_ANCHOR_RIGHT,  1.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "boresight",      "Center Waterline",           0x00136E88u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "fpm",            "Flight Path Marker",         0x00137010u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "gun_sight",      "Fixed Gun Reticle",          0x00140780u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "ils_reticle",    "Landing Reticle",            0x00134598u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "refuel_reticle", "Refuel Reticle",             0x00134EB0u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "weapons",        "Weapons & Damage",           0x0013E300u, RN_HUD_ANCHOR_RIGHT,  1.0f, 0.0f, 0.0f, 1.0f, 1 },
     { "aircraft",     "Aircraft Damage Icon",       0x0013DBD8u, RN_HUD_ANCHOR_RIGHT,  1.0f, 0.0f, 0.0f, 1.0f, 1 },
     { "spw_icons",    "Missile / SPW Icons",        0x0013DE38u, RN_HUD_ANCHOR_RIGHT,  1.0f, 0.0f, 0.0f, 1.0f, 1 },
     { "wingman",      "Wingman Commands",           0x00140A20u, RN_HUD_ANCHOR_LEFT,   1.0f, 0.0f, 0.0f, 1.0f, 1 },
@@ -73,6 +77,10 @@ static const rn_hud_elem_cfg k_defaults_21346[] = {
     { "compass",        "Heading Compass",          0x0025F750u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
     { "pitch_ladder",   "Pitch Ladder",             0x0025EBF8u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
     { "boresight",      "Center Waterline",         0x0025E208u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "fpm",            "Flight Path Marker",       0x0025E670u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "gun_sight",      "Fixed Gun Reticle",        0x002490D0u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "ils_reticle",    "Landing Reticle",          0x00245D98u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
+    { "refuel_reticle", "Refuel Reticle",           0x002466D0u, RN_HUD_ANCHOR_CENTER, 0.0f, 0.0f, 0.0f, 1.0f, 1 },
     { "weapons",        "Weapons & Aircraft",       0x00262028u, RN_HUD_ANCHOR_RIGHT,  1.0f, 0.0f, 0.0f, 1.0f, 1 },
     { "wingman",        "Wingman Status",           0x00262F10u, RN_HUD_ANCHOR_LEFT,   1.0f, 0.0f, 0.0f, 1.0f, 1 },
     { "lockon_info",    "Target Lock-On Panel",     0x00264340u, RN_HUD_ANCHOR_LEFT,   1.0f, 0.0f, 0.0f, 1.0f, 1 },
@@ -557,15 +565,20 @@ static void apply_affine_to_prim(ps2_vk_state *st, ps2_vk_vertex *v, int n,
         v[k].y = ty + (v[k].y - py) * sy;
         v[k].round_uv &= ~3u; /* clear X rounding bits only; keep Y rounding & (1u<<28) */
     }
-    /* Transform scissor with the exact same affine mapping (keep scrolling tapes intact). */
-    float sl = tx + ((float)st->scissor[0] - px) * sx;
-    float sr = tx + ((float)st->scissor[1] + 1.0f - px) * sx;
-    float stp = ty + ((float)st->scissor[2] - py) * sy;
-    float sbt = ty + ((float)st->scissor[3] + 1.0f - py) * sy;
-    s32 is0 = (s32)floorf(sl);
-    s32 is1 = (s32)ceilf(sr) - 1;
-    s32 is2 = (s32)floorf(stp);
-    s32 is3 = (s32)ceilf(sbt) - 1;
+    /* Transform genuine sub-rect scissors with the same affine mapping (keep scrolling tapes intact),
+       while leaving full-screen scissor edges unshrunk so wide cockpit HUD elements stay visible past 4:3. */
+    s32 is0 = (st->scissor[0] <= 2)
+              ? 0
+              : (s32)floorf(tx + ((float)st->scissor[0] - px) * sx);
+    s32 is1 = (st->scissor[1] >= (s32)fbw - 3)
+              ? (s32)fbw - 1
+              : (s32)ceilf(tx + ((float)st->scissor[1] + 1.0f - px) * sx) - 1;
+    s32 is2 = (st->scissor[2] <= 2)
+              ? 0
+              : (s32)floorf(ty + ((float)st->scissor[2] - py) * sy);
+    s32 is3 = (st->scissor[3] >= (s32)fbh - 3)
+              ? (s32)fbh - 1
+              : (s32)ceilf(ty + ((float)st->scissor[3] + 1.0f - py) * sy) - 1;
     if (is0 < 0) is0 = 0;
     if (is2 < 0) is2 = 0;
     if (is1 >= (s32)fbw) is1 = (s32)fbw - 1;

@@ -824,6 +824,16 @@ void ps2_aspect_install_hooks(void) {
 #endif
 }
 
+s32 ps2_aspect_compress_hud_x(s32 x_4_3) {
+    if (!atomic_load_explicit(&g_cam_hook_on, memory_order_relaxed))
+        return x_4_3;
+    ps2_aspect_state st;
+    ps2_aspect_ee_current(&st);
+    if (st.mode == PS2_SCENE_ASPECT_4_3 || st.inv_k >= 0.999f)
+        return x_4_3;
+    return (s32)lroundf(256.5f + ((float)x_4_3 - 256.5f) * st.inv_k);
+}
+
 int ps2_aspect_sprite_fix_enabled(void) {
     return atomic_load_explicit(&g_sprite_fix_on, memory_order_relaxed);
 }
