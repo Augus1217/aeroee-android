@@ -85,7 +85,8 @@ void ps2_vk_draw(int topology, const ps2_vk_state *st,
 enum { PS2_VK_NATIVE_NONE = 0, PS2_VK_NATIVE_SUN_FLARE = 1,
        PS2_VK_NATIVE_SUN_GHOST = 2,
        PS2_VK_NATIVE_2D = 3,
-       PS2_VK_NATIVE_SUN_GHOST_SUB = 5 };
+       PS2_VK_NATIVE_SUN_GHOST_SUB = 5,
+       PS2_VK_NATIVE_ZCLEAR = 6 };
 
 void ps2_vk_draw_2d(int topology, const ps2_vk_state *st,
                     const ps2_vk_vertex *v, int n);
@@ -103,6 +104,7 @@ typedef struct ps2_vk_native {
 } ps2_vk_native;
 
 void ps2_vk_native_draw(const ps2_vk_native *nd, const ps2_vk_vertex *v, int n);
+void ps2_vk_clear_depth(u32 zrt, float depth);
 int  ps2_vk_native_sun_available(void);
 
 typedef struct ps2_vk_mesh_block {

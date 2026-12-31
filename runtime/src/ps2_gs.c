@@ -343,12 +343,14 @@ static u64 gs_vram_epoch;
 u32 ps2_gs_frame_count;
 
 static void uprec_invalidate_all(void);
+static void gs_zclear_reset(void);
 
 void ps2_gs_init(void) {
     gs_vram = (u8 *)calloc(1, GS_VRAM_SIZE);
     if (!gs_vram) ps2_fatal("cannot allocate GS VRAM");
     gs_reg[GS_PRMODECONT] = 1;
     uprec_invalidate_all();
+    gs_zclear_reset();
     rn_claims_init();
 }
 
@@ -3171,6 +3173,21 @@ static u32 gs_rt_pages[GS_RT_SLOTS];
 static u32 gs_rt_zbase[GS_RT_SLOTS];
 static u32 gs_rt_zepoch[GS_RT_SLOTS];
 static u8 gs_rt_zframe[GS_RT_SLOTS];
+static u32 gs_rt_last_zbase[GS_RT_SLOTS];
+#define GS_ZCLEAR_SLOTS 8
+typedef struct {
+    u32   base;
+    u32   applied_mask;
+    float value;
+} gs_zclear_ent;
+static gs_zclear_ent gs_zclear[GS_ZCLEAR_SLOTS];
+static u32 gs_zclear_n;
+
+static void gs_zclear_reset(void) {
+    gs_zclear_n = 0;
+    memset(gs_zclear, 0, sizeof gs_zclear);
+    for (u32 i = 0; i < GS_RT_SLOTS; i++) gs_rt_last_zbase[i] = ~0u;
+}
 static u32 gs_rt_field[GS_RT_SLOTS];
 static u32 gs_rt_field_pages[GS_RT_SLOTS];
 static u64 gs_rt_tex_draws, gs_rt_ztex_draws, gs_rt_tex_missed;
@@ -3183,10 +3200,13 @@ static u32 rt_slot(u32 base) {
     int found = 0;
     for (i = 0; i < gs_rt_n; i++) if (gs_rt_base[i] == base) return i;
     if (gs_rt_n < GS_RT_SLOTS) {
-        gs_rt_base[gs_rt_n] = base;
-        gs_rt_pages[gs_rt_n] = 0;
-        gs_rt_zframe[gs_rt_n] = 0;
-        return gs_rt_n++;
+        u32 idx = gs_rt_n++;
+        gs_rt_base[idx] = base;
+        gs_rt_pages[idx] = 0;
+        gs_rt_zframe[idx] = 0;
+        gs_rt_last_zbase[idx] = ~0u;
+        for (i = 0; i < gs_zclear_n; i++) gs_zclear[i].applied_mask &= ~(1u << idx);
+        return idx;
     }
     for (i = 0; i < gs_rt_n; i++) {
         if (gs_rt_base[i] == gs_disp_base) continue;
@@ -3206,6 +3226,8 @@ static u32 rt_slot(u32 base) {
     gs_rt_epoch[victim] = 0;
     gs_rt_pages[victim] = 0;
     gs_rt_zframe[victim] = 0;
+    gs_rt_last_zbase[victim] = ~0u;
+    for (i = 0; i < gs_zclear_n; i++) gs_zclear[i].applied_mask &= ~(1u << victim);
     return victim;
 }
 
@@ -3364,6 +3386,7 @@ void ps2_gs_cap_load(const ps2_gs_capstate *st) {
     memcpy(gs_rt_zbase,  st->rt_zbase,  sizeof gs_rt_zbase);
     memcpy(gs_rt_zepoch, st->rt_zepoch, sizeof gs_rt_zepoch);
     memset(gs_rt_zframe, 0, sizeof gs_rt_zframe);
+    gs_zclear_reset();
     gs_rt_n = st->rt_n < GS_RT_SLOTS ? st->rt_n : GS_RT_SLOTS;
     gs_disp_base = st->disp_base;
     gs_epoch_seq = st->epoch_seq;
@@ -3647,9 +3670,46 @@ static const u8 gs_reg_is_data[0x64] = {
 };
 
 static void fill_state_compute(ps2_vk_state *st);
+static void gs_zclear_record(u32 base, float zval) {
+    u32 i;
+    int zs;
+    fs_memo.valid = 0;
+    zs = rt_find(base);
+    if (zs >= 0 && gs_rt_zframe[zs]) gs_rt_zframe[zs] = 0;
+    for (i = 0; i < gs_zclear_n; i++) {
+        if (gs_zclear[i].base == base) break;
+    }
+    if (i == gs_zclear_n) {
+        i = gs_zclear_n < GS_ZCLEAR_SLOTS ? gs_zclear_n++ : 0u;
+    }
+    gs_zclear[i].base = base;
+    gs_zclear[i].value = zval;
+    gs_zclear[i].applied_mask = 0u;
+    for (u32 k = 0; k < gs_rt_n; k++) {
+        if (gs_rt_last_zbase[k] == base) {
+            gs_zclear[i].applied_mask |= (1u << k);
+            ps2_vk_clear_depth(k, zval);
+        }
+    }
+}
+
+static void gs_zclear_apply_if_needed(u32 zrt, u32 zb) {
+    if (zrt >= GS_RT_SLOTS) return;
+    gs_rt_last_zbase[zrt] = zb;
+    if (!gs_zclear_n) return;
+    for (u32 i = 0; i < gs_zclear_n; i++) {
+        if (gs_zclear[i].base == zb) {
+            if (!(gs_zclear[i].applied_mask & (1u << zrt))) {
+                gs_zclear[i].applied_mask |= (1u << zrt);
+                ps2_vk_clear_depth(zrt, gs_zclear[i].value);
+            }
+            return;
+        }
+    }
+}
+
 static void fill_state(ps2_vk_state *st) {
     static int memo_on = -1;
-    u64 h0, rtd0, rtm0, rtz0;
     if (PS2_UNLIKELY(memo_on < 0)) {
         const char *e = getenv("PS2_GS_STATE_MEMO");
         memo_on = !(e && *e == '0') && !getenv("PS2_CLUT_RT");
@@ -3670,30 +3730,33 @@ static void fill_state(ps2_vk_state *st) {
         fill_defer_w = fs_memo.defer_w;
         fill_defer_h = fs_memo.defer_h;
         fs_memo_hits++;
-        return;
+    } else {
+        u64 h0 = texcache_hits + texcache_misses;
+        u64 rtd0 = gs_rt_tex_draws, rtm0 = gs_rt_tex_missed, rtz0 = gs_rt_ztex_draws;
+        fill_no_memo = 0;
+        fill_state_compute(st);
+        fs_memo_misses++;
+        if (memo_on) {
+            fs_memo.valid = !fill_no_memo;
+            fs_memo.defer = fill_defer_tex;
+            fs_memo.ver = gs_state_ver;
+            fs_memo.prim = gs_prim;
+            fs_memo.epoch_seq = gs_epoch_seq;
+            fs_memo.validation_seq = gs_validation_seq;
+            fs_memo.frame = ps2_gs_frame_count;
+            fs_memo.emitter = rn_gs_emitter;
+            fs_memo.disp_base = gs_disp_base;
+            fs_memo.defer_w = fill_defer_w;
+            fs_memo.defer_h = fill_defer_h;
+            fs_memo.tex_hit = (u8)(texcache_hits + texcache_misses != h0);
+            fs_memo.rt_tex_draw = (u8)(gs_rt_tex_draws - rtd0);
+            fs_memo.rt_tex_missed = (u8)(gs_rt_tex_missed - rtm0);
+            fs_memo.rt_ztex_draw = (u8)(gs_rt_ztex_draws - rtz0);
+            fs_memo.st = *st;
+        }
     }
-    h0 = texcache_hits + texcache_misses;
-    rtd0 = gs_rt_tex_draws; rtm0 = gs_rt_tex_missed; rtz0 = gs_rt_ztex_draws;
-    fill_no_memo = 0;
-    fill_state_compute(st);
-    fs_memo_misses++;
-    if (!memo_on) return;
-    fs_memo.valid = !fill_no_memo;
-    fs_memo.defer = fill_defer_tex;
-    fs_memo.ver = gs_state_ver;
-    fs_memo.prim = gs_prim;
-    fs_memo.epoch_seq = gs_epoch_seq;
-    fs_memo.validation_seq = gs_validation_seq;
-    fs_memo.frame = ps2_gs_frame_count;
-    fs_memo.emitter = rn_gs_emitter;
-    fs_memo.disp_base = gs_disp_base;
-    fs_memo.defer_w = fill_defer_w;
-    fs_memo.defer_h = fill_defer_h;
-    fs_memo.tex_hit = (u8)(texcache_hits + texcache_misses != h0);
-    fs_memo.rt_tex_draw = (u8)(gs_rt_tex_draws - rtd0);
-    fs_memo.rt_tex_missed = (u8)(gs_rt_tex_missed - rtm0);
-    fs_memo.rt_ztex_draw = (u8)(gs_rt_ztex_draws - rtz0);
-    fs_memo.st = *st;
+    if (st->zwrite || (st->zte && st->ztst != 1u))
+        gs_zclear_apply_if_needed(st->zrt, zb_base());
 }
 
 static void fill_state_compute(ps2_vk_state *st) {
@@ -3778,7 +3841,8 @@ static void fill_state_compute(ps2_vk_state *st) {
             if (pages > gs_rt_field_pages[st->rt]) gs_rt_field_pages[st->rt] = pages;
             gs_rt_field[st->rt] = ps2_gs_frame_count;
         }
-        gs_rt_zbase[st->rt] = zb_base();
+        if (st->zwrite || (st->zte && st->ztst != 1u))
+            gs_rt_zbase[st->rt] = zb_base();
         if (st->zwrite) gs_rt_zepoch[st->rt] = gs_epoch_seq;
     }
     st->tex_rt = 0;
@@ -4511,10 +4575,62 @@ void ps2_gs_native_frame(float *xoff, float *yoff, float *zmax) {
     *zmax = (psm == 1) ? 16777215.0f : (psm >= 2 ? 65535.0f : 4294967295.0f);
 }
 
+static int gs_try_zbuf_clear(const gs_vtx *a, const gs_vtx *b) {
+    u32 psm = fb_psm();
+    u64 tst, sc;
+    u32 zmask, fw, fh, raw;
+    s32 scx0, scx1, scy0, scy1;
+    float x0, y0, x1, y1, zval;
+    if (!psm_is_z(psm)) return 0;
+    if ((gs_prim & (PRIM_TME | PRIM_ABE)) != 0u) return 0;
+    tst = test_reg();
+    if (((tst & 1ull) && (((tst >> 1) & 7ull) != 1ull)) || ((tst >> 14) & 1ull))
+        return 0;
+    zmask = (psm == PSM_Z32) ? 0xFFFFFFFFu
+          : (psm == PSM_Z24) ? 0x00FFFFFFu
+          : 0x0000FFFFu;
+    if ((fb_mask() & zmask) != 0u) return 0;
+    sc = scissor_reg();
+    scx0 = (s32)(sc & 0x7FFull);
+    scx1 = (s32)((sc >> 16) & 0x7FFull);
+    scy0 = (s32)((sc >> 32) & 0x7FFull);
+    scy1 = (s32)((sc >> 48) & 0x7FFull);
+    fw = fb_width() ? fb_width() : 640u;
+    fh = (u32)scy1 + 1u;
+    if (fh < 16u) fh = 448u;
+    if (scx0 > 0 || scy0 > 0 || scx1 + 1 < (s32)fw) return 0;
+    x0 = a->nat ? a->fx : (float)a->x / 16.0f;
+    y0 = a->nat ? a->fy : (float)a->y / 16.0f;
+    x1 = b->nat ? b->fx : (float)b->x / 16.0f;
+    y1 = b->nat ? b->fy : (float)b->y / 16.0f;
+    if (x0 > x1) { float tmp = x0; x0 = x1; x1 = tmp; }
+    if (y0 > y1) { float tmp = y0; y0 = y1; y1 = tmp; }
+    if (x0 > 0.5f || y0 > 0.5f || x1 < (float)fw - 0.5f || y1 < (float)fh - 0.5f)
+        return 0;
+    raw = b->rgba;
+    if (psm == PSM_Z32) {
+        zval = (float)((double)raw / 4294967295.0);
+    } else if (psm == PSM_Z24) {
+        zval = (float)((double)(raw & 0x00FFFFFFu) / 16777215.0);
+    } else {
+        u32 z16 = ((raw >> 3) & 0x1Fu)
+                | (((raw >> 11) & 0x1Fu) << 5)
+                | (((raw >> 19) & 0x1Fu) << 10)
+                | (((raw >> 31) & 1u) << 15);
+        zval = (float)((double)z16 / 65535.0);
+    }
+    if (zval < 0.0f) zval = 0.0f;
+    if (zval > 1.0f) zval = 1.0f;
+    gs_zclear_record(fb_base(), zval);
+    gs_stat_prims++;
+    return 1;
+}
+
 static void vk_sprite(const gs_vtx *a, const gs_vtx *b) {
     ps2_vk_state st;
     ps2_vk_vertex q[4], t[6];
     int i;
+    if (gs_try_zbuf_clear(a, b)) return;
     fill_state(&st);
     vk_vertex(&q[0], a, 0, b, st.fst, st.tex_lod);
     vk_vertex(&q[2], b, 0, b, st.fst, st.tex_lod);

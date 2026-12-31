@@ -6073,7 +6073,8 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
             else color_sampled_mask |= 1u << slot;
         }
         if (rep_draws[i].native && rep_draws[i].native != PS2_VK_NATIVE_2D
-            && rep_draws[i].native != PS2_VK_NATIVE_MESH) {
+            && rep_draws[i].native != PS2_VK_NATIVE_MESH
+            && rep_draws[i].native != PS2_VK_NATIVE_ZCLEAR) {
             u32 zslot = rep_draws[i].zrt < RT_SLOTS ? rep_draws[i].zrt : rep_draws[i].rt;
             if (zslot < RT_SLOTS) {
                 color_sampled_mask |= 1u << zslot;
@@ -6169,6 +6170,91 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
                      && vk_env_flag("PS2_RN_OV_LIST", &ov_list_log))
                 ps2_log("ov-list: frame %llu draw %u reads slot 0 into rt%u (present_rt %u) -- not a composite",
                         (unsigned long long)stat_frames, i, d->rt, present_rt);
+        }
+
+        if (d->native == PS2_VK_NATIVE_ZCLEAR) {
+            if (d->zrt < RT_SLOTS && rts[d->zrt].created) {
+                vk_target *zt = &rts[d->zrt];
+                if (rn_vis_cache_zrt == d->zrt) rn_vis_cache_zrt = ~0u;
+                if (d->nsun_z == 0.0f) {
+                    if (cur_rt == (int)d->zrt || cur_zrt == (int)d->zrt) {
+                        if (clip_open) {
+                            colclip_resolve(cmd, &rts[cur_rt], &rts[cur_zrt]);
+                            clip_open = 0;
+                        }
+                        end_active_rendering(cmd);
+                        cur_rt = -1;
+                        cur_zrt = -1;
+                        bound_pipe = VK_NULL_HANDLE;
+                        last_pipe_key = ~0ull;
+                        bound_sets[0] = bound_sets[1] = VK_NULL_HANDLE;
+                        mset_ok = 0;
+                        have_sc = 0;
+                        have_pc = 0;
+                        bound_fix = ~0u;
+                        cur_fb_w = 0;
+                        vb = 0;
+                        line_w_set = 0;
+                        ib_ok = 0;
+                    }
+                    zt->dclear = 1;
+                } else {
+                    if (clip_open) {
+                        colclip_resolve(cmd, &rts[cur_rt], &rts[cur_zrt]);
+                        clip_open = 0;
+                    }
+                    end_active_rendering(cmd);
+                    cur_rt = -1;
+                    cur_zrt = -1;
+                    bound_pipe = VK_NULL_HANDLE;
+                    last_pipe_key = ~0ull;
+                    bound_sets[0] = bound_sets[1] = VK_NULL_HANDLE;
+                    mset_ok = 0;
+                    have_sc = 0;
+                    have_pc = 0;
+                    bound_fix = ~0u;
+                    cur_fb_w = 0;
+                    vb = 0;
+                    line_w_set = 0;
+                    ib_ok = 0;
+                    if (zt->depth || ensure_target_depth(zt) == 0) {
+                        VkImageSubresourceRange drange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
+                        VkClearDepthStencilValue cv;
+                        VkImageLayout dw = rt_depth_write_layout();
+                        int was_read = zt->dlayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                        int was_write = zt->dlayout == dw;
+                        cv.depth = d->nsun_z;
+                        cv.stencil = 0;
+                        barrier(cmd, zt->depth, VK_IMAGE_ASPECT_DEPTH_BIT,
+                                zt->dlayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                was_read ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                                         : (was_write ? (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
+                                                         | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT)
+                                                      : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT),
+                                was_read ? VK_ACCESS_2_SHADER_READ_BIT
+                                         : (was_write ? (VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT
+                                                         | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+                                                      : 0),
+                                VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                                VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                        vkCmdClearDepthStencilImage(cmd, zt->depth,
+                                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                                    &cv, 1, &drange);
+                        barrier(cmd, zt->depth, VK_IMAGE_ASPECT_DEPTH_BIT,
+                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, dw,
+                                VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                                VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
+                                | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT
+                                | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+                        zt->dlayout = dw;
+                        zt->dclear = 0;
+                        zt->last_used_frame = stat_frames;
+                    }
+                }
+            }
+            continue;
         }
 
         if (d->native && d->native != PS2_VK_NATIVE_2D && d->native != PS2_VK_NATIVE_MESH) {
@@ -9053,6 +9139,33 @@ void ps2_vk_native_draw(const ps2_vk_native *nd, const ps2_vk_vertex *v, int n) 
     d->fb_h = rt_h;
     memcpy(&rec_verts[rec_nverts], v, sizeof(*v) * (size_t)n);
     rec_nverts += (u32)n;
+}
+
+void ps2_vk_clear_depth(u32 zrt, float depth) {
+    vk_draw *d;
+    if (!vk_ready || zrt >= RT_SLOTS) return;
+    if (ps2_vk_before_record) ps2_vk_before_record();
+    af3_defer_flush();
+    if (rec_ndraws) {
+        d = &rec_draws[rec_ndraws - 1];
+        if (d->native == PS2_VK_NATIVE_ZCLEAR && d->zrt == (u16)zrt) {
+            d->nsun_z = depth;
+            return;
+        }
+    }
+    if (rec_ndraws + 1u > VK_MAX_DRAWS) {
+        rec_overflow = 1;
+        return;
+    }
+    d = &rec_draws[rec_ndraws++];
+    memset(d, 0, sizeof *d);
+    d->seq = (u32)ps2_gs_prim_seq;
+    d->native = PS2_VK_NATIVE_ZCLEAR;
+    d->rt = (u16)zrt;
+    d->zrt = (u16)zrt;
+    d->nsun_z = depth;
+    d->fb_w = rt_w;
+    d->fb_h = rt_h;
 }
 
 static u32 ps2_vk_texture_ex(u64 key, u32 hash, const u8 *rgba, u32 w, u32 h,
