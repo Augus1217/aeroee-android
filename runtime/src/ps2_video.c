@@ -513,7 +513,7 @@ static u32 rep_nverts, rep_ndraws;
 #define OV_MAX_VERTS (1u << 18)
 #endif
 
-#define FRAME_TRASH_MAX 256u
+#define FRAME_TRASH_MAX 1024u
 typedef struct {
     VkCommandBuffer cmd;
     VkSemaphore acquired, rendered;
@@ -1184,7 +1184,16 @@ static void defer_destroy_tex_image(vk_frame *fr, VkImage img, VkImageView view,
         fr->trash_mem[idx]  = mem;
         return;
     }
-    if (dev) vkDeviceWaitIdle(dev);
+    if (dev) {
+        static int trash_said;
+        if (!trash_said) {
+            trash_said = 1;
+            ps2_log("vk: frame trash full (%u), draining device idle", FRAME_TRASH_MAX);
+        }
+        vkDeviceWaitIdle(dev);
+        for (int f = 0; f < FRAMES_IN_FLIGHT; f++)
+            flush_frame_trash(&frames[f]);
+    }
     if (view) vkDestroyImageView(dev, view, NULL);
     if (img)  vkDestroyImage(dev, img, NULL);
     if (mem)  vkFreeMemory(dev, mem, NULL);
@@ -3907,14 +3916,20 @@ static void queue_texture_upload(VkCommandBuffer cmd, vk_frame *fr,
     levels = t->levels > 1u ? t->levels : 1u;
     bytes = (size_t)w * h * 4u;
     if (fr->soff + bytes > VK_STAGING_BYTES) {
-        if (levels <= 1u) {
-            static int said;
-            if (!said) {
-                said = 1;
-                ps2_log("vk: staging exhausted at %zu bytes -- texture %ux%u not "
-                        "uploaded; draws using it will sample the previous "
-                        "contents", (size_t)fr->soff, w, h);
-            }
+        static int said;
+        if (!said) {
+            said = 1;
+            ps2_log("vk: staging exhausted at %zu bytes -- texture %ux%u (lv=%u) not "
+                    "uploaded; draws using it will sample previous/fallback contents",
+                    (size_t)fr->soff, w, h, levels);
+        }
+        if (__atomic_exchange_n(&t->recreate_image, 0u, __ATOMIC_ACQ_REL) && t->image) {
+            defer_destroy_tex_image(fr, t->image, t->view,
+                                    t->own_mem ? t->memory : VK_NULL_HANDLE);
+            t->image = VK_NULL_HANDLE;
+            t->view = VK_NULL_HANDLE;
+            t->memory = VK_NULL_HANDLE;
+            t->own_mem = 0;
         }
         return;
     }
@@ -3929,6 +3944,8 @@ static void queue_texture_upload(VkCommandBuffer cmd, vk_frame *fr,
     }
     gen = __atomic_load_n(&t->generation, __ATOMIC_ACQUIRE);
     if (!t->image) {
+        if (!was_recreated && t->set != VK_NULL_HANDLE)
+            was_recreated = 1;
         if (make_tex_image(t, levels, was_recreated) != 0) return;
         if (levels > 1u) {
             if (t->set) rebind_set_s(t->set, t->view, sampler_mip);
@@ -4482,7 +4499,9 @@ static void native_pass_batch(VkCommandBuffer cmd, vk_frame *fr,
     if (!t->created || !zs->created) return;
     for (u32 k = 0; k < ndraws; k++) {
         const vk_draw *dk = &draws[k];
-        if (dk->tex != 0xFFFF && tex_valid(dk->tex) && textures[dk->tex].set) {
+        if (dk->tex != 0xFFFF && tex_valid(dk->tex)
+            && textures[dk->tex].image && textures[dk->tex].view
+            && textures[dk->tex].set) {
             any_tex = 1;
             break;
         }
@@ -4734,7 +4753,9 @@ static void native_pass_batch(VkCommandBuffer cmd, vk_frame *fr,
             const vk_draw *dk = &draws[k];
             VkPipeline want_pipe;
             rn_sun_push spc;
-            if (dk->tex == 0xFFFF || !tex_valid(dk->tex) || !textures[dk->tex].set)
+            if (dk->tex == 0xFFFF || !tex_valid(dk->tex)
+                || !textures[dk->tex].image || !textures[dk->tex].view
+                || !textures[dk->tex].set)
                 continue;
             {
                 s32 x0 = dk->scissor[0] < 0 ? 0 : dk->scissor[0];
@@ -5424,7 +5445,9 @@ static void ov_compose(VkCommandBuffer cmd, vk_frame *fr) {
             if (bound == VK_NULL_HANDLE) vkCmdSetLineWidth(cmd, line_w);
             bound = pipe;
         }
-        sets[0] = d->tex != 0xFFFF && tex_valid(d->tex) && textures[d->tex].set
+        sets[0] = d->tex != 0xFFFF && tex_valid(d->tex)
+                && textures[d->tex].image && textures[d->tex].view
+                && textures[d->tex].set
                 ? textures[d->tex].set : white_set;
         if (d->tex_rt && d->tex_rt <= RT_SLOTS) {
             vk_target *t = &rts[d->tex_rt - 1];
@@ -6068,7 +6091,7 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
             const u8 *px = __atomic_load_n(&t->rgba, __ATOMIC_ACQUIRE);
             int need_recreate = __atomic_load_n(&t->recreate_image, __ATOMIC_ACQUIRE);
             u32 cur_gen = __atomic_load_n(&t->generation, __ATOMIC_ACQUIRE);
-            if (need_recreate || (px && t->uploaded_gen != (int)cur_gen))
+            if (need_recreate || (px && (!t->image || t->uploaded_gen != (int)cur_gen)))
                 queue_texture_upload(cmd, fr, t, &ntex_batch);
         }
         if (rep_draws[i].rt < RT_SLOTS) create_target(&rts[rep_draws[i].rt]);
@@ -6443,6 +6466,7 @@ static void render_list(VkCommandBuffer cmd, vk_frame *fr) {
             }
             if (rset) set = rset;
             else if (d->tex != 0xFFFF && tex_valid(d->tex)
+                     && textures[d->tex].image && textures[d->tex].view
                      && textures[d->tex].set)
                 set = textures[d->tex].set;
         }
@@ -9101,6 +9125,8 @@ static void rec_one(int topology, const ps2_vk_state *st,
 void ps2_vk_native_draw(const ps2_vk_native *nd, const ps2_vk_vertex *v, int n) {
     vk_draw *d;
     if (!vk_ready || n <= 0) return;
+    if (nd->tex < 0xFFFFu && tex_valid(nd->tex))
+        textures[nd->tex].rec_seq = tex_rec_seq;
     if (ps2_vk_before_record) ps2_vk_before_record();
     af3_defer_flush();
     if (rec_nverts + (u32)n > VK_MAX_VERTS || rec_ndraws + 1u > VK_MAX_DRAWS) {
@@ -9210,15 +9236,12 @@ u32 ps2_vk_texture_native(u32 src, u32 x, u32 y, u32 w, u32 h) {
     if (h > s->h - y) h = s->h - y;
     if (!w || !h || (w <= 1u && h <= 1u)) return 0xFFFFFFFFu;
     levels = tex_native_mip_levels(w, h);
-    if (levels == 1u && x == 0u && y == 0u && w == s->w && h == s->h) {
-        s->rec_seq = tex_rec_seq;
+    s->rec_seq = tex_rec_seq;
+    if (levels == 1u && x == 0u && y == 0u && w == s->w && h == s->h)
         return src;
-    }
-    key = (1ull << 63) | ((s->key * 0x9E3779B97F4A7C15ull) >> 1);
-    key ^= ((u64)x << 42) ^ ((u64)y << 30) ^ ((u64)w << 16) ^ (u64)h;
-    key |= 1ull << 63;
     hash = (s->hash * 16777619u) ^ (x * 73856093u) ^ (y * 19349663u)
          ^ (w * 83492791u) ^ h;
+    key = (1ull << 63) | (((u64)hash << 20) ^ ((u64)w << 10) ^ (u64)h);
     for (s32 i = tex_first(key); i >= 0; i = tex_next[i])
         if (textures[i].key == key && textures[i].hash == hash
             && textures[i].w == w && textures[i].h == h) {
@@ -9316,15 +9339,84 @@ static u32 ps2_vk_texture_ex(u64 key, u32 hash, const u8 *rgba, u32 w, u32 h,
         return i;
     }
 
+    static u32 tex_reclaim_cpu_cursor;
+    int reclaimed_any = 0;
+    cur_bytes = __atomic_load_n(&tex_bytes, __ATOMIC_RELAXED);
+    if (ntextures > 0u && (cur_bytes + bytes > (128ull << 20) || cur_bytes + bytes > VK_TEX_BYTES)) {
+        u32 n = ntextures;
+        for (u32 step = 0; step < n && cur_bytes + bytes > VK_TEX_RECLAIM_TARGET; step++) {
+            u32 v = (tex_reclaim_cpu_cursor + step) % n;
+            size_t vb;
+            u8 *old_px;
+            if ((textures[v].key >> 63) == 0u) continue;
+            if (!textures[v].rgba && !textures[v].rgba_alt) continue;
+            if (done_seq <= 8u || textures[v].rec_seq + 8u > done_seq) continue;
+            vb = (size_t)textures[v].w * textures[v].h * 4u;
+            tex_index_remove(v);
+            old_px = __atomic_exchange_n(&textures[v].rgba, NULL, __ATOMIC_ACQ_REL);
+            if (old_px) {
+                free(old_px);
+                __atomic_sub_fetch(&tex_bytes, vb, __ATOMIC_RELAXED);
+                cur_bytes = cur_bytes > vb ? (cur_bytes - vb) : 0u;
+            }
+            if (textures[v].rgba_alt) {
+                free(textures[v].rgba_alt);
+                textures[v].rgba_alt = NULL;
+                __atomic_sub_fetch(&tex_bytes, vb, __ATOMIC_RELAXED);
+                cur_bytes = cur_bytes > vb ? (cur_bytes - vb) : 0u;
+            }
+            textures[v].key = 0;
+            textures[v].hash = 0;
+            reclaimed_any = 1;
+        }
+        tex_reclaim_cpu_cursor = (tex_reclaim_cpu_cursor + 1u) % n;
+    }
+    cur_bytes = __atomic_load_n(&tex_bytes, __ATOMIC_RELAXED);
+    if (ntextures > 0u && cur_bytes + bytes > VK_TEX_BYTES) {
+        u32 n = ntextures;
+        for (u32 step = 0; step < n && cur_bytes + bytes > VK_TEX_RECLAIM_TARGET; step++) {
+            u32 v = (tex_reclaim_cpu_cursor + step) % n;
+            size_t vb;
+            u8 *old_px;
+            if (done_seq <= 8u || textures[v].rec_seq + 8u > done_seq) continue;
+            if (!textures[v].rgba && !textures[v].rgba_alt) continue;
+            vb = (size_t)textures[v].w * textures[v].h * 4u;
+            if (textures[v].key != 0u) tex_index_remove(v);
+            old_px = __atomic_exchange_n(&textures[v].rgba, NULL, __ATOMIC_ACQ_REL);
+            if (old_px) {
+                free(old_px);
+                __atomic_sub_fetch(&tex_bytes, vb, __ATOMIC_RELAXED);
+                cur_bytes = cur_bytes > vb ? (cur_bytes - vb) : 0u;
+            }
+            if (textures[v].rgba_alt) {
+                free(textures[v].rgba_alt);
+                textures[v].rgba_alt = NULL;
+                __atomic_sub_fetch(&tex_bytes, vb, __ATOMIC_RELAXED);
+                cur_bytes = cur_bytes > vb ? (cur_bytes - vb) : 0u;
+            }
+            textures[v].key = 0;
+            textures[v].hash = 0;
+            if (textures[v].own_mem) {
+                __atomic_store_n(&textures[v].recreate_image, 1u, __ATOMIC_RELEASE);
+                __atomic_store_n(&tex_reclaim_pending, 1u, __ATOMIC_RELEASE);
+            }
+            reclaimed_any = 1;
+        }
+        tex_reclaim_cpu_cursor = (tex_reclaim_cpu_cursor + 1u) % n;
+    }
     cur_bytes = __atomic_load_n(&tex_bytes, __ATOMIC_RELAXED);
     hard_cap = (ntextures >= VK_MAX_TEXTURES || cur_bytes + bytes > VK_TEX_BYTES);
 #ifdef __ANDROID__
-    soft_cap = (!hard_cap && (ntextures >= 5632u || cur_bytes + bytes > (128ull << 20)));
+    soft_cap = (!hard_cap && (reclaimed_any || ntextures >= 5632u || cur_bytes + bytes > (128ull << 20)));
+#else
+    soft_cap = (!hard_cap && reclaimed_any);
 #endif
     if (soft_cap || hard_cap) {
         u32 victim_a = 0xFFFFFFFFu, best_seq_a = ~0u;
         u32 min_age_a = hard_cap ? 6u : 90u;
         int need_no_growth = (cur_bytes + bytes > VK_TEX_BYTES);
+        int allow_null_px = (!need_no_growth
+                             || ((key >> 63) != 0 && cur_bytes + bytes <= VK_TEX_BYTES + (16ull << 20)));
         u32 db = tex_dim_bucket(w, h, want_levels);
         if (tex_dim_ready && tex_dim_head[db] >= 0) {
             s32 start = tex_dim_cur[db] >= 0 ? tex_dim_cur[db] : tex_dim_head[db];
@@ -9338,13 +9430,13 @@ static u32 ps2_vk_texture_ex(u64 key, u32 hash, const u8 *rgba, u32 w, u32 h,
                 if (textures[v].w == w && textures[v].h == h && cur_lv == want_levels) {
                     if (textures[v].key == 0u
                         && done_seq > 4u && textures[v].rec_seq + 4u <= done_seq
-                        && (!need_no_growth || textures[v].rgba)) {
+                        && (allow_null_px || textures[v].rgba)) {
                         victim_a = v;
                         tex_dim_cur[db] = tex_dim_next[v];
                         break;
                     }
                     if (done_seq > min_age_a && textures[v].rec_seq + min_age_a <= done_seq
-                        && (!need_no_growth || textures[v].rgba)) {
+                        && (allow_null_px || textures[v].rgba)) {
                         if (soft_cap) {
                             victim_a = v;
                             tex_dim_cur[db] = tex_dim_next[v];
@@ -9472,9 +9564,12 @@ static u32 ps2_vk_texture_ex(u64 key, u32 hash, const u8 *rgba, u32 w, u32 h,
             u8 *px = (u8 *)malloc(bytes);
             if (px) {
                 u8 *old_px;
+                u32 old_lv = textures[victim_b].levels > 1u ? textures[victim_b].levels : 1u;
+                int same_img = (textures[victim_b].w == w && textures[victim_b].h == h
+                                && old_lv == want_levels);
                 memcpy(px, rgba, bytes);
                 if (textures[victim_b].key != 0u) tex_index_remove(victim_b);
-                tex_dim_remove(victim_b);
+                if (!same_img) tex_dim_remove(victim_b);
                 old_px = __atomic_exchange_n(&textures[victim_b].rgba, px, __ATOMIC_ACQ_REL);
                 if (old_px) {
                     free(old_px);
@@ -9493,13 +9588,19 @@ static u32 ps2_vk_texture_ex(u64 key, u32 hash, const u8 *rgba, u32 w, u32 h,
                 textures[victim_b].levels = want_levels;
                 textures[victim_b].rec_seq = tex_rec_seq;
                 tex_index_add(victim_b);
-                tex_dim_add(victim_b);
-                __atomic_store_n(&textures[victim_b].recreate_image, 1u, __ATOMIC_RELEASE);
+                if (!same_img) {
+                    tex_dim_add(victim_b);
+                    __atomic_store_n(&textures[victim_b].recreate_image, 1u, __ATOMIC_RELEASE);
+                }
                 __atomic_add_fetch(&textures[victim_b].generation, 1u, __ATOMIC_RELEASE);
-                stat_tex_recycled_recreate++;
-                if (stat_tex_recycled_recreate == 1u) {
-                    ps2_log("vk: texture store hit cap (%u slots, %.1f MB); LRU recycling active",
-                            ntextures, (double)__atomic_load_n(&tex_bytes, __ATOMIC_RELAXED) / (1024.0 * 1024.0));
+                if (same_img) {
+                    stat_tex_recycled_exact++;
+                } else {
+                    stat_tex_recycled_recreate++;
+                    if (stat_tex_recycled_recreate == 1u) {
+                        ps2_log("vk: texture store hit cap (%u slots, %.1f MB); LRU recycling active",
+                                ntextures, (double)__atomic_load_n(&tex_bytes, __ATOMIC_RELAXED) / (1024.0 * 1024.0));
+                    }
                 }
                 return victim_b;
             }

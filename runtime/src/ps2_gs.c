@@ -2279,6 +2279,67 @@ static u32 texcache_bucket(u64 t0, u64 clut, u32 lod) {
     return (u32)((h >> 29) & (TEXIDX_N - 1u));
 }
 
+#define NTEXCACHE_N 2048
+#define NTEXIDX_N   2048
+static struct {
+    u64 t0, clut, texa;
+    u32 lod, tlo, thi, tbw, clo, chi;
+    u32 x0, y0, w, h;
+    u32 tex_epoch, clut_epoch;
+    u64 checked_seq;
+    u32 index; u64 skey; u32 shash; int used;
+} ntexcache[NTEXCACHE_N];
+static u32 ntexcache_next;
+static u16 ntexidx[NTEXIDX_N];
+static u64 ntexmembers[NTEXIDX_N][NTEXCACHE_N / 64];
+
+#define NPARENT_N 16
+static struct {
+    u64 t0, clut, texa;
+    u32 lod, tbp, tbw, tw, th, thi, clo, chi;
+    u32 tex_epoch, clut_epoch;
+    u64 checked_seq;
+    u32 hash, span_pages;
+    u8 *rgba;
+    size_t cap;
+    int used;
+} nparent[NPARENT_N];
+static u32 nparent_next;
+
+static u32 ntexcache_index_next(u32 bucket, u32 *cursor) {
+    while (*cursor < NTEXCACHE_N) {
+        u32 word = *cursor / 64u, bit = *cursor & 63u;
+        u64 members = ntexmembers[bucket][word] & (~(u64)0 << bit);
+        if (members) {
+            u32 slot = word * 64u + (u32)__builtin_ctzll(members);
+            *cursor = slot + 1u;
+            return slot;
+        }
+        *cursor = (word + 1u) * 64u;
+    }
+    return NTEXCACHE_N;
+}
+
+static u32 ntexcache_bucket(u64 t0, u64 clut, u32 lod, u32 tlo,
+                            u32 x0, u32 y0, u32 w, u32 h) {
+    u64 hv = t0 * 0x9E3779B97F4A7C15ull;
+    hv ^= clut + 0x165667B19E3779F9ull + (hv << 6) + (hv >> 2);
+    hv ^= ((u64)lod * 0xD6E8FEB86659FD93ull) ^ ((u64)tlo * 0xBF58476D1CE4E5B9ull);
+    hv ^= ((u64)x0 << 48) ^ ((u64)y0 << 32) ^ ((u64)w << 16) ^ (u64)h;
+    hv ^= hv >> 30;
+    return (u32)(hv & (NTEXIDX_N - 1u));
+}
+
+static void ntexcache_clear(void) {
+    memset(ntexcache, 0, sizeof ntexcache);
+    memset(ntexmembers, 0, sizeof ntexmembers);
+    memset(ntexidx, 0, sizeof ntexidx);
+    ntexcache_next = 0;
+    nparent_next = 0;
+    for (u32 i = 0; i < NPARENT_N; i++)
+        nparent[i].used = 0;
+}
+
 void ps2_gs_tex_cache_stats(u64 *hits, u64 *misses, u64 *texels, u64 *scan) {
     if (hits) *hits = texcache_hits;
     if (misses) *misses = texcache_misses;
@@ -2578,57 +2639,15 @@ static int texture_peek(float *out_w, float *out_h, u32 *idx, u32 *dw, u32 *dh) 
     *dh = th;
     return 0;
 }
-static u32 current_texture_inner(float *out_w, float *out_h) {
-    u64 t0 = tex0_reg();
-    u32 tbp = (u32)(t0 & 0x3FFFull) * 256u;
-    u32 tbw = (u32)((t0 >> 14) & 0x3Full) * 64u;
-    u32 psm = (u32)((t0 >> 20) & 0x3Full);
-    u32 tw = 1u << ((t0 >> 26) & 0xFull);
-    u32 th = 1u << ((t0 >> 30) & 0xFull);
-    u32 lod = gs_tex_lod();
+static int gs_decode_tex_scratch(u32 tbp, u32 tbw, u32 psm, u32 tw, u32 th,
+                                 u32 *hash_out, u32 *span_pages_out) {
     u32 need, hash = 2166136261u, y, x;
-    u32 reuse_slot = TEXCACHE_N;
     u32 t_span_pages = 0;
-    u64 key, clut = gs_reg[GS_TEXCLUT];
-    if (!gs_vram) return 0xFFFFFFFFu;
-    if (!tex_nocache()) {
-        u32 idx;
-        if (texcache_find(t0, clut, lod, &idx, out_w, out_h, &reuse_slot)) return idx;
-    }
-    texcache_misses++;
-    tex_extent(t0, lod, &tbp, &tbw, &tw, &th, out_w, out_h);
-    if (psm == PSM_CT32 && tw && th && fmv_lin_live > 0u) {
-        gs_geom g;
-        gs_psm_geom(psm, &g);
-        for (u32 k = 0; k < FMV_LIN_N; k++) {
-            fmv_lin_slot *fl = &fmv_lin[k];
-            if (!fl->ver) continue;
-            u32 fl_thi = fl->dbp + gs_page_span(&g, fl->dbw, fl->w - 1u, fl->h - 1u) * GS_PAGE_BYTES;
-            if (gs_content_epoch(fl->dbp, fl->dbw, fl->dbp, fl_thi) > fl->epoch) {
-                fmv_lin_expire_slot(fl);
-                continue;
-            }
-            if (fl->dbp != tbp || fl->dbw != tbw
-                || fl->w > tw || fl->h > th || !fl->rgba)
-                continue;
-            if (!(gs_prim & PRIM_FST)) {
-                fmv_lin_flush_to_vram(fl);
-                break;
-            }
-            u64 fkey = ((u64)tbp << 32) | ((u64)psm << 24) | ((u64)fl->w << 12) | fl->h;
-            if (fl->vk_ver == fl->ver && ps2_vk_texture_is(fl->vk_idx, fkey, fl->ver))
-                return fl->vk_idx;
-            fl->vk_idx = ps2_vk_texture_stream(fkey, fl->ver, fl->rgba, fl->w, fl->h);
-            fl->vk_ver = fl->ver;
-            return fl->vk_idx;
-        }
-    }
-    if (PS2_UNLIKELY(ps2_diag_armed))
-        texovl_note(tbp, psm, tbw, tw, th);
+    if (!gs_vram || !tw || !th || !tbw) return 0;
     need = tw * th * 4u;
     if (need > tex_scratch_cap) {
         u8 *n = (u8 *)realloc(tex_scratch, need);
-        if (!n) return 0xFFFFFFFFu;
+        if (!n) return 0;
         tex_scratch = n;
         tex_scratch_cap = need;
     }
@@ -2951,6 +2970,60 @@ static u32 current_texture_inner(float *out_w, float *out_h) {
             }
         }
     }
+    if (hash_out) *hash_out = hash;
+    if (span_pages_out) *span_pages_out = t_span_pages;
+    return 1;
+}
+
+static u32 current_texture_inner(float *out_w, float *out_h) {
+    u64 t0 = tex0_reg();
+    u32 tbp = (u32)(t0 & 0x3FFFull) * 256u;
+    u32 tbw = (u32)((t0 >> 14) & 0x3Full) * 64u;
+    u32 psm = (u32)((t0 >> 20) & 0x3Full);
+    u32 tw = 1u << ((t0 >> 26) & 0xFull);
+    u32 th = 1u << ((t0 >> 30) & 0xFull);
+    u32 lod = gs_tex_lod();
+    u32 hash = 2166136261u;
+    u32 reuse_slot = TEXCACHE_N;
+    u32 t_span_pages = 0;
+    u64 key, clut = gs_reg[GS_TEXCLUT];
+    if (!gs_vram) return 0xFFFFFFFFu;
+    if (!tex_nocache()) {
+        u32 idx;
+        if (texcache_find(t0, clut, lod, &idx, out_w, out_h, &reuse_slot)) return idx;
+    }
+    texcache_misses++;
+    tex_extent(t0, lod, &tbp, &tbw, &tw, &th, out_w, out_h);
+    if (psm == PSM_CT32 && tw && th && fmv_lin_live > 0u) {
+        gs_geom g;
+        gs_psm_geom(psm, &g);
+        for (u32 k = 0; k < FMV_LIN_N; k++) {
+            fmv_lin_slot *fl = &fmv_lin[k];
+            if (!fl->ver) continue;
+            u32 fl_thi = fl->dbp + gs_page_span(&g, fl->dbw, fl->w - 1u, fl->h - 1u) * GS_PAGE_BYTES;
+            if (gs_content_epoch(fl->dbp, fl->dbw, fl->dbp, fl_thi) > fl->epoch) {
+                fmv_lin_expire_slot(fl);
+                continue;
+            }
+            if (fl->dbp != tbp || fl->dbw != tbw
+                || fl->w > tw || fl->h > th || !fl->rgba)
+                continue;
+            if (!(gs_prim & PRIM_FST)) {
+                fmv_lin_flush_to_vram(fl);
+                break;
+            }
+            u64 fkey = ((u64)tbp << 32) | ((u64)psm << 24) | ((u64)fl->w << 12) | fl->h;
+            if (fl->vk_ver == fl->ver && ps2_vk_texture_is(fl->vk_idx, fkey, fl->ver))
+                return fl->vk_idx;
+            fl->vk_idx = ps2_vk_texture_stream(fkey, fl->ver, fl->rgba, fl->w, fl->h);
+            fl->vk_ver = fl->ver;
+            return fl->vk_idx;
+        }
+    }
+    if (PS2_UNLIKELY(ps2_diag_armed))
+        texovl_note(tbp, psm, tbw, tw, th);
+    if (!gs_decode_tex_scratch(tbp, tbw, psm, tw, th, &hash, &t_span_pages))
+        return 0xFFFFFFFFu;
     key = ((u64)tbp << 32) | ((u64)psm << 24) | ((u64)tw << 12) | th;
     {
         const char *w = PS2_ENV("PS2_WATCH_VRAM") ? getenv("PS2_WATCH_VRAM") : NULL;
@@ -3397,6 +3470,7 @@ void ps2_gs_cap_load(const ps2_gs_capstate *st) {
     memset(texcache, 0, sizeof texcache);
     memset(texmembers, 0, sizeof texmembers);
     memset(texidx, 0, sizeof texidx);
+    ntexcache_clear();
     fmv_lin_cur = -1;
     fmv_lin_off = 0u;
     fmv_lin_live = 0u;
@@ -4332,11 +4406,13 @@ typedef struct {
     int four, indexed;
 } uprec_sel;
 
-static int uprec_pick(u32 x0, u32 y0, u32 w, u32 h, uprec_sel *p, u32 *hash_out) {
+static int uprec_pick(u32 lod, u32 x0, u32 y0, u32 w, u32 h, uprec_sel *p, u32 *hash_out) {
     u64 t0 = tex0_reg();
     u32 tbp = (u32)(t0 & 0x3FFFull) * 256u;
     u32 tbw = (u32)((t0 >> 14) & 0x3Full) * 64u;
     u32 psm = (u32)((t0 >> 20) & 0x3Full);
+    u32 tw = 1u << ((t0 >> 26) & 0xFull);
+    u32 th = 1u << ((t0 >> 30) & 0xFull);
     u32 cbp = (u32)((t0 >> 37) & 0x3FFFull) * 256u;
     u32 cpsm = (u32)((t0 >> 51) & 0xFull);
     u32 csm = (u32)((t0 >> 55) & 1ull);
@@ -4345,6 +4421,12 @@ static int uprec_pick(u32 x0, u32 y0, u32 w, u32 h, uprec_sel *p, u32 *hash_out)
     int indexed = four || psm == PSM_T8 || psm == PSM_T8H;
     uprec *r, *pr = NULL;
     u32 hash;
+    if (tw > 1024u) tw = 1024u;
+    if (th > 1024u) th = 1024u;
+    if (lod > 0u) {
+        if (!tbw) tbw = tw;
+        gs_mip_level(lod, psm, &tbp, &tbw, &tw, &th);
+    }
     if (!bits || csm || !tbw) {
         static int shown = -1;
         if (shown < 0) shown = getenv("PS2_RN_TEX_VERIFY") ? 0 : 6;
@@ -4489,6 +4571,223 @@ static void uprec_fill(const uprec_sel *p, u8 *out) {
     }
 }
 
+static u32 gs_native_vram_texture(u32 lod, u32 x0, u32 y0, u32 w, u32 h) {
+    u64 t0 = tex0_reg();
+    u64 clut = gs_reg[GS_TEXCLUT];
+    u64 texa = gs_reg[GS_TEXA];
+    u32 tbp = (u32)(t0 & 0x3FFFull) * 256u;
+    u32 tbw = (u32)((t0 >> 14) & 0x3Full) * 64u;
+    u32 psm = (u32)((t0 >> 20) & 0x3Full);
+    u32 tw = 1u << ((t0 >> 26) & 0xFull);
+    u32 th = 1u << ((t0 >> 30) & 0xFull);
+    float dummy_w = 0.0f, dummy_h = 0.0f;
+    u32 reuse_slot = NTEXCACHE_N;
+    u32 bucket, full_hash = 0u, sub_hash = 0u, t_span_pages = 0u, idx;
+    const u8 *src_px;
+    u64 nkey;
+    if (!gs_vram) return 0xFFFFFFFFu;
+    tex_extent(t0, lod, &tbp, &tbw, &tw, &th, &dummy_w, &dummy_h);
+    if (!tbw || x0 >= tw || y0 >= th) return 0xFFFFFFFFu;
+    if (w > tw - x0) w = tw - x0;
+    if (h > th - y0) h = th - y0;
+    if (!w || !h || (w <= 1u && h <= 1u)) return 0xFFFFFFFFu;
+    bucket = ntexcache_bucket(t0, clut, lod, tbp, x0, y0, w, h);
+    if (!tex_nocache()) {
+        u32 i, cursor = 0, cand = (u32)ntexidx[bucket];
+        for (i = 0; ; i++) {
+            u32 s;
+            if (i == 0) {
+                if (!cand) continue;
+                s = cand - 1u;
+            } else {
+                s = ntexcache_index_next(bucket, &cursor);
+                if (s == NTEXCACHE_N) break;
+                if (cand && s == cand - 1u) continue;
+            }
+            if (!ntexcache[s].used) continue;
+            if (ntexcache[s].t0 != t0 || ntexcache[s].clut != clut
+                || ntexcache[s].texa != texa || ntexcache[s].lod != lod
+                || ntexcache[s].tlo != tbp || ntexcache[s].tbw != tbw
+                || ntexcache[s].x0 != x0 || ntexcache[s].y0 != y0
+                || ntexcache[s].w != w || ntexcache[s].h != h)
+                continue;
+            if (ntexcache[s].checked_seq != gs_validation_seq) {
+                u32 e = gs_content_epoch(ntexcache[s].tlo, ntexcache[s].tbw,
+                                         ntexcache[s].tlo, ntexcache[s].thi);
+                u32 c = gs_range_epoch(ntexcache[s].clo, ntexcache[s].chi);
+                if (e != ntexcache[s].tex_epoch || c != ntexcache[s].clut_epoch) {
+                    ntexmembers[bucket][s / 64u] &= ~((u64)1 << (s & 63u));
+                    ntexcache[s].used = 0;
+                    if (ntexidx[bucket] == (u16)(s + 1u)) ntexidx[bucket] = 0;
+                    if (reuse_slot == NTEXCACHE_N) reuse_slot = s;
+                    continue;
+                }
+                ntexcache[s].checked_seq = gs_validation_seq;
+            }
+            if (!ps2_vk_texture_is(ntexcache[s].index, ntexcache[s].skey,
+                                   ntexcache[s].shash)) {
+                ntexmembers[bucket][s / 64u] &= ~((u64)1 << (s & 63u));
+                ntexcache[s].used = 0;
+                if (ntexidx[bucket] == (u16)(s + 1u)) ntexidx[bucket] = 0;
+                if (reuse_slot == NTEXCACHE_N) reuse_slot = s;
+                continue;
+            }
+            texcache_hits++;
+            ntexidx[bucket] = (u16)(s + 1u);
+            return ntexcache[s].index;
+        }
+    }
+    PS2_PHASE_BEGIN(PS2_PH_TEX);
+    {
+        const u8 *parent_px = NULL;
+        int is_subrect = (x0 != 0u || y0 != 0u || w != tw || h != th);
+        u32 p_slot = NPARENT_N;
+        if (is_subrect) {
+            for (u32 p = 0; p < NPARENT_N; p++) {
+                if (!nparent[p].used) {
+                    if (p_slot == NPARENT_N) p_slot = p;
+                    continue;
+                }
+                if (nparent[p].t0 != t0 || nparent[p].clut != clut
+                    || nparent[p].texa != texa || nparent[p].lod != lod
+                    || nparent[p].tbp != tbp || nparent[p].tbw != tbw
+                    || nparent[p].tw != tw || nparent[p].th != th)
+                    continue;
+                if (nparent[p].checked_seq != gs_validation_seq) {
+                    u32 e = gs_content_epoch(nparent[p].tbp, nparent[p].tbw,
+                                             nparent[p].tbp, nparent[p].thi);
+                    u32 c = gs_range_epoch(nparent[p].clo, nparent[p].chi);
+                    if (e != nparent[p].tex_epoch || c != nparent[p].clut_epoch) {
+                        nparent[p].used = 0;
+                        p_slot = p;
+                        break;
+                    }
+                    nparent[p].checked_seq = gs_validation_seq;
+                }
+                parent_px = nparent[p].rgba;
+                full_hash = nparent[p].hash;
+                t_span_pages = nparent[p].span_pages;
+                break;
+            }
+        }
+        if (!parent_px) {
+            texcache_misses++;
+            if (!gs_decode_tex_scratch(tbp, tbw, psm, tw, th, &full_hash, &t_span_pages)) {
+                PS2_PHASE_END(PS2_PH_TEX);
+                return 0xFFFFFFFFu;
+            }
+            if (psm != PSM_CT32
+                && !(psm == PSM_T8 || psm == PSM_T4 || psm == PSM_T8H
+                     || psm == PSM_T4HL || psm == PSM_T4HH))
+                full_hash = (full_hash * 16777619u) ^ (u32)(texa ^ (texa >> 32));
+            parent_px = tex_scratch;
+            if (is_subrect) {
+                size_t pbytes = (size_t)tw * (size_t)th * 4u;
+                if (pbytes <= (1u << 20)) {
+                    u32 ps = (p_slot < NPARENT_N) ? p_slot : (nparent_next++ % NPARENT_N);
+                    if (pbytes > nparent[ps].cap) {
+                        u8 *nb = (u8 *)realloc(nparent[ps].rgba, pbytes);
+                        if (nb) { nparent[ps].rgba = nb; nparent[ps].cap = pbytes; }
+                    }
+                    if (pbytes <= nparent[ps].cap) {
+                        memcpy(nparent[ps].rgba, tex_scratch, pbytes);
+                        nparent[ps].used = 1;
+                        nparent[ps].t0 = t0;
+                        nparent[ps].clut = clut;
+                        nparent[ps].texa = texa;
+                        nparent[ps].lod = lod;
+                        nparent[ps].tbp = tbp;
+                        nparent[ps].tbw = tbw;
+                        nparent[ps].tw = tw;
+                        nparent[ps].th = th;
+                        nparent[ps].thi = tbp + t_span_pages * GS_PAGE_BYTES;
+                        nparent[ps].span_pages = t_span_pages;
+                        nparent[ps].hash = full_hash;
+                        gs_clut_vram_range(t0, clut, &nparent[ps].clo, &nparent[ps].chi);
+                        {
+                            nparent[ps].tex_epoch = gs_content_epoch(tbp, tbw, tbp, nparent[ps].thi);
+                            nparent[ps].clut_epoch = gs_range_epoch(nparent[ps].clo, nparent[ps].chi);
+                        }
+                        nparent[ps].checked_seq = gs_validation_seq;
+                        parent_px = nparent[ps].rgba;
+                    }
+                }
+            }
+        }
+        if (!is_subrect) {
+            src_px = parent_px;
+            sub_hash = full_hash;
+        } else {
+            static u8 *sub_buf;
+            static size_t sub_cap;
+            size_t need = (size_t)w * (size_t)h * 4u;
+            u32 sh = 2166136261u;
+            if (need > sub_cap) {
+                u8 *nb = (u8 *)realloc(sub_buf, need);
+                if (!nb) {
+                    PS2_PHASE_END(PS2_PH_TEX);
+                    return 0xFFFFFFFFu;
+                }
+                sub_buf = nb;
+                sub_cap = need;
+            }
+            for (u32 r = 0; r < h; r++) {
+                const u8 *srow = parent_px + ((size_t)(y0 + r) * tw + x0) * 4u;
+                u8 *drow = sub_buf + (size_t)r * w * 4u;
+                memcpy(drow, srow, (size_t)w * 4u);
+                const u32 *p32 = (const u32 *)drow;
+                for (u32 c = 0; c < w; c++)
+                    sh = (((sh << 13) | (sh >> 19)) ^ p32[c]) * 0x9E3779B1u;
+            }
+            src_px = sub_buf;
+            sub_hash = sh;
+        }
+    }
+    nkey = ((u64)sub_hash << 20) ^ ((u64)w << 10) ^ (u64)h;
+    idx = ps2_vk_texture_native_rgba(nkey, sub_hash, src_px, w, h);
+    PS2_PHASE_END(PS2_PH_TEX);
+    if (idx != 0xFFFFFFFFu) {
+        u32 slot = (reuse_slot < NTEXCACHE_N) ? reuse_slot
+                                              : (ntexcache_next++ % NTEXCACHE_N);
+        if (ntexcache[slot].used) {
+            u32 old_b = ntexcache_bucket(ntexcache[slot].t0,
+                                         ntexcache[slot].clut,
+                                         ntexcache[slot].lod,
+                                         ntexcache[slot].tlo,
+                                         ntexcache[slot].x0,
+                                         ntexcache[slot].y0,
+                                         ntexcache[slot].w,
+                                         ntexcache[slot].h);
+            ntexmembers[old_b][slot / 64u] &= ~((u64)1 << (slot & 63u));
+        }
+        ntexmembers[bucket][slot / 64u] |= (u64)1 << (slot & 63u);
+        ntexcache[slot].used = 1;
+        ntexcache[slot].t0 = t0;
+        ntexcache[slot].clut = clut;
+        ntexcache[slot].texa = texa;
+        ntexcache[slot].lod = lod;
+        ntexcache[slot].tlo = tbp;
+        ntexcache[slot].tbw = tbw;
+        ntexcache[slot].thi = tbp + t_span_pages * GS_PAGE_BYTES;
+        ntexcache[slot].x0 = x0;
+        ntexcache[slot].y0 = y0;
+        ntexcache[slot].w = w;
+        ntexcache[slot].h = h;
+        gs_clut_vram_range(t0, clut, &ntexcache[slot].clo, &ntexcache[slot].chi);
+        {
+            ntexcache[slot].tex_epoch = gs_content_epoch(tbp, tbw, ntexcache[slot].tlo,
+                                                         ntexcache[slot].thi);
+            ntexcache[slot].clut_epoch = gs_range_epoch(ntexcache[slot].clo, ntexcache[slot].chi);
+        }
+        ntexcache[slot].checked_seq = gs_validation_seq;
+        ntexcache[slot].index = idx;
+        ntexcache[slot].skey = nkey | (1ull << 63);
+        ntexcache[slot].shash = sub_hash;
+        ntexidx[bucket] = (u16)(slot + 1u);
+    }
+    return idx;
+}
+
 static void native_state_decode(ps2_vk_state *st) {
     st->tex_index = current_texture(&st->tex_w, &st->tex_h);
     if (st->tex_index == 0xFFFFFFFFu) st->tme = 0;
@@ -4521,7 +4820,7 @@ void ps2_gs_native_state(ps2_vk_state *st) {
         if (w > iw - x0) w = iw - x0;
         if (h > ih - y0) h = ih - y0;
         idx = 0xFFFFFFFFu;
-        if (st->tex_lod == 0u) {
+        {
             static u8 *buf;
             static size_t cap;
             u32 hash;
@@ -4530,7 +4829,7 @@ void ps2_gs_native_state(ps2_vk_state *st) {
                 if (nb) { buf = nb; cap = (size_t)w * h * 4u; }
             }
             uprec_sel sel;
-            if ((size_t)w * h * 4u <= cap && uprec_pick(x0, y0, w, h, &sel, &hash)) {
+            if ((size_t)w * h * 4u <= cap && uprec_pick(st->tex_lod, x0, y0, w, h, &sel, &hash)) {
                 u64 key = ((u64)hash << 20) ^ ((u64)w << 10) ^ h;
                 idx = verify ? 0xFFFFFFFFu : ps2_vk_texture_native_find(key, hash, w, h);
                 if (idx == 0xFFFFFFFFu) uprec_fill(&sel, buf);
@@ -4556,10 +4855,14 @@ void ps2_gs_native_state(ps2_vk_state *st) {
             }
         }
         if (idx == 0xFFFFFFFFu) {
-            if (st->tex_lod == 0u) st_uprec.fallback++;
-            if (st->tex_index == GS_TEX_DEFERRED) native_state_decode(st);
-            if (st->tex_index != 0xFFFFFFFFu)
-                idx = ps2_vk_texture_native(st->tex_index, x0, y0, w, h);
+            st_uprec.fallback++;
+            if (st->tex_index == GS_TEX_DEFERRED && !verify) {
+                idx = gs_native_vram_texture(st->tex_lod, x0, y0, w, h);
+            } else {
+                if (st->tex_index == GS_TEX_DEFERRED) native_state_decode(st);
+                if (st->tex_index != 0xFFFFFFFFu)
+                    idx = ps2_vk_texture_native(st->tex_index, x0, y0, w, h);
+            }
         }
         if (idx != 0xFFFFFFFFu) {
             st->tex_index = idx;
@@ -5488,6 +5791,7 @@ int ps2_gs_selftest(void) {
         trx_ext_note(base,0,0,128,64);
         memset(texcache,0,sizeof(texcache));
         memset(texmembers,0,sizeof(texmembers));
+        ntexcache_clear();
         current_texture(&w,&h);
         gs_expect("partial atlas S scale",(u32)w,512);
         gs_expect("partial atlas T scale",(u32)h,512);
@@ -5504,6 +5808,7 @@ int ps2_gs_selftest(void) {
         gs_expect("partial mip T scale",(u32)h,128);
         memset(texcache,0,sizeof(texcache));
         memset(texmembers,0,sizeof(texmembers));
+        ntexcache_clear();
     }
     {
         /* CLUT range (csa + CSM2) test */
@@ -5524,6 +5829,7 @@ int ps2_gs_selftest(void) {
         memset(gs_vram, 0, GS_VRAM_SIZE);
         memset(texcache, 0, sizeof(texcache));
         memset(texmembers, 0, sizeof(texmembers));
+        ntexcache_clear();
         gs_reg[GS_TEX0_1] = (0x200000u / 256u) | (1ull << 14) | ((u64)PSM_T4 << 20)
                           | (5ull << 26) | (5ull << 30) | ((u64)(cbp / 256u) << 37)
                           | ((u64)PSM_CT32 << 51) | (16ull << 56);
@@ -5576,6 +5882,38 @@ int ps2_gs_selftest(void) {
         }
         gs_expect("trx_skip hits on repeat patB",
                   (gs_stat_trx_skipped == skip_before + 1u) ? 1u : 0u, 1u);
+    }
+    {
+        /* MTBA=1 uprec_pick(lod=1) resolution test */
+        const u32 base = 0x250000u;
+        const u32 mip1 = base + 4096u;
+        const u32 cbp = 0x260000u;
+        uprec_sel sel;
+        u32 uh = 0u;
+        memset(gs_vram, 0, GS_VRAM_SIZE);
+        uprec_invalidate_all();
+        gs_reg[GS_BITBLTBUF] = ((u64)(mip1 / 256u) << 32) | (1ull << 48) | ((u64)PSM_T8 << 56);
+        gs_reg[GS_TRXPOS] = 0ull;
+        gs_reg[GS_TRXREG] = 32ull | (32ull << 32);
+        trx_begin();
+        for (u32 k = 0; k < 32u * 32u; k += 8u)
+            trx_data_inner(0x0101010101010101ull);
+        gs_reg[GS_BITBLTBUF] = ((u64)(cbp / 256u) << 32) | (1ull << 48) | ((u64)PSM_CT32 << 56);
+        gs_reg[GS_TRXPOS] = 0ull;
+        gs_reg[GS_TRXREG] = 16ull | (16ull << 32);
+        trx_begin();
+        for (u32 k = 0; k < 16u * 16u * 4u; k += 8u)
+            trx_data_inner(0x80FFFFFF80FFFFFFull);
+        gs_reg[GS_TEX0_1] = (u64)(base / 256u) | (1ull << 14) | ((u64)PSM_T8 << 20)
+                          | (6ull << 26) | (6ull << 30) | ((u64)(cbp / 256u) << 37)
+                          | ((u64)PSM_CT32 << 51);
+        gs_reg[GS_TEX1_1] = (2ull << 2) | (1ull << 9); /* MXL=2, MTBA=1 */
+        int ok = uprec_pick(1u, 0u, 0u, 32u, 32u, &sel, &uh);
+        gs_expect("MTBA=1 uprec_pick(lod=1) resolves", (u32)ok, 1u);
+        gs_expect("MTBA=1 uprec_pick(lod=1) hits mip1 dbp",
+                  (ok && sel.r && sel.r->dbp == mip1) ? 1u : 0u, 1u);
+        ntexcache_clear();
+        uprec_invalidate_all();
     }
     ps2_log("gs selftest: %s", gs_test_fail ? "FAILED" : "all checks passed");
     return gs_test_fail ? 1 : 0;
